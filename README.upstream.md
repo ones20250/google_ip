@@ -1,6 +1,6 @@
 # ip-reanchor — Google「送中」拉回工具
 
-> 以下为上游说明，保留供对照。使用本副本时请按[试用指南](README.md)操作，避免同时启用两套调度。
+> 本页为[上游说明](https://github.com/alexliyu7352/google_ip/tree/afd275bea1f83f8bef09a9659aa3478c8a04be62)的对照版。命令示例统一改用美国洛杉矶，作者原有案例保留。以下命令仅适用于上游独立仓库。私有版请按[一键安装与卸载](README.md)操作，无需配置 cron。
 
 从 [hotyue/IP-Sentinel](https://github.com/hotyue/IP-Sentinel) 的 Google 模块拆出、重写的独立版。
 只做一件事：把被 Google 判到中国的 VPS IP，用目标地区的本土流量长期喂回来。
@@ -78,10 +78,10 @@ uv run python reanchor.py regions
 
 ```bash
 uv run python reanchor.py regions                    # 67 个城市，找你的区域代码
-uv run python reanchor.py probe --region JP-Tokyo    # 先体检：现在被判到哪
+uv run python reanchor.py probe --region US-Los_Angeles    # 先体检：现在被判到哪
 uv run python reanchor.py fingerprint                # 自查出口 IP + 三种指纹的 JA3/JA4
-uv run python reanchor.py run --region JP-Tokyo --dry-run   # 干跑看一轮会做什么
-uv run python reanchor.py run --region JP-Tokyo      # 正式跑一轮（约 6–10 分钟）
+uv run python reanchor.py run --region US-Los_Angeles --dry-run   # 干跑看一轮会做什么
+uv run python reanchor.py run --region US-Los_Angeles      # 正式跑一轮（约 6–10 分钟）
 ```
 
 多 IP 机器用 `--bind 出口IP` 锁出网口，和原版的 `--interface` 一个意思。
@@ -96,8 +96,8 @@ uv run python reanchor.py run --region JP-Tokyo      # 正式跑一轮（约 6�
 城市表里没有你要的点，或者你想精确锚到某个街区，用坐标：
 
 ```bash
-uv run python reanchor.py run --lat 35.6812 --lon 139.7671
-uv run python reanchor.py run --lat 47.6062 --lon -122.3321 --gl US --hl en-US
+uv run python reanchor.py run --lat 34.0522 --lon -118.2437
+uv run python reanchor.py run --lat 34.0522 --lon -118.2437 --gl US --hl en-US
 uv run python reanchor.py probe --lat 34.0522 --lon -118.2437
 ```
 
@@ -110,10 +110,10 @@ uv run python reanchor.py probe --lat 34.0522 --lon -118.2437
 ## 定时跑（关键：这活儿靠的是长期，不是单次）
 
 ```cron
-*/20 * * * *  cd /path/to/google_ip && $HOME/.local/bin/uv run python reanchor.py run --region JP-Tokyo >/dev/null 2>&1
+*/20 * * * *  cd /path/to/google_ip && $HOME/.local/bin/uv run python reanchor.py run --region US-Los_Angeles >/dev/null 2>&1
 ```
 
-（`uv` 的路径按你机器上的实际安装位置改；用经纬度模式就把 `--region JP-Tokyo` 换成 `--lat … --lon …`；
+（`uv` 的路径按你机器上的实际安装位置改；用经纬度模式就把 `--region US-Los_Angeles` 换成 `--lat … --lon …`；
 双栈机器再加 `--ip-version 4` 或 `--ip-version 6` 锁定要养的那个地址。）
 
 和原版一样的节奏：每 20 分钟一轮、一天 72 轮，程序内部还有 0–180 秒随机错峰，
