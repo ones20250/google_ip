@@ -1,153 +1,78 @@
-# ip-reanchor — Google「送中」拉回工具
+# Google IP 地区试用版 · Linux VPS
 
-从 [hotyue/IP-Sentinel](https://github.com/hotyue/IP-Sentinel) 的 Google 模块拆出、重写的独立版。
-只做一件事：把被 Google 判到中国的 VPS IP，用目标地区的本土流量长期喂回来。
+本仓库保留 [alexliyu7352/google_ip 的 afd275b 版本](https://github.com/alexliyu7352/google_ip/tree/afd275bea1f83f8bef09a9659aa3478c8a04be62) 的请求、Cookie、地区探针和降频逻辑。新增的 `vps.sh` 用于隔离安装、限时运行和卸载。**安装不会启动任务，运行到期后保留数据，卸载会删除本副本的全部试跑数据。**
 
-## 缘起
+试跑没有成功保证。自动搜索可能触发[异常流量验证](https://support.google.com/websearch/answer/86640?hl=zh-Hans)，也可能影响使用同一出口的其他人。Google 将未经明确许可的自动搜索列为[违规机器流量](https://developers.google.com/search/docs/essentials/spam-policies?hl=zh-cn#machine-generated-traffic)。如 IP 实际归属有误，建议先[提交更正申请](https://support.google.com/websearch/workflow/9308722?hl=zh-Hans)。
 
-做这个项目，是因为我一个朋友的 VPS 的 IP 被 Google「送中」了。
-我参考、研究了一些网上的文章和相关项目之后，才有了这个项目。
-我本人其实不需要、也用不到它，但朋友亲测成功了，而且只用了 3 天（见下面「亲测结果」）。
+## 1. 准备
 
-## 原理一句话
+建议使用 Linux 普通用户、Bash、CPython 3.10+ 和 venv。Debian 12 或 Ubuntu 22.04 及以上版本如果缺组件，可由系统管理员安装 `python3 python3-venv`。不需要 uv、Docker、常驻系统服务或 root 权限。
 
-IP 的区域画像是被流量喂出来的：之前被大量中文语境流量喂成 CN，
-就用目标城市的语言、坐标、当天热搜词再喂回去，直到 Google 的行为判定漂回目标地区。
+任选一种取源码的方式。服务器无需保存个人 GitHub 令牌。
 
-每轮养护（`run`）做的事，和原版 mod_google 同构：
+- **压缩包**　把 `google_ip-vps.tar.gz` 用 SFTP 上传到 VPS 家目录，在没有同名文件夹的目录执行下面的命令。
 
-1. **人设定版**：按出口 IP 哈希固定映射 3 台「家庭设备」，每轮抽一台用。
-   UA 与 TLS 指纹同版本绑定（见下），Accept-Language 跟区域语言走。
-2. **住址定版**：按出口 IP 哈希在锚点 ±1.3km 内定死一个虚拟住址，跨轮不变（原版每轮在 ±3km 里重掷，等于每 20 分钟搬一次家，不像真住户）；每个动作再抖 ±11m 模拟 GPS 漂移。城市模式和经纬度模式同规。
-3. **动作轮盘**：一轮 5–8 个动作，间隔 45–75 秒，按平台加权在
-   Google 搜索（当地热搜词）/ Google News / Maps 坐标搜索 / 低风险生态页 / 平台连通性探针之间抽。
-   同类动作之间 70% 概率带 Referer，装作站内跳转。
-4. **身份连续**：Cookie 按 IP 存盘跨轮复用，不做「每次都是新访客」。
-5. **三核自检**：每轮末尾查 google.com 跳转、YouTube Premium、YouTube Music 三路区域判定，
-   结果追加进 `probe_history.jsonl`，漂移趋势可查。任一路 CN = 送中报警。
+  ```bash
+  mkdir -m 700 google_ip && tar -xzf google_ip-vps.tar.gz -C google_ip --strip-components=1
+  cd google_ip
+  ```
+- **Git**　已为这个私有仓库配置 SSH 读取权限时，可直接克隆。
 
-词库每天自动更新：优先拉 Google Trends 当天 RSS（`geo=目标国`），与种子词库合并保留 100 条。
+  ```bash
+  git clone git@github.com:ones20250/google_ip.git
+  cd google_ip
+  ```
 
-## 与原版的三个差别
-
-| 原版硬伤 | 本版做法 |
-|---|---|
-| 裸 curl 发请求，TLS 指纹（JA3/JA4）和声称的 Chrome/Firefox UA 对不上 | 用 **curl_cffi impersonate**：TLS + HTTP/2 指纹按目标浏览器生成，UA 严格同版本（Chrome 142 配 chrome142 指纹、Firefox 133 配 firefox133 指纹……） |
-| UA 池 1/3 是 Linux Firefox，不像居民区 | 人设池按真实构成配比：桌面 Chrome 为主，Android/iPhone/Firefox/Safari 为辅 |
-| Master-Agent + Telegram + OTA 远程执行一整套，攻击面大 | 单机单文件，不要中枢不要远程执行，cron 定时跑，日志和探针历史都在本地 |
-
-没保留原版的「信用净化」（访问本地白名单站点刷 Scamalytics 分）：
-那条链路没有证据表明访问新闻站能影响欺诈分数据库，不做假动作。
-
-仍然做不到的事（和原版一样）：伪造不了登录用户与安卓手机的真实 GPS/WiFi 众包定位；
-如果这个 IP 还在给大量真实中文用户当代理出口，真人信号会淹掉本工具的信号，效果别指望。
-
-## 亲测结果
-
-朋友的一台美国 Fremont VPS（IPv4）：2026-11-07 探针确诊 **CN_LOCKED**
-（google.com 跳转、YouTube Premium、YouTube Music 三路全判 CN），
-挂 cron 每 20 分钟一轮开始养护，**约 3 天后（2026-11-10）探针转为 OK，三路全判 US**。
-
-养护前（2026-11-07，探针 CN_LOCKED）：
-
-![养护前日志：探针 CN_LOCKED](evidence/before-cn-locked-redacted.png)
-
-养护约 3 天后（2026-11-10，探针 OK，三路全判 US）：
-
-![养护后日志：探针 OK](evidence/after-ok-redacted.png)
-
-截图是日志原文，出口 IP 与全部经纬度已涂抹。这是单个案例，
-网段环境不同结果可能不同（见下面注意事项第 3 条）。
-
-## 安装（在要养护的 VPS 上）
-
-依赖用 [uv](https://docs.astral.sh/uv/) 管理（`pyproject.toml` + `uv.lock` 锁版本）：
+## 2. 安装和记录基线
 
 ```bash
-git clone https://github.com/alexliyu7352/google_ip.git && cd google_ip
-uv sync        # 按 uv.lock 建 .venv 并装好 curl_cffi 这一个依赖
-uv run python reanchor.py regions
+bash vps.sh install
+bash vps.sh regions
 ```
 
-只要 Python 3.10+ 和 curl_cffi 一个依赖（它就是「模拟浏览器的 curl」那套的实现：
-原项目是 lexiforest/curl-impersonate，curl_cffi 是它的 Python 封装）。
+安装会从包索引获取与 `uv.lock` 相符的预编译依赖，核对 SHA-256 并检查 curl_cffi 能否加载。如果没有对应架构的安装包，安装会停止，不会自动退回其他传输方式。可在修复 Python 或网络环境后重新执行安装。
 
-## 使用
+以下仅以东京、IPv4 为例。请把地区和协议族换成 VPS 的实际情况。多出口机器可同时指定 `--bind`。先单独执行一次探测，保留试跑前的记录。
 
 ```bash
-uv run python reanchor.py regions                    # 67 个城市，找你的区域代码
-uv run python reanchor.py probe --region JP-Tokyo    # 先体检：现在被判到哪
-uv run python reanchor.py fingerprint                # 自查出口 IP + 三种指纹的 JA3/JA4
-uv run python reanchor.py run --region JP-Tokyo --dry-run   # 干跑看一轮会做什么
-uv run python reanchor.py run --region JP-Tokyo      # 正式跑一轮（约 6–10 分钟）
+bash vps.sh probe --region JP-Tokyo --ipv4
+bash vps.sh history
 ```
 
-多 IP 机器用 `--bind 出口IP` 锁出网口，和原版的 `--interface` 一个意思。
-
-双栈机器用 `--ip-version 4` 或 `--ip-version 6`（也可写 `--ipv4` / `--ipv6`）指定要养哪个地址：
-探针、全部养护动作、词库抓取、出口 IP 检测都会走同一协议族（底层是 libcurl 的 IPRESOLVE，
-等同 `curl -4 / -6`），不会出现 v4 在养、v6 在漏的情况。不给这个参数就跟随系统默认路由。
-和 `--bind` 同用时两者要一致，写反了日志会警告。
-
-### 不用城市，直接给经纬度
-
-城市表里没有你要的点，或者你想精确锚到某个街区，用坐标：
+## 3. 自行决定是否开始试跑
 
 ```bash
-uv run python reanchor.py run --lat 35.6812 --lon 139.7671
-uv run python reanchor.py run --lat 47.6062 --lon -122.3321 --gl US --hl en-US
-uv run python reanchor.py probe --lat 34.0522 --lon -118.2437
+bash vps.sh start 7 --region JP-Tokyo --ipv4
+bash vps.sh status
 ```
 
-`--lat/--lon` 必须成对。`--gl`（目标国家码）和 `--hl`（语言）可以不给：
-不给时自动借地理上最近的内置城市的国家与语言（日志里会写明借了哪个城市），词库和探针目标也跟着走。
+- `7` 为试跑天数，须填写正整数。首轮可能等待 0–180 秒，之后按上游每 20 分钟一轮的节奏调用。单轮耗时超过间隔时会跳过错过的时段，避免重叠。上游的自动降频保留。
+- 任务在后台独立运行，不写 crontab 或 systemd。重启 VPS 后不会自启。若系统在退出登录时清理用户进程，任务也会停止。重新登录后用 `status` 确认。再次 `start` 从当天重新计算试跑时长。
+- `start` 支持 `--ipv4`、`--ipv6`、`--ip-version` 和 `--bind`。也可用成对的 `--lat`、`--lon` 代替地区，并指定 `--gl`、`--hl`。不要填个人住址。其余原版参数可用 `bash vps.sh run --help` 查看并在前台单次运行。
+- 后台运行中请用下面的命令查看记录。若需要单独探测或更换参数，先执行 `stop`。不要再按原版说明另加 cron。
 
-状态文件默认在 `~/.ip-reanchor/`（`REANCHOR_HOME` 可改）：
-`reanchor.log`、`probe_history.jsonl`、`cookies_<ip哈希>.json`、`kw_<国家>.json`。
-
-## 定时跑（关键：这活儿靠的是长期，不是单次）
-
-```cron
-*/20 * * * *  cd /path/to/google_ip && $HOME/.local/bin/uv run python reanchor.py run --region JP-Tokyo >/dev/null 2>&1
+```bash
+bash vps.sh status
+bash vps.sh logs
+bash vps.sh history
+bash vps.sh stop
 ```
 
-（`uv` 的路径按你机器上的实际安装位置改；用经纬度模式就把 `--region JP-Tokyo` 换成 `--lat … --lon …`；
-双栈机器再加 `--ip-version 4` 或 `--ip-version 6` 锁定要养的那个地址。）
+`history` 显示最近 20 条结果。建议对比相同出口的 `jump`、`yt_premium`、`yt_music`，并手动核实实际服务。上游会把 Google 无跳转记为 US，任一路 CN 就判为 CN_LOCKED，没有 CN 且任一 YouTube 页面匹配目标即可显示 OK。更换出口应另建一份副本，避免沿用之前的降频记录。
 
-和原版一样的节奏：每 20 分钟一轮、一天 72 轮，程序内部还有 0–180 秒随机错峰，
-不用再在 cron 里加 sleep。预期以周为单位观察 `probe_history.jsonl` 里
-YouTube 两路判定从 CN → 目标国的变化，别看单日。
+## 4. 备份和卸载
 
-**拉回后会自动降频（保养模式）**：cron 不用改，还是每 20 分钟唤醒。
-探针连续 OK 满 3 天后，脚本自己把治疗频降到保养频：每 6 小时一轮轻动作
-（2 个动作 + 探针），每天一轮全量动作压舱，其余唤醒直接跳过、不发请求。
-判定不是一次性的，画像会被持续的新流量重新喂——停跑等于只剩污染信号，
-可能滑回 CN，所以是降频而不是停。哪天探针再出现非 OK，连续 OK 中断，
-自动恢复每轮全量，直到重新连续 OK 满 3 天。手动在终端跑、或显式给
-`--actions` 的运行不降频；想彻底关掉降频加 `--no-maintain`。
+如需要留证，先停止任务，再将 `.google-ip-vps/state/probe_history.jsonl` 下载到自己的电脑。该文件可能含自定义坐标，勿公开分享。**不需要备份时，可以直接卸载。**
 
-## 注意事项（部署前先看完）
+```bash
+bash vps.sh uninstall
+```
 
-1. **手机上绝对不要拿这个 IP 当 VPN 或代理出口。**
-   安卓的 Google 框架会自己往 Google 发定位数据，这部分流量有可能不走 VPN／代理通道，
-   哪怕你开了全局代理也一样。手机的真实位置（比如人就在国内）会顺着这条通道
-   源源不断地把这个 IP 往真实所在地喂，本工具喂的信号压不过它，拉不回来。
-   除非在服务器端把 Google 框架的定位流量过滤掉，或者把 Google 框架的
-   粗定位和精细定位直接关掉，否则别一边拿手机挂这个 IP、一边指望脚本把它拉回来。
+脚本会通知后台停止、等待运行锁释放，再删除本副本的 `.google-ip-vps/`，包括虚拟环境、Cookie、词库缓存、日志、运行记录和降频状态。如果无法确认目录归属或进程仍在运行，会拒绝删除。重复卸载安全。源码和上传的压缩包会保留，可在确认无需保留后从文件管理器删除。不会修改系统 Python、其他项目、原版的 `~/.ip-reanchor` 或手工创建的 cron。
 
-2. **确认送中后，第一步先向 Google 提交 IP 更正请求保底，再上脚本。**
-   官方表单：https://support.google.com/websearch/workflow/9308722
-   （Report IP problems，填被判错的 IP 和它实际所在的国家即可）。
-   Google 官方说明处理可能要一个月以上、也不会单独回复你，所以它只能当保底、不能等它：
-   提交完就照常在 VPS 上挂 cron 跑本工具，两条线并行，哪条先到都行。
+## 隐私与验证
 
-3. **整个网段都被送中的，拉不回来，别白费劲。**
-   如果同一个网段里大量 IP 都被判到中国，说明这个网段上正有大量真实中文语境流量
-   在持续喂养这个判定。本工具每 20 分钟一轮的信号量，和整个网段其他人的使用量
-   完全不在一个量级，信号被淹没、特征立不起来。部署前可以先 probe 同网段的
-   其他 IP 探一下，全段都是 CN 的，直接换 IP 或换机房。
-
-## 数据来源与许可
-
-区域坐标/语言锚点与种子词库来自 IP-Sentinel 的 `data/`（AGPL-3.0），只取了 Google 模块需要的字段；
-代码为重写实现。热搜词实时取自 Google Trends RSS。
+- 本副本单独设置 `REANCHOR_HOME`，运行目录默认为仅当前用户可访问。日志可能包含 IP、查询词和坐标。原版会在跨站请求间复用脚本自身的 Cookie。不要导入个人登录 Cookie。
+- 原版 `run --dry-run` 仍会联网查询 IP，并可能获取热搜。单独的 `fingerprint` 会访问第三方检测服务。只有 `regions` 用于本地地区列表检查。
+- 运行 `python3 -I -B -m unittest discover -s tests -v` 可离线验证。Linux 专用测试采用临时目录和模拟进程。仓库的手动验收工作流另做真实依赖安装、读取地区表和卸载，不进行 Google 搜索。
+- 参见[上游原文及数据来源](README.upstream.md)。上游地区配置和种子词来自 IP-Sentinel，保留其 AGPL-3.0 来源说明。
