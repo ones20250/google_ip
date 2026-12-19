@@ -1,0 +1,262 @@
+"""Manage a bounded Linux VPS trial without installing a service or editing cron."""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+HOME = BASE / ".google-ip-vps"
+OWNER = HOME / ".owner"
+MARKER = "google-ip-vps-v1\n"
+STATE = HOME / "state"
+PYTHON = HOME / "venv/bin/python"
+STOP = HOME / "stop"
+UNTIL = HOME / "until"
+INTERVAL = 20 * 60
+
+HELP = """bash vps.sh install                     安装隔离环境，不启动任务
+bash vps.sh regions                     查看地区列表
+bash vps.sh probe --region JP-Tokyo     仅探测一次
+bash vps.sh start 7 --region JP-Tokyo   后台试跑 7 天，到期停止
+bash vps.sh status                      查看状态与计划结束时间
+bash vps.sh logs                        查看运行日志和错误
+bash vps.sh history                     查看最近的探测记录
+bash vps.sh stop                        停止后台任务，保留数据
+bash vps.sh uninstall                   停止并删除本副本的环境和全部试跑数据
+也可单次调用原版 run、fingerprint。start 支持 --ipv4 / --ipv6、--bind 和自定义坐标。
+"""
+
+
+def managed(create=False):
+    if HOME.is_symlink():
+        raise SystemExit("拒绝操作符号链接目录")
+    if not HOME.exists():
+        if not create:
+            return False
+        HOME.mkdir(mode=0o700)
+        OWNER.write_text(MARKER, encoding="ascii")
+    if (not HOME.is_dir() or HOME.stat().st_uid != os.getuid()
+            or OWNER.is_symlink() or not OWNER.is_file()
+            or OWNER.read_text(encoding="ascii") != MARKER):
+        raise SystemExit(f"拒绝操作非本工具创建或非当前用户的目录 {HOME}")
+    return True
+
+
+def lock(fd):
+    import fcntl
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def check_env():
+    if not PYTHON.is_file():
+        raise SystemExit("请先运行 bash vps.sh install")
+    subprocess.run([PYTHON, "-I", "-B", "-c",
+                    "from curl_cffi import requests; from curl_cffi.const import CurlOpt, CurlIpResolve"],
+                   check=True)
+
+
+def install():
+    if sys.version_info < (3, 10) or sys.implementation.name != "cpython":
+        raise SystemExit("需要 CPython 3.10+ 和 venv")
+    if (HOME / "venv").is_symlink() or STATE.is_symlink():
+        raise SystemExit("拒绝使用链接作为虚拟环境或状态目录")
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    ready = HOME / ".ready"
+    ready.unlink(missing_ok=True)
+    subprocess.run([sys.executable, "-I", "-B", "-m", "venv", HOME / "venv"], check=True)
+    subprocess.run([PYTHON, "-I", "-B", "-m", "pip", "--isolated", "--no-cache-dir",
+                    "--disable-pip-version-check", "--no-input", "install", "--no-deps",
+                    "--only-binary=:all:", "--require-hashes", "-r", BASE / "requirements-vps.txt"],
+                   check=True)
+    check_env()
+    ready.touch()
+    print("安装完成，尚未启动。执行 bash vps.sh regions 查看地区。")
+
+
+def schedule(args):
+    parser = argparse.ArgumentParser(prog="bash vps.sh start", allow_abbrev=False)
+    parser.add_argument("days", type=int, help="试跑天数")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--region")
+    target.add_argument("--lat", type=float)
+    parser.add_argument("--lon", type=float)
+    parser.add_argument("--gl")
+    parser.add_argument("--hl")
+    parser.add_argument("--bind")
+    ip = parser.add_mutually_exclusive_group()
+    ip.add_argument("--ip-version", choices=["4", "6"])
+    ip.add_argument("--ipv4", action="store_true")
+    ip.add_argument("--ipv6", action="store_true")
+    opts = parser.parse_args(args)
+    if opts.days <= 0:
+        parser.error("天数须为正整数")
+    if opts.region is not None:
+        regions = json.loads((BASE / "regions.json").read_text(encoding="utf-8"))
+        if opts.region not in {r["code"] for r in regions["regions"]}:
+            parser.error("未知地区，请用 regions 确认")
+        if opts.lon is not None or opts.gl or opts.hl:
+            parser.error("--lon、--gl、--hl 仅用于坐标模式")
+    elif (opts.lon is None or not -90 <= opts.lat <= 90 or not -180 <= opts.lon <= 180):
+        parser.error("请指定有效的 --lat 和 --lon")
+    if opts.gl is not None and not (len(opts.gl) == 2 and opts.gl.isascii() and opts.gl.isalpha()):
+        parser.error("--gl 需要两位国家代码")
+    if not args[0].isdecimal():
+        parser.error("请将试跑天数放在 start 之后、地区选项之前")
+    return opts.days, args[1:]
+
+
+def command(args):
+    return [PYTHON, "-I", "-B", BASE / "reanchor.py", *args]
+
+
+def supervise(args, deadline, active):
+    # Only the supervisor signals its own child. Never kill a PID read from disk.
+    while time.monotonic() < deadline and not STOP.exists():
+        started = time.monotonic()
+        with subprocess.Popen(command(["run", *args]), pass_fds=(active,),
+                              stdout=subprocess.DEVNULL) as job:
+            while job.poll() is None:
+                if STOP.exists() or time.monotonic() >= deadline:
+                    job.terminate()
+                    try:
+                        job.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        job.kill()
+                        job.wait()
+                    return
+                time.sleep(1)
+            if job.returncode:
+                print(f"{datetime.now(timezone.utc).isoformat()} 运行退出码 {job.returncode}",
+                      file=sys.stderr, flush=True)
+        # Keep the upstream cron cadence. Missed slots never accumulate.
+        next_run = started + INTERVAL
+        while next_run <= time.monotonic():
+            next_run += INTERVAL
+        while time.monotonic() < min(next_run, deadline) and not STOP.exists():
+            time.sleep(1)
+
+
+def launch(args, active, control):
+    days, options = schedule(args)
+    seconds = days * 86400
+    deadline = time.monotonic() + seconds
+    end = datetime.fromtimestamp(time.time() + seconds, timezone.utc).isoformat(timespec="seconds")
+    STOP.unlink(missing_ok=True)
+    UNTIL.write_text(end, encoding="ascii")
+    with open(os.devnull, "r+") as null, (HOME / "worker.log").open("a") as errors:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(control)
+                os.setsid()
+                os.dup2(null.fileno(), 0)
+                os.dup2(null.fileno(), 1)
+                os.dup2(errors.fileno(), 2)
+                supervise(options, deadline, active)
+            except BaseException:
+                import traceback
+                traceback.print_exc(file=errors)
+                errors.flush()
+                os._exit(1)
+            os._exit(0)
+    print(f"已启动后台试跑，计划结束时间 {end}。用 bash vps.sh status 查看。")
+
+
+def stop(active):
+    if lock(active):
+        return
+    STOP.touch()
+    for _ in range(100):
+        if lock(active):
+            return
+        time.sleep(0.1)
+    raise SystemExit("任务仍在运行，未删除任何数据。请稍后重试。")
+
+
+def tail(path):
+    if path.is_file():
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for line in deque(stream, 20):
+                print(line.rstrip())
+
+
+def dispatch(action, args, control):
+    if not managed(create=action == "install"):
+        if action in ("stop", "status", "uninstall"):
+            print("未安装，无后台任务。")
+            return
+        raise SystemExit("请先运行 bash vps.sh install")
+    if action == "history":
+        return tail(STATE / "probe_history.jsonl")
+    if action == "logs":
+        tail(STATE / "reanchor.log")
+        return tail(HOME / "worker.log")
+    with (HOME / "active.lock").open("a") as file:
+        active = file.fileno()
+        if action in ("stop", "uninstall"):
+            stop(active)
+            if action == "uninstall":
+                if managed():
+                    shutil.rmtree(HOME)
+                print("已卸载，试跑环境和数据已清除，源码保留。")
+            else:
+                print("已停止，数据保留。")
+            return
+        idle = lock(active)
+        if action == "status":
+            if idle:
+                ready = (HOME / ".ready").is_file() and PYTHON.is_file()
+                print("已安装，后台未运行。" if ready else "安装未完成。")
+            else:
+                print("后台运行中，计划结束时间", UNTIL.read_text(encoding="ascii"))
+            return
+        if not idle:
+            raise SystemExit("已有后台任务，先用 stop 停止。")
+        if action == "install":
+            return install()
+        if not (HOME / ".ready").is_file():
+            raise SystemExit("安装未完成，请重新执行 bash vps.sh install")
+        if STATE.is_symlink() or (HOME / "venv").is_symlink():
+            raise SystemExit("拒绝使用链接作为虚拟环境或状态目录")
+        check_env()
+        if action == "start":
+            return launch(args, active, control)
+        raise SystemExit(subprocess.call(command([action, *args]), pass_fds=(active,)))
+
+
+def main(argv):
+    if not argv or argv[0] in ("help", "-h", "--help"):
+        print(HELP)
+        return
+    action, *args = argv
+    if action not in ("start", "regions", "probe", "fingerprint", "run"):
+        if args or action not in ("install", "stop", "uninstall", "status", "logs", "history"):
+            raise SystemExit(HELP)
+    os.umask(0o077)
+    os.environ["REANCHOR_HOME"] = str(STATE)
+    # Serialize management operations, including creation/removal of the runtime.
+    control = os.open(BASE, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if not lock(control):
+            raise SystemExit("有其他管理命令正在执行，请稍后重试。")
+        dispatch(action, args, control)
+    finally:
+        os.close(control)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, subprocess.CalledProcessError, OverflowError) as error:
+        sys.exit(f"操作失败，请检查 Python、venv、网络和文件权限。{error}")

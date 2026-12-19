@@ -1,0 +1,36 @@
+name: Linux VPS smoke test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check CLI, lockfile, trial expiry and mock worker lifecycle
+        run: |
+          bash -n vps.sh
+          python3 -I -B -m unittest discover -s tests -v
+      - name: Install pinned wheels and read the local region list
+        run: |
+          bash vps.sh install
+          bash vps.sh status
+          bash vps.sh regions > "$RUNNER_TEMP/regions.txt"
+          grep -F 'JP-Tokyo' "$RUNNER_TEMP/regions.txt"
+          test -f .google-ip-vps/.ready
+          test ! -e .google-ip-vps/state/probe_history.jsonl
+          test ! -e "$HOME/.ip-reanchor"
+      - name: Check cleanup
+        if: always()
+        run: |
+          bash vps.sh uninstall
+          bash vps.sh uninstall
+          test ! -e .google-ip-vps
+          git diff --exit-code

@@ -1,0 +1,120 @@
+"""Exercise the Linux VPS wrapper offline with a temporary home and fake worker."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import venv
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKER = """
+import fcntl, json, os, sys, time
+from pathlib import Path
+
+with Path(__file__).with_name("calls.jsonl").open("a") as calls:
+    fcntl.flock(calls, fcntl.LOCK_SH)
+    print("offline worker ready", file=sys.stderr, flush=True)
+    print(json.dumps([os.environ["REANCHOR_HOME"], sys.argv[1:]]), file=calls, flush=True)
+    time.sleep(30)
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires Linux process management")
+class VpsLinuxTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="vps test ")
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.project = self.home / "project"
+        self.project.mkdir()
+        for filename in ("vps.sh", "vps.py"):
+            shutil.copyfile(ROOT / filename, self.project / filename)
+        (self.project / "regions.json").write_text('{"regions":[{"code":"JP-Tokyo"}]}')
+        (self.project / "reanchor.py").write_text(WORKER)
+        self.data = self.project / ".google-ip-vps"
+        (self.data / "state").mkdir(parents=True)
+        (self.data / ".owner").write_text("google-ip-vps-v1\n")
+        (self.data / ".ready").touch()
+        env = self.data / "venv"
+        venv.EnvBuilder(with_pip=False, symlinks=True).create(env)
+        package = next(env.glob("lib/python*/site-packages")) / "curl_cffi"
+        package.mkdir()
+        (package / "__init__.py").write_text("requests = None\n")
+        (package / "const.py").write_text("CurlOpt = CurlIpResolve = None\n")
+        self.legacy = self.home / ".ip-reanchor"
+        self.legacy.mkdir()
+        self.env = dict(os.environ, HOME=str(self.home), REANCHOR_HOME=str(self.legacy))
+
+    def cli(self, *args, success=True):
+        result = subprocess.run(
+            ["bash", str(self.project / "vps.sh"), *args],
+            cwd=self.home, env=self.env, timeout=15,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        self.assertEqual(result.returncode == 0, success, (args, result.stdout))
+        return result.stdout
+
+    def test_start_once_and_stop_worker(self):
+        import fcntl
+
+        start = ("start", "7", "--region", "JP-Tokyo", "--ipv4")
+        calls = self.project / "calls.jsonl"
+        try:
+            self.cli(*start)
+            deadline = time.monotonic() + 5
+            while not (calls.exists() and calls.stat().st_size):
+                if time.monotonic() >= deadline:
+                    self.fail("worker did not start")
+                time.sleep(0.05)
+            end = (self.data / "until").read_text()
+            self.assertIn(end, self.cli("status"))
+            self.cli(*start, success=False)
+            self.assertIn("offline worker ready", self.cli("logs"))
+        finally:
+            self.cli("stop")
+        self.assertNotIn(end, self.cli("status"))
+        # The worker holds a shared lock until it exits. An orphan would block this.
+        with calls.open() as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual([json.loads(line) for line in stream], [
+                [str(self.data / "state"), ["run", "--region", "JP-Tokyo", "--ipv4"]]
+            ])
+
+    def test_history_reads_only_managed_state(self):
+        (self.legacy / "probe_history.jsonl").write_text('{"region":"legacy"}\n')
+        (self.data / "state/probe_history.jsonl").write_text('{"region":"JP-Tokyo"}\n')
+        self.assertEqual(self.cli("history").strip(), '{"region":"JP-Tokyo"}')
+
+    def test_uninstall_preserves_other_data(self):
+        unrelated = self.project / "state-backup"
+        unrelated.mkdir()
+        for directory in (self.legacy, unrelated):
+            (directory / "keep").write_text("untouched")
+        try:
+            self.cli("start", "1", "--region", "JP-Tokyo")
+            self.cli("uninstall")
+        finally:
+            self.cli("stop")
+        self.cli("uninstall")
+        self.assertFalse(self.data.exists())
+        self.assertEqual((self.project / "reanchor.py").read_text(), WORKER)
+        for directory in (self.legacy, unrelated):
+            self.assertEqual((directory / "keep").read_text(), "untouched")
+
+    def test_uninstall_rejects_symlink_even_with_owner_marker(self):
+        target = self.home / "other"
+        self.data.rename(target)
+        self.data.symlink_to(target, target_is_directory=True)
+        self.cli("uninstall", success=False)
+        self.assertTrue(self.data.is_symlink())
+        self.assertEqual((target / ".owner").read_text(), "google-ip-vps-v1\n")
+
+    def test_uninstall_rejects_unmarked_directory(self):
+        (self.data / ".owner").unlink()
+        self.cli("uninstall", success=False)
+        self.assertTrue((self.data / "state").is_dir())
