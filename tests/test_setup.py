@@ -1,0 +1,142 @@
+"""Check the fresh checkout guard, retained original engine and offline location selection."""
+
+import builtins
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+import hashlib
+from io import BytesIO, StringIO
+import json
+import os
+from pathlib import Path, PurePosixPath
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+BASE = Path(__file__).resolve().parents[1]
+with patch.object(sys, "path", [str(BASE), *sys.path]):
+    import reanchor
+    import vps
+    import vps_source
+
+
+class EnhancedTest(unittest.TestCase):
+    def test_original_cli_exact_blob_and_schedule(self):
+        original = BASE / "reanchor_upstream.py"
+        self.assertEqual(hashlib.sha256(original.read_bytes()).hexdigest(),
+                         "2cad3dc50ca4a9813a82b7f3192ecc0b66bd02a0bdeea72a2dac32f0eb9171f5")
+        self.assertEqual(vps.command(["regions"], original=True)[3], original)
+        options = ["--region", "US-Los_Angeles", "--ipv6"]
+        self.assertEqual(vps.schedule(["7", *options], original=True), (7, options))
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            vps.schedule(["7"], original=True)
+        self.assertEqual(vps.schedule(["7"]), (7, []))
+        self.assertEqual(vps.schedule(["7", "--auto-location"]), (7, ["--auto-location"]))
+
+    def test_default_and_manual_location(self):
+        la = {"lat": 34.0522, "lon": -118.2437, "gl": "US"}
+        for source, flags in [("ip", []), ("ip", ["--auto-location"]),
+                              ("manual", ["--lat", "34.0522", "--lon", "-118.2437"]),
+                              ("city", ["--region", "US-Los_Angeles"])]:
+            with self.subTest(source=source), patch.object(sys, "argv", ["cli", "probe", *flags]), \
+                    patch.object(reanchor, "make_logger"), patch.object(reanchor, "run_probe") as probe, \
+                    patch.object(reanchor, "public_ip", return_value="192.0.2.1") as exit_ip, \
+                    patch.object(reanchor.ip_location, "lookup", return_value=la) as lookup:
+                reanchor.main()
+                region = probe.call_args.args[0]
+                self.assertEqual({k: region[k] for k in la}, la)
+                self.assertEqual(region.get("location_source", "city"), source)
+                self.assertEqual(lookup.called, source == "ip")
+                exit_ip.assert_called_once()
+
+    def test_failed_ip_lookup_or_ambiguous_flags_never_start_actions(self):
+        for args in ([], ["--auto-location", "--region", "US-Los_Angeles"],
+                     ["--lat", "nan", "--lon", "0"], ["--lon", "1"], ["--dry-run"]):
+            with patch.object(sys, "argv", ["cli", "run", *args]), redirect_stderr(StringIO()), \
+                    redirect_stdout(StringIO()), patch.object(reanchor, "run_session") as run, \
+                    patch.object(reanchor, "public_ip", return_value="192.0.2.1") as exit_ip, \
+                    patch.object(reanchor.ip_location, "lookup",
+                                 side_effect=reanchor.ip_location.LocationError("测试失败")):
+                with self.assertRaises(SystemExit) as failure:
+                    reanchor.main()
+                self.assertEqual(failure.exception.code, 2 if args else 3)
+                self.assertEqual(exit_ip.called, not args)
+                run.assert_not_called()
+
+    def test_malformed_history_allows_future_streaks(self):
+        region = reanchor.load_regions()["US-Los_Angeles"]
+        args = SimpleNamespace(ip_version="4", exit_id="test")
+        row = json.dumps(dict(region=region["code"], target="US", ip_version="4", exit_id="test",
+                              ts=datetime.now(timezone.utc).isoformat(), verdict="OK"))
+        stream = StringIO("\n".join([row, "{", row, row]))
+        with patch.object(Path, "exists", return_value=True), patch.object(Path, "open", return_value=stream):
+            self.assertEqual(reanchor._ok_streak(region, args)[0], 2)
+
+    def test_mount_guard_with_escaped_space_and_path_boundary(self):
+        root = PurePosixPath("/tmp/a b")
+        line = b"36 35 0:1 / /tmp/a\\040b/state rw - tmpfs tmpfs rw\n"
+        with patch.object(builtins, "open", return_value=BytesIO(line)), self.assertRaises(SystemExit):
+            vps_source.reject_mounts(root)
+        with patch.object(builtins, "open", return_value=BytesIO(line.replace(b"b/state", b"b2/state"))):
+            vps_source.reject_mounts(root)
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires Linux directory and process semantics")
+class SourceTest(unittest.TestCase):
+    def setUp(self):
+        work = TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.home = Path(work.name).resolve()
+        self.project = self.home / "google-ip"
+        self.project.mkdir(mode=0o700)
+        self.state = self.project / ".google-ip-vps"
+        for name in ("vps.sh", "vps_source.py", "vps_children.py", "vps.py"):
+            (self.project / name).write_bytes((BASE / name).read_bytes())
+        self.env = dict(os.environ, HOME=str(self.home))
+
+    def provision(self):
+        with patch.dict(os.environ, {"HOME": str(self.home)}):
+            files = vps_source._inventory(self.project, self.state)
+        self.state.mkdir(mode=0o700)
+        (self.state / ".owner").write_text(vps.MARKER)
+        (self.state / "checkout.json").write_text(json.dumps(files))
+
+    def call(self, action):
+        return subprocess.run(["bash", self.project / "vps.sh", action], env=self.env,
+                              capture_output=True, text=True, timeout=15, cwd=self.home)
+
+    def test_changes_and_additions_protect_entire_checkout(self):
+        for kind in ("added", "edited", "mode", "link"):
+            with self.subTest(kind=kind):
+                self.provision()
+                file = self.project / ("vps.sh" if kind in ("edited", "mode") else "notes-" + kind)
+                if kind == "link":
+                    file.symlink_to(self.home)
+                elif kind == "mode":
+                    file.chmod(file.stat().st_mode ^ 0o100)
+                else:
+                    with file.open("a") as stream:
+                        stream.write("# user content\n")
+                result = self.call("uninstall")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(file.exists())
+                self.assertTrue((self.project / "vps.py").exists())
+                self.assertFalse(self.state.exists())
+
+    def test_unmodified_checkout_and_runtime_are_removed(self):
+        self.provision()
+        result = self.call("uninstall")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_failed_delete_retains_owner_and_allows_retry(self):
+        self.provision()
+        marker = self.state / ".owner"
+        with patch.multiple(vps, BASE=self.project, HOME=self.state, OWNER=marker), \
+                patch.object(Path, "rmdir", side_effect=PermissionError), self.assertRaises(PermissionError):
+            vps.clear_runtime()
+        self.assertEqual(marker.read_text(), vps.MARKER)
+        self.assertEqual(self.call("uninstall").returncode, 0)
+        self.assertFalse(self.state.exists())

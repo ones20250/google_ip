@@ -22,27 +22,20 @@ jobs:
       - name: Check CLI, lockfile, trial expiry and mock worker lifecycle
         run: |
           bash -n vps.sh
+          bash -n tests/linux_setup.sh
           python3 -I -B -m unittest discover -s tests -v
       - name: Install pinned wheels and read the local region list
         run: |
           bash vps.sh install
           bash vps.sh status
           bash vps.sh regions > "$RUNNER_TEMP/regions.txt"
-          grep -F 'JP-Tokyo' "$RUNNER_TEMP/regions.txt"
-          bash vps.sh run --region JP-Tokyo --dry-run --actions 1
+          grep -F 'US-Los_Angeles' "$RUNNER_TEMP/regions.txt"
+          bash vps.sh run --region US-Los_Angeles --dry-run --actions 1
           test -f .google-ip-vps/.ready
           test ! -e .google-ip-vps/state/probe_history.jsonl
           test ! -e "$HOME/.ip-reanchor"
-      - name: Test sandboxed Chromium with intercepted local fixtures
-        env:
-          REANCHOR_BROWSER_TEST: '1'
-        run: |
-          bash vps.sh install --browser
-          test -f .google-ip-vps/.browser-ready
-          export PLAYWRIGHT_BROWSERS_PATH="$PWD/.google-ip-vps/browsers"
-          export TMPDIR="$PWD/.google-ip-vps/tmp"
-          .google-ip-vps/venv/bin/python -I -B -m unittest discover -s tests -p 'test_browser_check.py' -v
-          test ! -e .google-ip-vps/state/probe_history.jsonl
+      - name: Test fresh install, Los Angeles location, live Chromium shutdown and empty HOME
+        run: bash tests/linux_setup.sh
       - name: Check cleanup
         if: always()
         run: |

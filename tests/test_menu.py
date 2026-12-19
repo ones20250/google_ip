@@ -1,0 +1,103 @@
+"""Exercise menu choices without installing packages or contacting any service."""
+
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import call, patch
+
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    import vps_menu
+
+
+BASE = Path("test project")
+REGIONS = '{"regions":[{"code":"US-Los_Angeles"}]}'
+
+
+def command(*args):
+    return call(["bash", str(BASE / "vps.sh"), *args], check=False)
+
+
+class MenuTest(unittest.TestCase):
+    def interact(self, *answers, ready=False, status=0):
+        output = StringIO()
+        with redirect_stdout(output), patch("builtins.input", side_effect=answers), \
+                patch.object(Path, "read_text", return_value=REGIONS), \
+                patch.object(Path, "is_file", return_value=ready), \
+                patch.object(vps_menu.subprocess, "run") as run:
+            run.return_value.returncode = status
+            vps_menu.menu(BASE)
+        self.output = output.getvalue()
+        return run.call_args_list
+
+    def test_entering_and_leaving_runs_nothing(self):
+        for answer in ("0", EOFError, KeyboardInterrupt):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.interact(answer), [])
+
+    def test_shortcuts_forward_only_the_selected_commands(self):
+        self.assertEqual(self.interact("1", "4", "5", "6", "7", "8", "0"), [
+            command("exits"), command("status"), command("logs"), command("history"),
+            command("stop"), command("install", "--browser"),
+        ])
+
+    def test_probe_by_number_or_code_without_browser(self):
+        self.assertEqual(self.interact("2", "3", "99", "1", "2", "3", "us-los_angeles", "0"), [
+            command("probe", "--region", "US-Los_Angeles"),
+            command("probe", "--region", "US-Los_Angeles"),
+        ])
+        self.assertIn("当前使用轻量模式", self.output)
+
+    def test_default_uses_auto_location_only_after_selecting_probe(self):
+        self.assertEqual(self.interact("2", "", "0"), [command("probe", "--auto-location")])
+        for warning in ("ipify", "ipwho.is", "城市级估计"):
+            self.assertIn(warning, self.output)
+
+    def test_coordinates_must_be_finite_in_range_and_country_optional(self):
+        actions = self.interact("2", "2", "oops", "nan", "-91", "34.0522", "inf", "181",
+                                "-118.2437", "12", "USA", "us", "2", "2", "-90", "180", "", "0")
+        self.assertEqual(actions, [
+            command("probe", "--lat", "34.0522", "--lon", "-118.2437", "--gl", "US"),
+            command("probe", "--lat", "-90.0", "--lon", "180.0"),
+        ])
+
+    def test_trial_defaults_to_seven_days_lightweight_even_if_browser_ready(self):
+        self.assertEqual(self.interact("3", "", "", "", "1", "0", ready=True), [
+            command("start", "7", "--auto-location"),
+        ])
+        self.assertIn("自动搜索", self.output)
+
+    def test_rejects_unlisted_regions_invalid_days_and_non_numeric_modes(self):
+        actions = self.interact("3", "3", "--browser", "1", "-1", "00", "5", "--allow-location",
+                                "2", "1", "0", ready=True)
+        self.assertEqual(actions, [command("start", "5", "--region", "US-Los_Angeles", "--browser")])
+
+    def test_location_explicit_and_does_not_persist_across_probes(self):
+        actions = self.interact("3", "2", "34.0522", "-118.2437", "US", "7", "3", "1",
+                                "2", "1", "", "0", ready=True)
+        self.assertEqual(actions, [
+            command("start", "7", "--lat", "34.0522", "--lon", "-118.2437", "--gl", "US",
+                    "--browser", "--allow-location"),
+            command("probe", "--auto-location"),
+        ])
+        self.assertIn("模拟选定坐标", self.output)
+        self.assertIn("家庭住址", self.output)
+
+    def test_cancel_or_interrupt_before_confirmation_runs_nothing(self):
+        for replies in (("2", "0"), ("2", "3", "0"), ("2", "2", ""), ("2", "2", "34", ""),
+                        ("3", "1", "0"), ("3", "1", "", "0"),
+                        ("3", "1", "", "", ""), ("2", "1", "2", ""),
+                        ("3", "1", "7", "3", KeyboardInterrupt), ("2", "1", "3", EOFError)):
+            with self.subTest(replies=replies):
+                self.assertEqual(self.interact(*replies, "0", ready=True), [])
+
+    def test_uninstall_needs_both_confirmations_then_exits(self):
+        self.assertEqual(self.interact("9", "", "9", "1", "", "0"), [])
+        self.assertEqual(self.interact("9", "1", "9"), [command("uninstall")])
+        self.assertIn("备份", self.output)
+
+    def test_failed_command_returns_to_menu(self):
+        self.assertEqual(self.interact("9", "1", "9", "4", "0", status=1),
+                         [command("uninstall"), command("status")])
+        self.assertIn("退出码 1", self.output)

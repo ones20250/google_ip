@@ -13,6 +13,7 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
 
 
 IP = "192.0.2.15"
+LOS_ANGELES = (34.0522, -118.2437)
 FOOTER = "Japan\nTokyo, Japan - From your IP address - Update location"
 PARSED = {"source": "ip", "country": "JP", "place": "Tokyo, Japan"}
 
@@ -45,6 +46,7 @@ class BrowserCheckTest(unittest.TestCase):
         return SimpleNamespace(status=self.status.get(url, 200), text=lambda: self.ip)
 
     def verify(self, expected=IP, **kwargs):
+        kwargs.setdefault("position", LOS_ANGELES)
         with patch.object(check, "sync_playwright", self.driver), \
                 patch.object(check, "parse_footer", self.parse):
             result = check.verify(expected, **kwargs)
@@ -63,6 +65,7 @@ class BrowserCheckTest(unittest.TestCase):
         self.footer.scroll_into_view_if_needed.assert_called_once()
         self.parse.assert_called_once_with(FOOTER)
         self.context.grant_permissions.assert_not_called()
+        self.context.set_geolocation.assert_not_called()
         self.button.click.assert_not_called()
         self.page.evaluate.assert_not_called()
 
@@ -96,12 +99,15 @@ class BrowserCheckTest(unittest.TestCase):
 
     def test_ipv6_normalized_and_only_exact_location_button_clicked_after_evidence(self):
         self.ip = "2001:db8::1\n"
+        self.context.set_geolocation.side_effect = lambda *a, **kw: self.parse.assert_called_once()
         self.context.grant_permissions.side_effect = lambda *a, **kw: self.parse.assert_called_once()
         result = self.verify("2001:0DB8:0:0:0:0:0:1", allow_location=True)
         self.assertEqual(result, {"status": "ok", "location": "clicked", "footer": PARSED,
                                   "permission": "granted", "reading": "available"})
         self.assertEqual(self.urls, [check._IP, check._SEARCH, "https://www.google.com/maps"])
         self.context.grant_permissions.assert_called_once_with(["geolocation"], origin="https://www.google.com")
+        self.context.set_geolocation.assert_called_once_with(
+            {"latitude": 34.0522, "longitude": -118.2437, "accuracy": 5000})
         self.page.get_by_role.assert_called_once_with("button", name=check._LOCATION)
         self.button.click.assert_called_once_with()
         self.page.evaluate.assert_called_once_with(check._READING)
@@ -109,6 +115,12 @@ class BrowserCheckTest(unittest.TestCase):
             self.assertRegex(name, check._LOCATION)
         for name in ("Share your location", "我的位置设置", "Accept all"):
             self.assertNotRegex(name, check._LOCATION)
+
+    def test_no_device_location_fallback(self):
+        for position in (None, (91, 0), (0, 181), (float("nan"), 1)):
+            result = self.verify(allow_location=True, position=position)
+            self.assertEqual(result["error"], "invalid_position")
+        self.launch.assert_not_called()
 
     def test_blocked_search_never_scrolls_or_grants_location(self):
         for code, redirect, status in (
@@ -180,10 +192,7 @@ class ChromiumFixtureTest(unittest.TestCase):
             check._IP: IP,
             check._SEARCH: '<div style="height:2500px">Outside footer</div>'
                            '<footer><span hidden>Hidden</span>' + FOOTER.replace("\n", "<br>") + '</footer>',
-            check._MAPS: '<script>Object.defineProperty(navigator, "geolocation", {value: {'
-                         'getCurrentPosition(ok, err) {setTimeout(() => err({code: 2}), 20)}'
-                         '}})</script>'
-                         '<button onclick="document.title+=1">Share your location</button>'
+            check._MAPS: '<button onclick="document.title+=1">Share your location</button>'
                          '<button aria-label="Your location" onclick="document.title+=2"></button>',
         }
         visited = []
@@ -213,11 +222,15 @@ class ChromiumFixtureTest(unittest.TestCase):
                 observed["clicks"] = context.pages[0].title()
                 observed["permission"] = context.pages[0].evaluate(
                     "async () => (await navigator.permissions.query({name: 'geolocation'})).state")
+                observed["point"] = context.pages[0].evaluate(
+                    "() => new Promise((ok,fail) => navigator.geolocation.getCurrentPosition("
+                    "p => ok([p.coords.latitude,p.coords.longitude]),fail,{timeout:5000}))")
 
         with patch.object(check, "_session", offline):
-            result = check.verify(IP, allow_location=True)
+            result = check.verify(IP, allow_location=True, position=LOS_ANGELES)
         self.assertEqual(result, {"status": "ok", "location": "clicked", "footer": PARSED,
-                                  "permission": "granted", "reading": "unavailable"})
+                                  "permission": "granted", "reading": "available"})
+        self.assertEqual(observed["point"], list(LOS_ANGELES))
         self.assertEqual(visited, list(pages))
         self.assertGreater(observed["scroll"], 0)
         self.assertEqual(observed["text"], FOOTER)

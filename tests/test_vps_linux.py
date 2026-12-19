@@ -32,7 +32,7 @@ class VpsLinuxTest(unittest.TestCase):
         self.home = Path(temp.name).resolve()
         self.project = self.home / "project"
         self.project.mkdir()
-        for filename in ("vps.sh", "vps.py"):
+        for filename in ("vps.sh", "vps.py", "vps_children.py", "vps_source.py", "vps_menu.py"):
             shutil.copyfile(ROOT / filename, self.project / filename)
         (self.project / "regions.json").write_text('{"regions":[{"code":"JP-Tokyo"}]}')
         (self.project / "reanchor.py").write_text(WORKER)
@@ -118,3 +118,14 @@ class VpsLinuxTest(unittest.TestCase):
         (self.data / ".owner").unlink()
         self.cli("uninstall", success=False)
         self.assertTrue((self.data / "state").is_dir())
+
+    def test_uninstall_never_creates_a_link_target(self):
+        for name in ("active.lock", "stop", "worker.log"):
+            link = self.data / name
+            external = self.home / "unrelated"
+            link.symlink_to(external)
+            self.cli("uninstall", success=False)
+            self.assertFalse(external.exists())
+            link.unlink()
+        self.cli("uninstall")
+        self.assertFalse(self.data.exists())

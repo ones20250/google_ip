@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -13,6 +14,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE))
+from vps_children import child_guard
+import vps_source
+
 HOME = BASE / ".google-ip-vps"
 OWNER = HOME / ".owner"
 MARKER = "google-ip-vps-v1\n"
@@ -24,12 +29,17 @@ HALTED = HOME / "halted"
 BROWSER_READY = HOME / ".browser-ready"
 INTERVAL = 20 * 60
 
-HELP = """bash vps.sh install                     安装隔离环境，不启动任务
+HELP = """~/google-ip/vps.sh                      打开中文菜单
+bash vps.sh setup                       首次安装专用副本，卸载时核对并清除未改源码
+bash vps.sh install                     安装隔离环境，不启动任务
 bash vps.sh install --browser           加装独立 Chromium 及离线启动检查
 bash vps.sh exits                       查看 IPv4、IPv6 和默认出口
 bash vps.sh regions                     查看地区列表
-bash vps.sh probe --region JP-Tokyo     仅探测一次
-bash vps.sh start 7 --region JP-Tokyo   后台试跑 7 天，到期停止
+bash vps.sh probe                       按 IP 出口定位并探测一次
+bash vps.sh start 7                     按出口定位，后台试跑 7 天
+bash vps.sh probe --region US-Los_Angeles  按洛杉矶预设探测
+bash vps.sh probe --lat 34.0522 --lon -118.2437 --gl US  手动设置经纬度
+bash vps.sh upstream regions            调用上游原脚本，使用独立数据目录
 bash vps.sh status                      查看状态与计划结束时间
 bash vps.sh logs                        查看运行日志和错误
 bash vps.sh history                     查看最近的探测记录
@@ -62,6 +72,55 @@ def lock(fd):
         return True
     except BlockingIOError:
         return False
+
+
+def runtime_environment():
+    # Keep Playwright, Chrome, pip and font caches under this copy, even if interrupted.
+    for name in ("profile", "tmp", "browsers"):
+        directory = HOME / name
+        if directory.is_symlink():
+            raise SystemExit("运行目录不能是符号链接")
+        directory.mkdir(mode=0o700, exist_ok=True)
+    profile = HOME / "profile"
+    os.environ.update(HOME=str(profile), TMPDIR=str(HOME / "tmp"),
+                      PLAYWRIGHT_BROWSERS_PATH=str(HOME / "browsers"),
+                      XDG_CACHE_HOME=str(profile / ".cache"), XDG_CONFIG_HOME=str(profile / ".config"),
+                      XDG_DATA_HOME=str(profile / ".local/share"), XDG_STATE_HOME=str(profile / ".local/state"))
+
+
+def active_file():
+    fd = os.open(HOME / "active.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+        os.close(fd)
+        raise SystemExit("拒绝使用异常的运行锁文件")
+    return os.fdopen(fd, "r+b")
+
+
+def clear_runtime():
+    vps_source.reject_mounts(HOME)
+    if not managed() or HOME.is_mount():
+        raise SystemExit("无法确认运行目录归属")
+    if not os.access(BASE, os.W_OK):
+        raise SystemExit("源码目录不可写，无法卸载。请检查权限后重试。")
+    identity = HOME.stat()
+    # If cleanup fails, retain the ownership marker so the user can retry.
+    for item in HOME.iterdir():
+        if item != OWNER:
+            if not item.is_symlink() and item.is_dir():
+                shutil.rmtree(item)
+            else:
+                item.unlink()
+    OWNER.unlink()
+    try:
+        HOME.rmdir()
+    except OSError:
+        if not HOME.is_symlink() and HOME.exists() and os.path.samestat(identity, HOME.stat()):
+            with OWNER.open("x", encoding="ascii") as marker:
+                marker.write(MARKER)
+        raise
+    if os.path.lexists(HOME):
+        raise SystemExit("卸载检查失败，运行目录仍存在。")
 
 
 def check_env():
@@ -104,12 +163,14 @@ def install(browser=False):
     print("安装完成，尚未启动。执行 bash vps.sh regions 查看地区。")
 
 
-def schedule(args):
+def schedule(args, original=False):
     parser = argparse.ArgumentParser(prog="bash vps.sh start", allow_abbrev=False)
     parser.add_argument("days", type=int, help="试跑天数")
-    target = parser.add_mutually_exclusive_group(required=True)
+    target = parser.add_mutually_exclusive_group(required=original)
     target.add_argument("--region")
     target.add_argument("--lat", type=float)
+    if not original:
+        target.add_argument("--auto-location", action="store_true")
     parser.add_argument("--lon", type=float)
     parser.add_argument("--gl")
     parser.add_argument("--hl")
@@ -122,6 +183,8 @@ def schedule(args):
     ip.add_argument("--ipv4", action="store_true")
     ip.add_argument("--ipv6", action="store_true")
     opts = parser.parse_args(args)
+    if original and (opts.browser or opts.allow_location or opts.expect_ip):
+        parser.error("上游原版不支持浏览器或出口锁定参数")
     if opts.allow_location and not opts.browser:
         parser.error("--allow-location 需要 --browser")
     if opts.browser and opts.bind:
@@ -137,6 +200,9 @@ def schedule(args):
             parser.error("未知地区，请用 regions 确认")
         if opts.lon is not None or opts.gl or opts.hl:
             parser.error("--lon、--gl、--hl 仅用于坐标模式")
+    elif opts.lat is None:
+        if opts.lon is not None or opts.gl is not None or opts.hl is not None:
+            parser.error("--lon、--gl、--hl 需要同时指定 --lat")
     elif (opts.lon is None or not -90 <= opts.lat <= 90 or not -180 <= opts.lon <= 180):
         parser.error("请指定有效的 --lat 和 --lon")
     if opts.gl is not None and not (len(opts.gl) == 2 and opts.gl.isascii() and opts.gl.isalpha()):
@@ -146,16 +212,17 @@ def schedule(args):
     return opts.days, args[1:]
 
 
-def command(args):
-    return [PYTHON, "-I", "-B", BASE / "reanchor.py", *args]
+def command(args, original=False):
+    script = "reanchor_upstream.py" if original else "reanchor.py"
+    return [PYTHON, "-I", "-B", BASE / script, *args]
 
 
-def supervise(args, deadline, active):
+def supervise(args, deadline, active, original=False):
     # Only the supervisor signals its own child. Never kill a PID read from disk.
     while time.monotonic() < deadline and not STOP.exists():
         started = time.monotonic()
-        with subprocess.Popen(command(["run", *args]), pass_fds=(active,),
-                              stdout=subprocess.DEVNULL) as job:
+        with child_guard(), subprocess.Popen(command(["run", *args], original), pass_fds=(active,),
+                                             stdout=subprocess.DEVNULL) as job:
             while job.poll() is None:
                 if STOP.exists() or time.monotonic() >= deadline:
                     job.terminate()
@@ -180,8 +247,8 @@ def supervise(args, deadline, active):
             time.sleep(1)
 
 
-def launch(args, active, control):
-    days, options = schedule(args)
+def launch(args, active, control, original=False):
+    days, options = schedule(args, original)
     seconds = days * 86400
     deadline = time.monotonic() + seconds
     end = datetime.fromtimestamp(time.time() + seconds, timezone.utc).isoformat(timespec="seconds")
@@ -197,7 +264,7 @@ def launch(args, active, control):
                 os.dup2(null.fileno(), 0)
                 os.dup2(null.fileno(), 1)
                 os.dup2(errors.fileno(), 2)
-                supervise(options, deadline, active)
+                supervise(options, deadline, active, original)
             except BaseException:
                 import traceback
                 traceback.print_exc(file=errors)
@@ -225,25 +292,40 @@ def tail(path):
                 print(line.rstrip())
 
 
-def dispatch(action, args, control):
+def dispatch(action, args, control, original=False):
+    first = action == "setup"
+    checkout = vps_source.record_install(BASE, HOME) if first else None
+    if first:
+        action = "install"
     if not managed(create=action == "install"):
         if action in ("stop", "status", "uninstall"):
             print("未安装，无后台任务。")
             return
         raise SystemExit("请先运行 bash vps.sh install")
+    if first:
+        (HOME / "checkout.json").write_text(json.dumps(checkout), encoding="utf-8")
+    state = HOME / "upstream" if original else STATE
+    os.environ["REANCHOR_HOME"] = str(state)
+    for path in (STATE, state, HOME / "venv", HOME / "worker.log", STOP, UNTIL, HALTED,
+                 BROWSER_READY, HOME / ".ready", state / "reanchor.log", state / "probe_history.jsonl"):
+        if path.is_symlink():
+            raise SystemExit("拒绝访问链接文件 " + path.name)
     if action == "history":
-        return tail(STATE / "probe_history.jsonl")
+        return tail(state / "probe_history.jsonl")
     if action == "logs":
-        tail(STATE / "reanchor.log")
+        tail(state / "reanchor.log")
         return tail(HOME / "worker.log")
-    with (HOME / "active.lock").open("a") as file:
+    with active_file() as file:
         active = file.fileno()
         if action in ("stop", "uninstall"):
             stop(active)
             if action == "uninstall":
-                if managed():
-                    shutil.rmtree(HOME)
-                print("已卸载，试跑环境和数据已清除，源码保留。")
+                plan = vps_source.cleanup_plan(BASE, HOME)
+                clear_runtime()
+                if plan is not None:
+                    vps_source.remove_checkout(BASE, HOME, plan)
+                else:
+                    print("卸载检查通过。后台已停止，运行目录已清除，源码保留。")
             else:
                 print("已停止，数据保留。")
             return
@@ -252,58 +334,69 @@ def dispatch(action, args, control):
             if idle:
                 ready = (HOME / ".ready").is_file() and PYTHON.is_file()
                 if HALTED.exists():
-                    print("已保护停止，请查看 logs，核实出口和访问限制。")
+                    print("已保护停止，请查看 logs，核实出口、定位和访问限制。")
                 else:
                     print("已安装，后台未运行。" if ready else "安装未完成。")
             else:
                 print("后台运行中，计划结束时间", UNTIL.read_text(encoding="ascii"))
+            print("浏览器已安装。" if BROWSER_READY.is_file() else "浏览器未安装。")
             return
         if not idle:
             raise SystemExit("已有后台任务，先用 stop 停止。")
         if "--browser" in args:
             if os.geteuid() == 0:
                 raise SystemExit("浏览器模式请使用普通用户，保留 Chromium 沙箱。")
-            for directory in (HOME / "browsers", HOME / "tmp"):
-                if directory.is_symlink():
-                    raise SystemExit("浏览器目录不能是符号链接")
-                directory.mkdir(mode=0o700, exist_ok=True)
-            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(HOME / "browsers")
-            os.environ["TMPDIR"] = str(HOME / "tmp")
             if action != "install" and not BROWSER_READY.is_file():
                 raise SystemExit("请先执行 bash vps.sh install --browser")
+        runtime_environment()
         if action == "install":
-            return install(browser=bool(args))
+            with child_guard():
+                return install(browser=bool(args))
         if not (HOME / ".ready").is_file():
             raise SystemExit("安装未完成，请重新执行 bash vps.sh install")
-        if STATE.is_symlink() or (HOME / "venv").is_symlink():
-            raise SystemExit("拒绝使用链接作为虚拟环境或状态目录")
         check_env()
         if action == "start":
-            return launch(args, active, control)
-        raise SystemExit(subprocess.call(command([action, *args]), pass_fds=(active,)))
+            return launch(args, active, control, original)
+        with child_guard():
+            raise SystemExit(subprocess.call(command([action, *args], original), pass_fds=(active,)))
 
 
 def main(argv):
+    os.umask(0o077)
+    if (not argv and sys.stdin.isatty()) or argv == ["menu"]:
+        from vps_menu import menu
+        return menu(BASE)
     if not argv or argv[0] in ("help", "-h", "--help"):
         print(HELP)
         return
+    original = argv[0] == "upstream"
+    if original:
+        argv = argv[1:]
+        if not argv or argv[0] not in ("start", "probe", "regions", "fingerprint", "run", "logs", "history"):
+            raise SystemExit("原版可选 regions、fingerprint、probe、run、start、logs、history")
     action, *args = argv
-    if action == "install":
+    if action in ("install", "setup"):
         if args not in ([], ["--browser"]):
             raise SystemExit(HELP)
     elif action not in ("start", "regions", "probe", "exits", "fingerprint", "run"):
         if args or action not in ("stop", "uninstall", "status", "logs", "history"):
             raise SystemExit(HELP)
-    os.umask(0o077)
-    os.environ["REANCHOR_HOME"] = str(STATE)
-    # Serialize management operations, including creation/removal of the runtime.
+    # A menu action spawns its own manager. Never keep this lock or its private HOME in the menu.
+    previous = dict(os.environ)
     control = os.open(BASE, os.O_RDONLY | os.O_DIRECTORY)
     try:
         if not lock(control):
             raise SystemExit("有其他管理命令正在执行，请稍后重试。")
-        dispatch(action, args, control)
+        dispatch(action, args, control, original)
     finally:
         os.close(control)
+        os.environ.clear()
+        os.environ.update(previous)
+    if action == "setup":
+        print("以后打开菜单请运行 ~/google-ip/vps.sh")
+        if sys.stdin.isatty():
+            from vps_menu import menu
+            menu(BASE)
 
 
 if __name__ == "__main__":

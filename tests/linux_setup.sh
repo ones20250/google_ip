@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Run only on a fresh runner with the checked-out private source as the local Git remote.
+set -euo pipefail
+src="$PWD"
+work="$(mktemp -d "$RUNNER_TEMP/google-ip-check.XXXXXXXX")"
+export HOME="$work/home"
+mkdir -m 700 "$HOME"
+unset XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME
+export RECORD_PIDS="$work/processes"
+git clone -q --no-local --no-tags --depth 1 "$src" "$HOME/google-ip"
+git -C "$HOME/google-ip" remote set-url origin https://ones20250@github.com/ones20250/google_ip.git
+cd "$HOME/google-ip"
+./vps.sh setup </dev/null
+printf '4\n0\n' | ./vps.sh menu
+./vps.sh upstream regions > "$work/regions"
+grep -F 'US-Los_Angeles' "$work/regions"
+./vps.sh run --lat 34.0522 --lon -118.2437 --gl US --dry-run --actions 1
+./vps.sh install --browser
+runtime="$PWD/.google-ip-vps"
+test -f "$runtime/.browser-ready"
+# The same real Chromium executable as production, with every page fulfilled by a fixture.
+(
+  export REANCHOR_BROWSER_TEST=1 PLAYWRIGHT_BROWSERS_PATH="$runtime/browsers" TMPDIR="$runtime/tmp"
+  export HOME="$runtime/profile"
+  "$runtime/venv/bin/python" -I -B -m unittest discover -s tests -p 'test_browser_check.py' -v
+)
+test ! -e "$runtime/state/probe_history.jsonl"
+
+# In this disposable clone only, substitute a worker that holds an offline browser open.
+# Write process IDs for post-uninstall assertions only. Never signal a PID from this file.
+cat > reanchor.py <<'PY'
+import os
+from pathlib import Path
+import time
+from playwright.sync_api import sync_playwright
+
+def descendants(pid):
+    yield pid
+    for children in Path(f"/proc/{pid}/task").glob("*/children"):
+        try:
+            pids = children.read_text().split()
+        except FileNotFoundError:
+            continue
+        for child in pids:
+            yield from descendants(int(child))
+
+with sync_playwright() as pw:
+    browser = pw.chromium.launch(chromium_sandbox=True)
+    page = browser.new_page()
+    page.set_content("<h1>Offline cleanup check</h1>")
+    assert page.title() == ""
+    processes = list(descendants(os.getpid()))
+    assert len(processes) >= 3
+    Path(os.environ["RECORD_PIDS"]).write_text(" ".join(map(str, processes)))
+    time.sleep(60)
+PY
+./vps.sh start 1 --region US-Los_Angeles --browser
+for n in {1..150}; do
+  if test -s "$RECORD_PIDS"; then break; fi
+  sleep 0.1
+done
+if ! test -s "$RECORD_PIDS"; then
+  ./vps.sh logs
+  ./vps.sh stop
+  exit 1
+fi
+# Restore the exact original contents before checking clean-checkout removal.
+cat "$src/reanchor.py" > reanchor.py
+cd "$HOME"
+~/google-ip/vps.sh uninstall
+test ! -e "$HOME/google-ip"
+for pid in $(cat "$RECORD_PIDS"); do
+  test ! -d "/proc/$pid" || { echo "Test child still present: $pid"; exit 1; }
+done
+test -z "$(ls -A "$HOME")" || { ls -A "$HOME"; exit 1; }
+echo "Verified empty test HOME and no recorded worker or browser processes after uninstall."

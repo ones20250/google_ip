@@ -111,12 +111,14 @@ class _Check:
         self.guard(_SEARCH)
         return parse_footer(text) if text else None
 
-    def locate(self, context, result):
+    def locate(self, context, result, position):
         self.visit(_MAPS)
         button = self.page.get_by_role("button", name=_LOCATION)
         if not self.visible(button.first, _MAPS) or button.count() != 1 or not button.is_enabled():
             result["location"] = "unavailable"
             return
+        # Set only the selected city point and only after recording Search evidence.
+        context.set_geolocation({"latitude": position[0], "longitude": position[1], "accuracy": 5000})
         context.grant_permissions(["geolocation"], origin=_GOOGLE)
         result["permission"] = "granted"
         self.guard(_MAPS)
@@ -130,7 +132,7 @@ class _Check:
         self.guard(_MAPS)
 
 
-def verify(expected_ip: str, allow_location: bool = False) -> dict:
+def verify(expected_ip: str, allow_location: bool = False, position=None) -> dict:
     """Compare exits before observing Search. A Maps click only records an attempt."""
     allow_location = allow_location is True
     result = {"status": "error", "footer": {"source": "unknown", "country": "", "place": ""},
@@ -140,6 +142,11 @@ def verify(expected_ip: str, allow_location: bool = False) -> dict:
         expected = ip_address((expected_ip or "").strip())
     except ValueError:
         return dict(result, status="exit_unknown")
+    if allow_location and not (
+            isinstance(position, tuple) and len(position) == 2
+            and all(type(number) in (int, float) for number in position)
+            and -90 <= position[0] <= 90 and -180 <= position[1] <= 180):
+        return dict(result, error="invalid_position")
     if sync_playwright is None:
         return dict(result, error="playwright_missing")
 
@@ -161,7 +168,7 @@ def verify(expected_ip: str, allow_location: bool = False) -> dict:
                 result["footer"] = footer
             if allow_location:
                 stage = "maps"
-                check.locate(context, result)
+                check.locate(context, result, position)
             stage = "browser_close"
         result["status"] = "ok" if footer else "no_footer"
     except _Stop as stop:

@@ -54,7 +54,7 @@ class WorkerTest(unittest.TestCase):
         rec = self.probe()
         self.assertEqual(rec["verdict"], "OK")
         self.assertEqual(rec["signals"]["google"]["source"], "browser_footer_ip")
-        self.verify.assert_called_once_with(IP, allow_location=True)
+        self.verify.assert_called_once_with(IP, allow_location=True, position=(REGION["lat"], REGION["lon"]))
         raw = self.history.read_text(encoding="utf-8")
         self.assertNotIn("Private district", raw)
         self.assertNotIn(IP, raw)

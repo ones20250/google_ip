@@ -19,14 +19,13 @@ ip-reanchor — Google「送中」拉回工具（从 IP-Sentinel 的 mod_google 
 用法：
   python3 reanchor.py regions                     # 列出可选区域
   python3 reanchor.py exits                       # 并行检查双栈及默认出口
-  python3 reanchor.py probe   --region JP-Tokyo   # 只做三核自检，看当前判定
-  python3 reanchor.py run     --region JP-Tokyo   # 跑一轮养护 + 自检
-  python3 reanchor.py run     --region JP-Tokyo --dry-run   # 只打印计划
+  python3 reanchor.py probe                       # 默认按出口 IP 定位
+  python3 reanchor.py probe   --region US-Los_Angeles   # 按洛杉矶预设核对
+  python3 reanchor.py run     --region US-Los_Angeles --dry-run   # 只打印计划
   python3 reanchor.py fingerprint                 # 自查出口 IP + TLS 指纹
 
   也可以不用城市、直接给经纬度（语言/国家没给时自动借最近城市的）：
-  python3 reanchor.py run --lat 35.6812 --lon 139.7671
-  python3 reanchor.py run --lat 47.6062 --lon -122.3321 --gl US --hl en-US
+  python3 reanchor.py run --lat 34.0522 --lon -118.2437 --gl US --hl en-US
 
   --ipv4 / --ipv6 仅约束 curl_cffi。可选 Chromium 使用系统路由，先复核出口。
 """
@@ -52,6 +51,7 @@ BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 import evidence_check
+import ip_location
 STATE_DIR = Path(os.environ.get("REANCHOR_HOME", Path.home() / ".ip-reanchor"))
 TIMEOUT = 15
 
@@ -175,7 +175,8 @@ def build_custom_region(lat, lon, gl, hl, regions):
     """经纬度自定义区域：--gl/--hl 没给时，借地理上最近的内置城市的国家与语言。"""
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         raise ValueError(f"经纬度超出范围: lat={lat}, lon={lon}")
-    nearest = min(regions.values(),
+    same_country = [r for r in regions.values() if gl and geo_code(r) == gl.upper()]
+    nearest = min(same_country or regions.values(),
                   key=lambda r: (r["lat"] - lat) ** 2 + (r["lon"] - lon) ** 2)
     borrowed = gl is None or hl is None
     gl = (gl or nearest["gl"]).upper()
@@ -358,15 +359,16 @@ def read_signal(transport, url, parser):
         return {"country": "", "source": "error", "error": type(exc).__name__}
 
 
-def browser_evidence(args, ip, target, log):
+def browser_evidence(args, ip, region, log):
     from browser_check import verify
 
     # User-initiated checks always run. Scheduled checks share a daily limit per exit.
-    marker = STATE_DIR / f"browser_{args.exit_id}_{target}.time"
+    marker = STATE_DIR / f"browser_{args.exit_id}_{geo_code(region)}.time"
     if args.cmd == "run":
         if marker.exists() and time.time() - marker.stat().st_mtime < 86400:
             return {"status": "not_due"}
-    result = verify(ip, allow_location=args.allow_location)
+    position = (region["lat"], region["lon"]) if args.allow_location else None
+    result = verify(ip, allow_location=args.allow_location, position=position)
     if args.cmd == "run" and result["status"] in ("ok", "no_footer"):
         marker.touch()
     footer = result.get("footer") or {}
@@ -393,7 +395,7 @@ def run_probe(region, args, ip, log, *, blocked=False):
     browser = {}
     conflict = any(s["source"] == "conflict" for s in signals.values())
     if args.browser and not blocked:
-        browser = browser_evidence(args, ip, target, log)
+        browser = browser_evidence(args, ip, region, log)
         footer = browser.get("footer") or {}
         if browser["status"] == "ok" and footer.get("source") == "ip" and footer.get("country"):
             original = signals["google"]["country"]
@@ -416,6 +418,7 @@ def run_probe(region, args, ip, log, *, blocked=False):
     rec = {"ts": datetime.now(timezone.utc).isoformat(), "region": region["code"],
            "target": target, "ip_version": args.ip_version or "any", "exit_id": args.exit_id,
            "jump": google, "yt_premium": prem, "yt_music": music, "verdict": result,
+           "location_source": region.get("location_source", "city"),
            "signals": signals, "browser": browser}
     with open(STATE_DIR / "probe_history.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -455,13 +458,20 @@ def _ok_streak(region, args):
     last = start = None
     count = 0
     try:
-        with path.open(encoding="utf-8") as stream:
+        with path.open(encoding="utf-8", errors="replace") as stream:
             for line in stream:
-                rec = json.loads(line)
+                try:
+                    rec = json.loads(line)
+                    stamp = datetime.fromisoformat(rec["ts"])
+                    if stamp.tzinfo is None:
+                        raise ValueError("missing time zone")
+                except (ValueError, TypeError, KeyError):
+                    last = start = None
+                    count = 0
+                    continue
                 if (rec.get("region"), rec.get("target"), rec.get("ip_version"), rec.get("exit_id")) != (
                         region["code"], geo_code(region), args.ip_version or "any", args.exit_id):
                     continue
-                stamp = datetime.fromisoformat(rec["ts"])
                 if last is not None and not 0 <= (stamp - last).total_seconds() <= 12 * 3600:
                     start, count = None, 0
                 last = stamp
@@ -608,8 +618,12 @@ def run_session(region, args, log, ip):
         return False
     log("INFO", f"词库: {len(keywords)} 条（来源 {src}）")
 
-    home_lat, home_lon = home_for_ip(ip, region)
-    log("INFO", f"虚拟住址: {home_lat}, {home_lon}（{region['name']} 锚点 ±1.3km 内按 IP 定死，跨轮不变；每动作再抖 ±11m）")
+    fixed = region.get("location_source") in ("ip", "manual")
+    if fixed:
+        home_lat, home_lon = region["lat"], region["lon"]
+    else:
+        home_lat, home_lon = home_for_ip(ip, region)
+    log("INFO", f"地图基准坐标 {home_lat}, {home_lon}")
 
     lang_qs = f"hl={urllib.parse.quote(region['hl'])}&gl={region['gl']}"
     # Never reuse the former unscoped cookie dictionary across unrelated sites.
@@ -633,8 +647,8 @@ def run_session(region, args, log, ip):
             kw = map_local_term(region)
         else:
             kw = random.choice(keywords)
-        lat = jitter_coord(home_lat, 1)
-        lon = jitter_coord(home_lon, 1)
+        lat = home_lat if fixed else jitter_coord(home_lat, 1)
+        lon = home_lon if fixed else jitter_coord(home_lon, 1)
         url = build_action(kind, platform, region, kw, lat, lon, lang_qs)
         headers = dict(headers_base)
         if kind in referers and random.random() < 0.7:
@@ -670,6 +684,17 @@ def run_session(region, args, log, ip):
     return True
 
 
+def region_from_exit(args, ip, regions):
+    try:
+        point = ip_location.lookup(Transport("chrome", args.bind, args.ip_version), ip)
+    except ip_location.LocationError as error:
+        print(f"{error} 请核对出口，或手动选择城市、经纬度。", file=sys.stderr)
+        sys.exit(3)
+    region = build_custom_region(point["lat"], point["lon"], point["gl"], None, regions)
+    region.update(code="AUTO-" + point["gl"], location_source="ip")
+    return region
+
+
 def main():
     ap = argparse.ArgumentParser(description="Google 送中拉回（IP-Sentinel Google 模块的独立重写版）")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -687,15 +712,16 @@ def main():
     add_ip_version(fp)
     for name in ("probe", "run"):
         p = sub.add_parser(name, allow_abbrev=False)
+        p.add_argument("--auto-location", action="store_true", help="按出口 IP 估算经纬度（默认）")
         p.add_argument("--expect-ip", type=ipaddress.ip_address, help="核验完整公网 IP，不符即停止")
         p.add_argument("--browser", action="store_true", help="使用独立 Chromium 核实搜索页脚")
         p.add_argument("--allow-location", action="store_true", help="仅在核实页脚后临时允许地图读取位置")
         add_ip_version(p)
-        p.add_argument("--region", default=None, help="如 JP-Tokyo（先用 regions 查）；与 --lat/--lon 二选一")
-        p.add_argument("--lat", type=float, default=None, help="自定义纬度，如 35.6812（须与 --lon 成对）")
-        p.add_argument("--lon", type=float, default=None, help="自定义经度，如 139.7671（须与 --lat 成对）")
-        p.add_argument("--gl", default=None, help="自定义坐标的目标国家码，如 JP/US/GB（默认借最近城市的）")
-        p.add_argument("--hl", default=None, help="自定义坐标的语言，如 ja/en-US（默认借最近城市的）")
+        p.add_argument("--region", default=None, help="如 US-Los_Angeles，与 --lat/--lon 二选一")
+        p.add_argument("--lat", type=float, default=None, help="自定义纬度，如 34.0522（须与 --lon 成对）")
+        p.add_argument("--lon", type=float, default=None, help="自定义经度，如 -118.2437（须与 --lat 成对）")
+        p.add_argument("--gl", default=None, help="自定义坐标的目标国家码，如 US（默认借最近城市的）")
+        p.add_argument("--hl", default=None, help="自定义坐标的语言，如 en-US（默认借最近城市的）")
         p.add_argument("--bind", default=None, help="绑定出口 IP 或网卡名（多 IP 机器用）")
         if name == "run":
             p.add_argument("--actions", type=int, default=0, help="本轮动作数，默认随机 5-8")
@@ -743,29 +769,40 @@ def main():
         ap.error("--gl 需要两位国家代码")
     if args.region and args.lat is not None:
         ap.error("地区和坐标只能选择一组")
+    if args.auto_location and (args.region is not None or args.lat is not None):
+        ap.error("--auto-location 不能与地区、手动坐标同时使用")
+    if args.lat is None and (args.gl is not None or args.hl is not None):
+        ap.error("--gl 和 --hl 仅用于手动坐标")
     if (args.lat is None) != (args.lon is None):
         print("--lat 和 --lon 必须成对给")
         sys.exit(2)
+    ip = None
     if args.lat is not None:
         try:
             region = build_custom_region(args.lat, args.lon, args.gl, args.hl, regions)
+            region["location_source"] = "manual"
         except ValueError as e:
             print(str(e))
             sys.exit(2)
-    elif args.region:
+    elif args.region is not None:
         region = regions.get(args.region)
         if not region:
             print(f"未知区域 {args.region}，先跑: python3 reanchor.py regions")
             sys.exit(2)
     else:
-        print("必须给 --region 或 --lat/--lon 其中一组")
-        sys.exit(2)
+        if getattr(args, "dry_run", False):
+            ap.error("离线预览请指定 --region US-Los_Angeles 或手动经纬度")
+        ip = confirm_exit(args)
+        region = region_from_exit(args, ip, regions)
     log = make_logger(region["code"])
+    source = {"manual": "手动", "ip": "出口 IP 估算"}.get(region.get("location_source"), "预设城市")
+    log("INFO", f"定位来源 {source}，目标 {geo_code(region)}，纬度 {region['lat']}，经度 {region['lon']}")
     if args.cmd == "run" and args.dry_run:
         args.exit_id = "offline"
         run_session(region, args, log, "unknown")
         return
-    ip = confirm_exit(args)
+    if ip is None:
+        ip = confirm_exit(args)
     if args.cmd == "run":
         mode = decide_maintain(region, args, log)
         if mode == "skip":
