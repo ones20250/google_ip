@@ -1,6 +1,7 @@
 """Manage a bounded Linux VPS trial without installing a service or editing cron."""
 
 import argparse
+import ipaddress
 import json
 import os
 import shutil
@@ -19,9 +20,13 @@ STATE = HOME / "state"
 PYTHON = HOME / "venv/bin/python"
 STOP = HOME / "stop"
 UNTIL = HOME / "until"
+HALTED = HOME / "halted"
+BROWSER_READY = HOME / ".browser-ready"
 INTERVAL = 20 * 60
 
 HELP = """bash vps.sh install                     安装隔离环境，不启动任务
+bash vps.sh install --browser           加装独立 Chromium 及离线启动检查
+bash vps.sh exits                       查看 IPv4、IPv6 和默认出口
 bash vps.sh regions                     查看地区列表
 bash vps.sh probe --region JP-Tokyo     仅探测一次
 bash vps.sh start 7 --region JP-Tokyo   后台试跑 7 天，到期停止
@@ -30,7 +35,8 @@ bash vps.sh logs                        查看运行日志和错误
 bash vps.sh history                     查看最近的探测记录
 bash vps.sh stop                        停止后台任务，保留数据
 bash vps.sh uninstall                   停止并删除本副本的环境和全部试跑数据
-也可单次调用原版 run、fingerprint。start 支持 --ipv4 / --ipv6、--bind 和自定义坐标。
+probe、run、start 可加 --expect-ip 地址、--browser 和 --allow-location。
+浏览器仅用系统路由，不能配合 --bind。定位需显式开启，每次临时授权。
 """
 
 
@@ -66,7 +72,13 @@ def check_env():
                    check=True)
 
 
-def install():
+def install_wheels(name):
+    subprocess.run([PYTHON, "-I", "-B", "-m", "pip", "--isolated", "--no-cache-dir",
+                    "--disable-pip-version-check", "--no-input", "install", "--no-deps",
+                    "--only-binary=:all:", "--require-hashes", "-r", BASE / name], check=True)
+
+
+def install(browser=False):
     if sys.version_info < (3, 10) or sys.implementation.name != "cpython":
         raise SystemExit("需要 CPython 3.10+ 和 venv")
     if (HOME / "venv").is_symlink() or STATE.is_symlink():
@@ -75,12 +87,20 @@ def install():
     ready = HOME / ".ready"
     ready.unlink(missing_ok=True)
     subprocess.run([sys.executable, "-I", "-B", "-m", "venv", HOME / "venv"], check=True)
-    subprocess.run([PYTHON, "-I", "-B", "-m", "pip", "--isolated", "--no-cache-dir",
-                    "--disable-pip-version-check", "--no-input", "install", "--no-deps",
-                    "--only-binary=:all:", "--require-hashes", "-r", BASE / "requirements-vps.txt"],
-                   check=True)
+    install_wheels("requirements-vps.txt")
     check_env()
     ready.touch()
+    if browser:
+        BROWSER_READY.unlink(missing_ok=True)
+        install_wheels("requirements-browser.txt")
+        subprocess.run([PYTHON, "-I", "-B", "-m", "playwright", "install",
+                        "--only-shell", "chromium"], check=True)
+        # An empty launch checks shared libraries and sandbox support without network access.
+        subprocess.run([PYTHON, "-I", "-B", "-c",
+                        "from playwright.sync_api import sync_playwright\n"
+                        "with sync_playwright() as pw:\n"
+                        "    pw.chromium.launch(chromium_sandbox=True).close()"], check=True)
+        BROWSER_READY.touch()
     print("安装完成，尚未启动。执行 bash vps.sh regions 查看地区。")
 
 
@@ -94,11 +114,21 @@ def schedule(args):
     parser.add_argument("--gl")
     parser.add_argument("--hl")
     parser.add_argument("--bind")
+    parser.add_argument("--expect-ip", type=ipaddress.ip_address)
+    parser.add_argument("--browser", action="store_true")
+    parser.add_argument("--allow-location", action="store_true")
     ip = parser.add_mutually_exclusive_group()
     ip.add_argument("--ip-version", choices=["4", "6"])
     ip.add_argument("--ipv4", action="store_true")
     ip.add_argument("--ipv6", action="store_true")
     opts = parser.parse_args(args)
+    if opts.allow_location and not opts.browser:
+        parser.error("--allow-location 需要 --browser")
+    if opts.browser and opts.bind:
+        parser.error("Chromium 不能使用 --bind")
+    family = "4" if opts.ipv4 else "6" if opts.ipv6 else opts.ip_version
+    if opts.expect_ip and family and str(opts.expect_ip.version) != family:
+        parser.error("--expect-ip 与指定协议族不一致")
     if opts.days <= 0:
         parser.error("天数须为正整数")
     if opts.region is not None:
@@ -139,6 +169,9 @@ def supervise(args, deadline, active):
             if job.returncode:
                 print(f"{datetime.now(timezone.utc).isoformat()} 运行退出码 {job.returncode}",
                       file=sys.stderr, flush=True)
+                if job.returncode == 3:
+                    HALTED.touch()
+                    return
         # Keep the upstream cron cadence. Missed slots never accumulate.
         next_run = started + INTERVAL
         while next_run <= time.monotonic():
@@ -153,6 +186,7 @@ def launch(args, active, control):
     deadline = time.monotonic() + seconds
     end = datetime.fromtimestamp(time.time() + seconds, timezone.utc).isoformat(timespec="seconds")
     STOP.unlink(missing_ok=True)
+    HALTED.unlink(missing_ok=True)
     UNTIL.write_text(end, encoding="ascii")
     with open(os.devnull, "r+") as null, (HOME / "worker.log").open("a") as errors:
         pid = os.fork()
@@ -217,14 +251,28 @@ def dispatch(action, args, control):
         if action == "status":
             if idle:
                 ready = (HOME / ".ready").is_file() and PYTHON.is_file()
-                print("已安装，后台未运行。" if ready else "安装未完成。")
+                if HALTED.exists():
+                    print("已保护停止，请查看 logs，核实出口和访问限制。")
+                else:
+                    print("已安装，后台未运行。" if ready else "安装未完成。")
             else:
                 print("后台运行中，计划结束时间", UNTIL.read_text(encoding="ascii"))
             return
         if not idle:
             raise SystemExit("已有后台任务，先用 stop 停止。")
+        if "--browser" in args:
+            if os.geteuid() == 0:
+                raise SystemExit("浏览器模式请使用普通用户，保留 Chromium 沙箱。")
+            for directory in (HOME / "browsers", HOME / "tmp"):
+                if directory.is_symlink():
+                    raise SystemExit("浏览器目录不能是符号链接")
+                directory.mkdir(mode=0o700, exist_ok=True)
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(HOME / "browsers")
+            os.environ["TMPDIR"] = str(HOME / "tmp")
+            if action != "install" and not BROWSER_READY.is_file():
+                raise SystemExit("请先执行 bash vps.sh install --browser")
         if action == "install":
-            return install()
+            return install(browser=bool(args))
         if not (HOME / ".ready").is_file():
             raise SystemExit("安装未完成，请重新执行 bash vps.sh install")
         if STATE.is_symlink() or (HOME / "venv").is_symlink():
@@ -240,8 +288,11 @@ def main(argv):
         print(HELP)
         return
     action, *args = argv
-    if action not in ("start", "regions", "probe", "fingerprint", "run"):
-        if args or action not in ("install", "stop", "uninstall", "status", "logs", "history"):
+    if action == "install":
+        if args not in ([], ["--browser"]):
+            raise SystemExit(HELP)
+    elif action not in ("start", "regions", "probe", "exits", "fingerprint", "run"):
+        if args or action not in ("stop", "uninstall", "status", "logs", "history"):
             raise SystemExit(HELP)
     os.umask(0o077)
     os.environ["REANCHOR_HOME"] = str(STATE)

@@ -18,6 +18,7 @@ ip-reanchor — Google「送中」拉回工具（从 IP-Sentinel 的 mod_google 
 
 用法：
   python3 reanchor.py regions                     # 列出可选区域
+  python3 reanchor.py exits                       # 并行检查双栈及默认出口
   python3 reanchor.py probe   --region JP-Tokyo   # 只做三核自检，看当前判定
   python3 reanchor.py run     --region JP-Tokyo   # 跑一轮养护 + 自检
   python3 reanchor.py run     --region JP-Tokyo --dry-run   # 只打印计划
@@ -27,25 +28,30 @@ ip-reanchor — Google「送中」拉回工具（从 IP-Sentinel 的 mod_google 
   python3 reanchor.py run --lat 35.6812 --lon 139.7671
   python3 reanchor.py run --lat 47.6062 --lon -122.3321 --gl US --hl en-US
 
-  双栈机器要指定养哪个地址：--ip-version 4 / --ip-version 6（或 --ipv4 / --ipv6），
-  探针、养护动作、词库抓取、出口 IP 检测全程同一协议族，不给则跟随系统默认。
+  --ipv4 / --ipv6 仅约束 curl_cffi。可选 Chromium 使用系统路由，先复核出口。
 """
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import random
-import re
+import signal
 import sys
 import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
+# Python -I omits the script directory. Only trust modules next to this script.
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+import evidence_check
 STATE_DIR = Path(os.environ.get("REANCHOR_HOME", Path.home() / ".ip-reanchor"))
 TIMEOUT = 15
 
@@ -90,6 +96,7 @@ class Transport:
             if opts:
                 kw["curl_options"] = opts
             r = cffi_requests.get(url, **kw)
+            self.final_url = r.url
             new_cookies = {}
             try:
                 new_cookies = r.cookies.get_dict()
@@ -103,8 +110,10 @@ class Transport:
         opener = urllib.request.build_opener(NoRedirect() if not allow_redirects else urllib.request.HTTPRedirectHandler())
         try:
             with opener.open(req, timeout=TIMEOUT) as resp:
+                self.final_url = resp.geturl()
                 return resp.status, dict(resp.headers), resp.read().decode("utf-8", "replace"), {}
         except urllib.error.HTTPError as e:
+            self.final_url = e.geturl()
             body = e.read().decode("utf-8", "replace") if e.fp else ""
             return e.code, dict(e.headers or {}), body, {}
 
@@ -195,14 +204,14 @@ def fetch_trending(region, ip_version=None, interface=None):
     也走 impersonate 传输并跟随 --ip-version，免得词库请求从另一条协议栈漏出去。"""
     url = f"https://trends.google.com/trending/rss?geo={geo_code(region)}"
     try:
-        if HAVE_CFFI:
-            t = Transport("chrome142", interface, ip_version)
-            _, _, text, _ = t.get(url, headers={"User-Agent": PERSONAS[0][3]})
-            root = ET.fromstring(text.encode())
-        else:
-            req = urllib.request.Request(url, headers={"User-Agent": PERSONAS[0][3]})
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                root = ET.fromstring(resp.read())
+        t = Transport("chrome142", interface, ip_version)
+        status, _, text, _ = t.get(url, headers={"User-Agent": PERSONAS[0][3]})
+        if is_blocked(status, t.final_url, text):
+            print("热搜请求受限，已停止。", file=sys.stderr)
+            sys.exit(3)
+        if status != 200:
+            return []
+        root = ET.fromstring(text.encode())
         words = [it.find("title").text.strip() for it in root.findall("./channel/item")
                  if it.find("title") is not None and it.find("title").text]
         return words
@@ -211,7 +220,7 @@ def fetch_trending(region, ip_version=None, interface=None):
 
 
 def load_keywords(region, log, ip_version=None, interface=None):
-    """词库优先级：24h 内的实时热搜缓存 > 仓库种子词库 > 实时现拉。"""
+    """优先读取 24h 缓存，再尝试热搜，网络故障时回退到种子词库。"""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     cache = STATE_DIR / f"kw_{region['country']}.json"
     if cache.exists() and time.time() - cache.stat().st_mtime < 24 * 3600:
@@ -253,20 +262,50 @@ def make_logger(region_code):
 
 
 def public_ip(interface=None, ip_version=None):
+    """Validate the reply and address family before using an egress identity."""
+    url = {"4": "https://api.ipify.org/", "6": "https://api6.ipify.org/"}.get(
+        ip_version, "https://api64.ipify.org/")
+    if not HAVE_CFFI and (interface or ip_version):
+        return "unknown"
     try:
-        if HAVE_CFFI:
-            kw = dict(timeout=8, impersonate="chrome")
-            if interface:
-                kw["interface"] = interface
-            opts = _ipresolve(ip_version)
-            if opts:
-                kw["curl_options"] = opts
-            return cffi_requests.get("https://api.ip.sb/ip", **kw).text.strip()
-        req = urllib.request.Request("https://api.ip.sb/ip")
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            return resp.read().decode().strip()
+        status, _, body, _ = Transport("chrome", interface, ip_version).get(
+            url, allow_redirects=False)
+        if status != 200 or len(body) > 64 or "%" in body:
+            return "unknown"
+        ip = ipaddress.ip_address(body.strip())
+        if ip.is_unspecified or ip.is_multicast or (ip_version and str(ip.version) != ip_version):
+            return "unknown"
+        return str(ip)
     except Exception:
         return "unknown"
+
+
+def show_exits(interface):
+    if not HAVE_CFFI:
+        sys.exit("双栈检测需要 curl_cffi，请先安装依赖")
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(lambda family: public_ip(interface, family), ("4", "6", None)))
+    for name, result in zip(("IPv4", "IPv6", "默认"), results):
+        print(f"{name}  {result if result != 'unknown' else '未测通'}")
+    if all(result == "unknown" for result in results):
+        sys.exit("未能核实出口，请检查网络和绑定参数")
+
+
+def confirm_exit(args):
+    if not HAVE_CFFI and (args.bind or args.ip_version or args.expect_ip or args.browser):
+        sys.exit("需要 curl_cffi 才能确保指定的出口生效")
+    expected = ipaddress.ip_address(args.expect_ip) if args.expect_ip else None
+    if expected and args.ip_version and str(expected.version) != args.ip_version:
+        sys.exit("--expect-ip 与指定协议族不一致")
+    family = args.ip_version or (str(expected.version) if expected else None)
+    ip = public_ip(args.bind, family)
+    if ip == "unknown" or (expected and ipaddress.ip_address(ip) != expected):
+        print("出口未测通或与登记地址不同，已中止。请运行 exits 复核。", file=sys.stderr)
+        sys.exit(3)
+    args.exit_id = hashlib.sha256(ip.encode()).hexdigest()[:16]
+    if HAVE_CFFI:
+        args.ip_version = str(ipaddress.ip_address(ip).version)
+    return ip
 
 
 def jitter_coord(base, range_units):
@@ -288,73 +327,111 @@ def home_for_ip(ip, region):
 
 
 # --------------------------------------------------------------------------
-# 三核自检（与原版同一套判据：跳转 / YT Premium / YT Music）
-# --------------------------------------------------------------------------
-YT_GL_RE = re.compile(r'"(?:contentRegion|countryCode|INNERTUBE_CONTEXT_GL|GL)":"([A-Za-z]{2})"')
-DOMAIN_GL = {"com": "US", "com.hk": "HK", "com.tw": "TW", "co.jp": "JP", "co.uk": "GB",
-             "co.kr": "KR", "co.in": "IN", "co.id": "ID", "co.th": "TH", "com.sg": "SG",
-             "com.my": "MY", "com.au": "AU", "com.br": "BR", "com.mx": "MX",
-             "com.ar": "AR", "co.za": "ZA", "cn": "CN"}
+# Regional evidence is collected without user cookies or a forced locale.
+PROBES = (
+    ("google", "https://www.google.com/", evidence_check.google_signal),
+    ("yt_premium", "https://www.youtube.com/premium", evidence_check.youtube_signal),
+    ("yt_music", "https://music.youtube.com/", evidence_check.youtube_signal),
+)
 
 
-def probe_jump(t: Transport):
-    _, headers, _, _ = t.get("http://www.google.com/", allow_redirects=False)
-    loc = headers.get("location") or headers.get("Location") or ""
-    if not loc:
-        return "US"
-    if ".google.cn" in loc or "gl=CN" in loc:
-        return "CN"
-    m = re.search(r"gl=([A-Za-z]{2})", loc)
-    if m:
-        return m.group(1).upper()
-    m = re.search(r"google\.([a-z.]+)", loc)
-    if m:
-        dom = m.group(1).rstrip(".")
-        if dom in DOMAIN_GL:
-            return DOMAIN_GL[dom]
-        tail = dom.split(".")[-1].upper()
-        return tail if len(tail) == 2 else "US"
-    return ""
+def is_blocked(status, url, text):
+    return (status in (401, 403, 429) or urllib.parse.urlsplit(url).path.startswith("/sorry")
+            or "unusual traffic from your computer network" in text.lower()
+            or "检测到您的计算机网络发出了不寻常的流量" in text)
 
 
-def probe_yt(t: Transport, url):
-    _, _, text, _ = t.get(url)
-    if "www.google.cn" in text:
-        return "CN"
-    m = YT_GL_RE.search(text)
-    return m.group(1).upper() if m else ""
+def read_signal(transport, url, parser):
+    try:
+        status, _, text, _ = transport.get(url)
+        final_url = getattr(transport, "final_url", url)
+        if is_blocked(status, final_url, text):
+            source = "blocked"
+        elif urllib.parse.urlsplit(final_url).hostname != urllib.parse.urlsplit(url).hostname:
+            source = "redirect"
+        elif status != 200:
+            source = "http_error"
+        else:
+            return {**parser(text), "http": status}
+        return {"country": "", "source": source, "http": status}
+    except Exception as exc:
+        return {"country": "", "source": "error", "error": type(exc).__name__}
 
 
-def run_probe(region, interface, log, ip_version=None):
-    # 探针用干净的现代 Chrome 人设裸跑，不带养护 Cookie（原版 v4.2.3 的修正）
-    t = Transport("chrome142", interface, ip_version)
-    jump = probe_jump(t)
-    prem = probe_yt(t, "https://www.youtube.com/premium")
-    music = probe_yt(t, "https://music.youtube.com/")
+def browser_evidence(args, ip, target, log):
+    from browser_check import verify
+
+    # User-initiated checks always run. Scheduled checks share a daily limit per exit.
+    marker = STATE_DIR / f"browser_{args.exit_id}_{target}.time"
+    if args.cmd == "run":
+        if marker.exists() and time.time() - marker.stat().st_mtime < 86400:
+            return {"status": "not_due"}
+    result = verify(ip, allow_location=args.allow_location)
+    if args.cmd == "run" and result["status"] in ("ok", "no_footer"):
+        marker.touch()
+    footer = result.get("footer") or {}
+    # No need to retain a neighbourhood name, even when the source is an IP.
+    footer.pop("place", None)
+    log("BROWSER", f"浏览器={result['status']} 页脚来源={footer.get('source', 'unknown')} "
+        f"地区={footer.get('country') or '未知'} 定位操作={result.get('location', 'off')} "
+        f"权限={result.get('permission', 'off')} 读数={result.get('reading', 'not_requested')} "
+        f"{result.get('error', '')}".strip())
+    return result
+
+
+def run_probe(region, args, ip, log, *, blocked=False):
+    t = Transport("chrome142", args.bind, args.ip_version)
     target = geo_code(region)
-    vals = [v for v in (jump, prem, music) if v]
-    if not vals:
-        verdict = "PROBE_FAIL（三核全灭，可能被风控拦）"
-    elif "CN" in vals:
-        verdict = "CN_LOCKED（已被判到中国，送中）"
-    elif prem == target or music == target:
-        verdict = f"OK（目标 {target} 达成；Jump={jump or '无'} Prem={prem or '无'} Music={music or '无'}）"
+    signals = {}
+    for name, url, parser in PROBES:
+        if blocked:
+            signals[name] = {"country": "", "source": "skipped"}
+        else:
+            signals[name] = read_signal(t, url, parser)
+            blocked = signals[name]["source"] == "blocked"
+
+    browser = {}
+    conflict = any(s["source"] == "conflict" for s in signals.values())
+    if args.browser and not blocked:
+        browser = browser_evidence(args, ip, target, log)
+        footer = browser.get("footer") or {}
+        if browser["status"] == "ok" and footer.get("source") == "ip" and footer.get("country"):
+            original = signals["google"]["country"]
+            if original and original != footer["country"]:
+                conflict = True
+            elif not original:
+                signals["google"] = {"country": footer["country"], "source": "browser_footer_ip",
+                                     "homepage": signals["google"]}
+        blocked = browser["status"] == "blocked"
+    google, prem, music = (signals[name]["country"] for name, *_ in PROBES)
+    browser_failed = browser.get("status") not in (None, "ok", "not_due", "no_footer")
+    if blocked:
+        result = "BLOCKED"
+    elif conflict:
+        result = "CONFLICT"
     else:
-        verdict = f"DRIFT（目标 {target}，实际 Jump={jump or '无'} Prem={prem or '无'} Music={music or '无'}）"
+        result = evidence_check.verdict(target, google, prem, music)
+        if result == "OK" and browser_failed:
+            result = "PARTIAL"
     rec = {"ts": datetime.now(timezone.utc).isoformat(), "region": region["code"],
-           "ip_version": ip_version or "any",
-           "jump": jump, "yt_premium": prem, "yt_music": music, "verdict": verdict}
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+           "target": target, "ip_version": args.ip_version or "any", "exit_id": args.exit_id,
+           "jump": google, "yt_premium": prem, "yt_music": music, "verdict": result,
+           "signals": signals, "browser": browser}
     with open(STATE_DIR / "probe_history.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    log("PROBE", verdict)
+    detail = " ".join(f"{name}={item['country'] or '-'}({item['source']})"
+                      for name, item in signals.items())
+    log("PROBE", f"{result} 目标={target} 出口={args.exit_id} {detail}")
+    if blocked or browser_failed:
+        log("WARN", "检测受限、浏览器出错或出口无法核实，已停止。请人工检查。")
+        sys.exit(3)
     return rec
 
 
 # --------------------------------------------------------------------------
 # 保养模式（自动降频）：探针连续 OK 满 3 天后，治疗频自动降为保养频
 #   - 每 6 小时一轮轻动作（2 个动作 + 探针），每天一轮全量动作压舱
-#   - 其余 cron 唤醒直接跳过，不发请求
+#   - 其他轮次核对出口后跳过
 #   - 探针一旦不再 OK，连续 OK 中断，自动回到每轮全量，直到重新连续 OK 满 3 天
 # cron 不用改，还是每 20 分钟唤醒；降频决策全在脚本内。手动跑（终端）和
 # 显式 --actions 的运行不降频；--no-maintain 可整体关掉。
@@ -366,38 +443,38 @@ MAINTAIN_FULL_HOURS = 24      # 保养期全量压舱间隔
 MAINTAIN_LIGHT_ACTIONS = 2
 
 
-def _maintain_key(region, ip_version):
-    return f"{region['code']}|{ip_version or 'any'}"
+def _maintain_key(region, args):
+    return f"{region['code']}|{geo_code(region)}|{args.ip_version or 'any'}|{args.exit_id}"
 
 
-def _ok_streak(region, ip_version):
-    """读探针历史，返回尾部连续 OK 的 (条数, 起始时间)；无记录返回 (0, None)。"""
+def _ok_streak(region, args):
+    """Require recent, continuous evidence from the same exit, country and IP family."""
     path = STATE_DIR / "probe_history.jsonl"
     if not path.exists():
         return 0, None
-    want_v = ip_version or "any"
-    recs = []
+    last = start = None
+    count = 0
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
                 rec = json.loads(line)
-            except Exception:
-                continue
-            if rec.get("region") == region["code"] and rec.get("ip_version", "any") == want_v:
-                recs.append(rec)
-    except Exception:
-        return 0, None
-    count, start = 0, None
-    for rec in reversed(recs):
-        if str(rec.get("verdict", "")).startswith("OK"):
-            count += 1
-            try:
-                start = datetime.fromisoformat(rec["ts"])
-            except Exception:
-                pass
-        else:
-            break
-    return count, start
+                if (rec.get("region"), rec.get("target"), rec.get("ip_version"), rec.get("exit_id")) != (
+                        region["code"], geo_code(region), args.ip_version or "any", args.exit_id):
+                    continue
+                stamp = datetime.fromisoformat(rec["ts"])
+                if last is not None and not 0 <= (stamp - last).total_seconds() <= 12 * 3600:
+                    start, count = None, 0
+                last = stamp
+                if rec.get("verdict") == "OK":
+                    start = start or stamp
+                    count += 1
+                else:
+                    start, count = None, 0
+        if last and 0 <= (datetime.now(timezone.utc) - last).total_seconds() <= 12 * 3600:
+            return count, start
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return 0, None
 
 
 def decide_maintain(region, args, log):
@@ -405,7 +482,7 @@ def decide_maintain(region, args, log):
     if (getattr(args, "no_maintain", False) or args.dry_run or args.actions
             or sys.stdout.isatty()):
         return None
-    count, start = _ok_streak(region, args.ip_version)
+    count, start = _ok_streak(region, args)
     if count < MAINTAIN_MIN_OK_RECORDS or start is None:
         return None
     ok_days = (datetime.now(timezone.utc) - start).total_seconds() / 86400
@@ -418,7 +495,7 @@ def decide_maintain(region, args, log):
             state = json.loads(state_file.read_text(encoding="utf-8"))
         except Exception:
             state = {}
-    key = _maintain_key(region, args.ip_version)
+    key = _maintain_key(region, args)
     mine = state.get(key, {})
     now = datetime.now(timezone.utc)
 
@@ -512,23 +589,21 @@ def build_action(kind, persona_platform, region, kw, lat, lon, lang_qs):
     return PLATFORM_PROBES[persona_platform]
 
 
-def run_session(region, args, log):
-    ipv = getattr(args, "ip_version", None)
-    if args.bind and ipv:
-        bind_is_v6 = ":" in args.bind
-        if (ipv == "6") != bind_is_v6:
-            log("WARN", f"--bind 的地址族与 --ip-version {ipv} 不一致，以 --bind 为准时请核对")
-    ip = public_ip(args.bind, ipv)
-    if ip == "unknown":
-        log("WARN", "拿不到出口 IP，人设锚定退化为随机")
+def run_session(region, args, log, ip):
+    ipv = args.ip_version
     pool = persona_pool_for_ip(ip)
     _, pname, impersonate, ua, platform = pick_persona(pool)
     fam = f"IPv{ipv}" if ipv else "跟随系统（未指定 v4/v6）"
-    log("INFO", f"出口 IP: {ip} | 协议族: {fam} | 人设: {pname}（池内 {len(pool)} 台固定设备）| 指纹: {impersonate}")
+    log("INFO", f"出口标识: {args.exit_id} | 协议族: {fam} | 人设: {pname} | 指纹: {impersonate}")
     if not HAVE_CFFI:
         log("WARN", "未装 curl_cffi，当前是降级传输，指纹与 UA 对不齐，--ip-version 也不会生效。先 uv sync")
 
-    keywords, src = load_keywords(region, log, ipv, args.bind)
+    if args.dry_run:
+        seed = BASE_DIR / "seed_keywords" / f"kw_{region['country']}.txt"
+        keywords = seed.read_text(encoding="utf-8").splitlines() if seed.exists() else ["preview"]
+        src = "offline"
+    else:
+        keywords, src = load_keywords(region, log, ipv, args.bind)
     if not keywords:
         return False
     log("INFO", f"词库: {len(keywords)} 条（来源 {src}）")
@@ -537,13 +612,14 @@ def run_session(region, args, log):
     log("INFO", f"虚拟住址: {home_lat}, {home_lon}（{region['name']} 锚点 ±1.3km 内按 IP 定死，跨轮不变；每动作再抖 ±11m）")
 
     lang_qs = f"hl={urllib.parse.quote(region['hl'])}&gl={region['gl']}"
-    cookie_file = STATE_DIR / f"cookies_{hashlib.md5(ip.encode()).hexdigest()[:10]}.json"
-    cookies = {}
-    if cookie_file.exists():
+    # Never reuse the former unscoped cookie dictionary across unrelated sites.
+    cookie_file = STATE_DIR / f"cookies_by_host_{args.exit_id}.json"
+    by_host = {}
+    if not args.dry_run and cookie_file.exists():
         try:
-            cookies = json.loads(cookie_file.read_text(encoding="utf-8"))
-        except Exception:
-            cookies = {}
+            by_host = json.loads(cookie_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
 
     total = args.actions if args.actions else random.randint(5, 8)
     headers_base = {"User-Agent": ua, "Accept-Language": accept_language(region)}
@@ -567,21 +643,30 @@ def run_session(region, args, log):
             log("DRY", f"动作[{i}/{total}] {kind:<8} {url[:110]}")
             continue
         try:
-            code, _, _, new_cookies = t.get(url, headers=headers, cookies=cookies)
+            host = urllib.parse.urlsplit(url).hostname
+            cookies = by_host.setdefault(host, {})
+            code, response_headers, text, new_cookies = t.get(
+                url, headers=headers, cookies=cookies, allow_redirects=False)
+            if is_blocked(code, t.final_url, text) or "/sorry/" in (
+                    response_headers.get("location") or response_headers.get("Location") or ""):
+                log("WARN", f"动作请求返回限制或验证码 (HTTP {code})，停止试跑")
+                if not args.no_probe:
+                    run_probe(region, args, ip, log, blocked=True)
+                sys.exit(3)
             cookies.update({k: v for k, v in new_cookies.items() if v})
             if 200 <= code < 400:
                 referers[kind] = url
             log("EXEC", f"动作[{i}/{total}] {kind:<8} HTTP {code} | {kw[:24]} | {lat},{lon}")
         except Exception as e:
-            log("WARN", f"动作[{i}/{total}] {kind} 失败: {type(e).__name__}: {e}")
+            log("WARN", f"动作[{i}/{total}] {kind} 失败: {type(e).__name__}")
         if i < total:
             wait = random.randint(1, 3) if args.fast else random.randint(45, 75)
             log("WAIT", f"模拟阅读停留 {wait}s")
             time.sleep(wait)
 
     if not args.dry_run:
-        cookie_file.write_text(json.dumps(cookies, ensure_ascii=False), encoding="utf-8")
-        log("INFO", f"Cookie 已存回（{len(cookies)} 条），身份连续性保留")
+        cookie_file.write_text(json.dumps(by_host, ensure_ascii=False), encoding="utf-8")
+        log("INFO", f"Cookie 按站点保存（{len(by_host)} 个主机）")
     return True
 
 
@@ -589,20 +674,22 @@ def main():
     ap = argparse.ArgumentParser(description="Google 送中拉回（IP-Sentinel Google 模块的独立重写版）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("regions")
+    exits = sub.add_parser("exits", help="检查双栈和默认出口")
+    exits.add_argument("--bind", help="可选网络接口")
 
     def add_ip_version(p):
-        p.add_argument("--ip-version", choices=["4", "6"], default=None,
-                       help="强制出口协议族：4 只用 IPv4、6 只用 IPv6（等同 curl -4/-6）；不给则跟随系统")
-        # 注意：不能用 -4/-6 短旗，会让 argparse 把 --lon -121.9 的负数经度当成选项
-        p.add_argument("--ipv4", dest="ip_version", action="store_const", const="4",
-                       help="同 --ip-version 4")
-        p.add_argument("--ipv6", dest="ip_version", action="store_const", const="6",
-                       help="同 --ip-version 6")
+        ip = p.add_mutually_exclusive_group()
+        ip.add_argument("--ip-version", choices=["4", "6"], help="指定 HTTP 传输协议族")
+        ip.add_argument("--ipv4", dest="ip_version", action="store_const", const="4")
+        ip.add_argument("--ipv6", dest="ip_version", action="store_const", const="6")
 
     fp = sub.add_parser("fingerprint")
     add_ip_version(fp)
     for name in ("probe", "run"):
-        p = sub.add_parser(name)
+        p = sub.add_parser(name, allow_abbrev=False)
+        p.add_argument("--expect-ip", type=ipaddress.ip_address, help="核验完整公网 IP，不符即停止")
+        p.add_argument("--browser", action="store_true", help="使用独立 Chromium 核实搜索页脚")
+        p.add_argument("--allow-location", action="store_true", help="仅在核实页脚后临时允许地图读取位置")
         add_ip_version(p)
         p.add_argument("--region", default=None, help="如 JP-Tokyo（先用 regions 查）；与 --lat/--lon 二选一")
         p.add_argument("--lat", type=float, default=None, help="自定义纬度，如 35.6812（须与 --lon 成对）")
@@ -619,6 +706,9 @@ def main():
                            help="关掉保养模式自动降频，每轮都全量跑")
     args = ap.parse_args()
 
+    if args.cmd == "exits":
+        show_exits(args.bind)
+        return
     regions = load_regions()
     if args.cmd == "regions":
         for r in regions.values():
@@ -645,6 +735,14 @@ def main():
             print("未装 curl_cffi，无法做指纹自查")
         return
 
+    if args.allow_location and not args.browser:
+        ap.error("--allow-location 必须同时使用 --browser")
+    if args.browser and (args.bind or getattr(args, "no_probe", False)):
+        ap.error("浏览器使用系统路由，不能搭配 --bind 或 --no-probe")
+    if args.gl is not None and not (len(args.gl) == 2 and args.gl.isascii() and args.gl.isalpha()):
+        ap.error("--gl 需要两位国家代码")
+    if args.region and args.lat is not None:
+        ap.error("地区和坐标只能选择一组")
     if (args.lat is None) != (args.lon is None):
         print("--lat 和 --lon 必须成对给")
         sys.exit(2)
@@ -663,7 +761,11 @@ def main():
         print("必须给 --region 或 --lat/--lon 其中一组")
         sys.exit(2)
     log = make_logger(region["code"])
-    # 保养模式决策放在错峰休眠之前：判为 skip 的轮次直接退出，不浪费等待也不发请求
+    if args.cmd == "run" and args.dry_run:
+        args.exit_id = "offline"
+        run_session(region, args, log, "unknown")
+        return
+    ip = confirm_exit(args)
     if args.cmd == "run":
         mode = decide_maintain(region, args, log)
         if mode == "skip":
@@ -675,12 +777,16 @@ def main():
         jitter = random.randint(0, 180)
         log("INFO", f"后台唤醒，随机错峰休眠 {jitter}s")
         time.sleep(jitter)
-    if args.cmd == "probe":
-        run_probe(region, args.bind, log, args.ip_version)
-    else:
-        if run_session(region, args, log) and not args.no_probe and not args.dry_run:
-            run_probe(region, args.bind, log, args.ip_version)
+    if args.cmd == "run":
+        if not run_session(region, args, log, ip) or args.no_probe:
+            return
+        if confirm_exit(args) != ip:
+            log("WARN", "本轮出口发生变化，不将结果写入原出口历史")
+            sys.exit(3)
+    run_probe(region, args, ip, log)
 
 
 if __name__ == "__main__":
+    # Allow temporary Playwright contexts to close on supervisor stop.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     main()

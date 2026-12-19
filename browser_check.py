@@ -1,0 +1,172 @@
+"""One optional, unauthenticated Chromium check. Never persist the browser profile."""
+
+from contextlib import closing, contextmanager
+from ipaddress import ip_address
+import re
+from urllib.parse import urlsplit
+
+from evidence_check import parse_footer
+
+try:
+    from playwright.sync_api import TimeoutError as BrowserTimeout, sync_playwright
+except ImportError:
+    sync_playwright = None
+    BrowserTimeout = TimeoutError
+
+
+_IP = "https://api64.ipify.org/"
+_GOOGLE = "https://www.google.com"
+_SEARCH = _GOOGLE + "/search?q=calendar"
+_MAPS = _GOOGLE + "/maps"
+_FOOTER = ":is(#fbar, #footcnt, #foot, #footer, footer, [role=contentinfo]):visible"
+_LOCATION = re.compile(r"^(Your location|我的位置)$", re.I)
+_CAPTCHA = re.compile(r"unusual traffic|not a robot|异常流量|異常流量|不是机器人|不是機器人", re.I)
+_CONSENT = re.compile(r"before you continue to Google|在继续访问 Google|在繼續使用 Google", re.I)
+
+# Discard the position in the browser. The outer timer also bounds a stalled provider.
+_READING = """() => new Promise(resolve => {
+    if (!navigator.geolocation) return resolve("unavailable")
+    const timer = setTimeout(() => resolve("timeout"), 5000)
+    const done = state => { clearTimeout(timer); resolve(state) }
+    navigator.geolocation.getCurrentPosition(
+        () => done("available"),
+        e => done(e.code === 1 ? "denied" : e.code === 3 ? "timeout" : "unavailable"),
+        {timeout: 5000}
+    )
+})"""
+
+
+class _Stop(Exception):
+    """Only fixed status codes may be reported to the caller."""
+
+
+@contextmanager
+def _session():
+    with sync_playwright() as engine, closing(
+        engine.chromium.launch(headless=True, chromium_sandbox=True)
+    ) as browser, closing(browser.new_context(service_workers="block")) as context:
+        context.set_default_navigation_timeout(20_000)
+        context.set_default_timeout(5_000)
+        yield context
+
+
+class _Check:
+    def __init__(self, page):
+        self.page = page
+        self.limited = False
+        page.on("response", self._observe)
+
+    def _observe(self, response):
+        if response.status == 429:
+            self.limited = True
+
+    def guard(self, target, status=200):
+        page = self.page
+        url = urlsplit(page.url)
+        if self.limited or status in (401, 403, 429) or url.path.startswith("/sorry"):
+            raise _Stop("blocked")
+        if (url.hostname or "").startswith("consent.google."):
+            raise _Stop("consent")
+        if not 200 <= status < 300:
+            raise _Stop("http_error")
+        if target == _IP:
+            if page.url != _IP:
+                raise _Stop("unexpected_page")
+            return
+        if (page.locator('#captcha-form, .g-recaptcha, iframe[src*="/recaptcha/"]').count()
+                or page.get_by_text(_CAPTCHA).first.is_visible()):
+            raise _Stop("blocked")
+        if (page.locator('form[action*="consent.google."], iframe[src*="consent.google."]').count()
+                or page.get_by_text(_CONSENT).first.is_visible()):
+            raise _Stop("consent")
+        path = urlsplit(target).path
+        if (url.scheme != "https" or url.netloc != "www.google.com"
+                or not (url.path == path or url.path.startswith(path + "/"))):
+            raise _Stop("unexpected_page")
+
+    def visit(self, target):
+        if self.limited:
+            raise _Stop("blocked")
+        response = self.page.goto(target, wait_until="domcontentloaded")
+        self.guard(target, response.status if response else 0)
+        return response
+
+    def visible(self, locator, target):
+        try:
+            locator.wait_for(state="visible")
+        except BrowserTimeout:
+            self.guard(target)
+            return False
+        self.guard(target)
+        return True
+
+    def footer(self):
+        self.visit(_SEARCH)
+        footer = self.page.locator(_FOOTER).last
+        if not self.visible(footer, _SEARCH):
+            return None
+        footer.scroll_into_view_if_needed()
+        self.guard(_SEARCH)
+        text = footer.inner_text().strip()
+        self.guard(_SEARCH)
+        return parse_footer(text) if text else None
+
+    def locate(self, context, result):
+        self.visit(_MAPS)
+        button = self.page.get_by_role("button", name=_LOCATION)
+        if not self.visible(button.first, _MAPS) or button.count() != 1 or not button.is_enabled():
+            result["location"] = "unavailable"
+            return
+        context.grant_permissions(["geolocation"], origin=_GOOGLE)
+        result["permission"] = "granted"
+        self.guard(_MAPS)
+        result["location"] = "failed"
+        button.click()
+        result["location"] = "clicked"
+        self.guard(_MAPS)
+        state = self.page.evaluate(_READING)
+        if state in ("available", "unavailable", "timeout", "denied"):
+            result["reading"] = state
+        self.guard(_MAPS)
+
+
+def verify(expected_ip: str, allow_location: bool = False) -> dict:
+    """Compare exits before observing Search. A Maps click only records an attempt."""
+    allow_location = allow_location is True
+    result = {"status": "error", "footer": {"source": "unknown", "country": "", "place": ""},
+              "permission": "not_granted" if allow_location else "off", "reading": "not_requested",
+              "location": "not_attempted" if allow_location else "off"}
+    try:
+        expected = ip_address((expected_ip or "").strip())
+    except ValueError:
+        return dict(result, status="exit_unknown")
+    if sync_playwright is None:
+        return dict(result, error="playwright_missing")
+
+    stage = "browser_start"
+    try:
+        with _session() as context:
+            check = _Check(context.new_page())
+            stage = "exit_check"
+            raw = check.visit(_IP).text().strip()
+            try:
+                actual = ip_address(raw)
+            except ValueError:
+                raise _Stop("exit_unknown") from None
+            if actual != expected:
+                raise _Stop("exit_mismatch")
+            stage = "search"
+            footer = check.footer()
+            if footer:
+                result["footer"] = footer
+            if allow_location:
+                stage = "maps"
+                check.locate(context, result)
+            stage = "browser_close"
+        result["status"] = "ok" if footer else "no_footer"
+    except _Stop as stop:
+        result["status"] = str(stop)
+    except Exception:
+        # Playwright exceptions can include raw addresses, page text and URLs.
+        result["error"] = stage
+    return result
