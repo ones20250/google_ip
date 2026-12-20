@@ -10,6 +10,7 @@ _HOSTS = frozenset((*CONSENT_HOSTS, "accounts.google.com", "google.com", "www.go
                     "news.google.com", "music.youtube.com", "www.youtube.com", "about.google",
                     "safety.google", "support.google.com", "connectivitycheck.gstatic.com"))
 _REGIONAL = re.compile(r"(?:(?:www|news)\.)?google\.(?:(?:co|com)\.)?[a-z]{2}")
+_CEID = re.compile(r"(?:^|&)ceid=")
 _REASONS = {
     "regional": "区域域名，不能判定国家", "same_path": "同源同路径", "same_origin": "同源换路径",
     "consent": "同意页", "sorry": "访问限制页", "login": "登录页", "other_google": "其他已知主机",
@@ -74,8 +75,7 @@ def redirect_info(url, headers):
         reason = "other_google"
     else:
         reason = "same_path" if src.path == dst.path else "same_origin"
-        if (host == "news.google.com" and re.search(r"(?:^|&)ceid=", dst.query)
-                and not re.search(r"(?:^|&)ceid=", src.query)):
+        if host == "news.google.com" and _CEID.search(dst.query) and not _CEID.search(src.query):
             info["ceid_added"] = True
     return dict(info, reason=reason)
 
@@ -94,6 +94,10 @@ def news_target(url, headers):
     if not target:
         return None
     src, dst = urlsplit(url), urlsplit(target)
+    # Require the same explicit field as the first-hop diagnostics. Its value
+    # may still use percent encoding, e.g. US%3Aen.
+    if not _CEID.search(dst.query):
+        return None
     for part in (src, dst):
         if (part.scheme != "https" or part.netloc.lower() not in ("news.google.com", "news.google.com:443")
                 or part.path != "/home" or part.fragment):

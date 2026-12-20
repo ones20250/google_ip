@@ -26,6 +26,7 @@ class RedirectTest(unittest.TestCase):
                     "//news.google.com.other.example/home", "/other", "//www.google.com/home"):
             self.assertIsNone(gip_http.news_target(src, {"Location": dst + query}))
         for dst in (query + "&token=hidden", query + "&ceid=US:en", query + "#x", query.replace("US%", "HK%"),
+                    query.replace("ceid=", "ce%69d="),
                     query.replace("en-US", "en-GB"), query.replace("gl=US", "gl=HK"), "?ceid=US:en",
                     "?hl=en&gl=US&ceid=US:fr", "?gl=US&gl=US&ceid=US:en"):
             self.assertIsNone(gip_http.news_target(src, {"Location": dst}))

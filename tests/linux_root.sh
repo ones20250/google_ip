@@ -198,6 +198,19 @@ gip report > /root/report-after-update
 for family in 4 6; do
     grep -F "双栈轮换 IPv$family" /root/report-after-update
 done
+# Exercise cleanup of both failure journal segments after an in-place upgrade.
+worker python3 -I -B - "$src" "$state" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import gip_history as history
+state = Path(sys.argv[2])
+for row, stamp in history.records(state):
+    if stamp and row.get("route") == "dual":
+        history.rotate(state / history.FAILURES, 1)
+        history.append_failure(state, dict(row, session="failed", verdict="NO_PROBE"))
+assert all((state / (history.FAILURES + suffix)).stat().st_size for suffix in ("", ".1"))
+PY
 gip stop
 install_app
 gip status | grep -F '已安装，后台未运行'
