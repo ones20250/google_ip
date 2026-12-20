@@ -77,6 +77,26 @@ class LogTest(unittest.TestCase):
         self.assertNotIn("current-", history)
         self.assertIn("prior without newline", history)
 
+    def test_reused_archive_inode_does_not_hide_new_run_or_truncated_file(self):
+        self.actions.write_bytes(b"previous\n" * 20)
+        archive = self.actions.with_suffix(".log.1")
+        archive.write_bytes(b"older\n")
+        logs.begin(self.home, self.fd, False, "start")
+        # Retain the old archive's file identity, as when a new main file
+        # receives the inode freed by rotation.
+        recycled = self.home / "recycled"
+        archive.replace(recycled)
+        self.actions.replace(archive)
+        recycled.write_bytes(b"active after rotation\n")
+        recycled.replace(self.actions)
+        self.assertIn("active after rotation", self.output("--current"))
+        self.assertNotIn("active after rotation", self.output("--history"))
+        self.assertIn("previous", self.output("--history"))
+        logs.begin(self.home, self.fd, False, "manual")
+        self.actions.write_bytes(b"short\n")
+        self.assertIn("short", self.output("--current"))
+        self.assertNotIn("short", self.output("--history"))
+
     def test_old_rotated_log_and_new_segment_are_separate(self):
         self.errors.with_suffix(".log.1").write_bytes(b"old-stop\n")
         logs.begin(self.home, self.fd, False, "manual")

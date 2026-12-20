@@ -99,8 +99,10 @@ def _tail(path, positions, view, seen):
         end = info.st_size
         boundary = end
         if positions is not None:
-            # A new segment created since launch contains only this run.
-            boundary = next((min(p[2], end) for p in positions if p and tuple(p[:2]) == key), 0)
+            # Rotation can reuse the former .1 inode for a fresh main log.
+            # Only the original main can move to .1, never the reverse.
+            candidates = positions if path.suffix == ".1" else positions[:1]
+            boundary = next((p[2] for p in candidates if p and tuple(p[:2]) == key and p[2] <= end), 0)
         if view == "--history":
             end = boundary
         start = max(0, end - TAIL_BYTES, boundary if view == "--current" else 0)
