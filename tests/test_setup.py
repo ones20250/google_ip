@@ -29,6 +29,13 @@ class EnhancedTest(unittest.TestCase):
         health.start()
         self.addCleanup(health.stop)
 
+    def test_pinned_initial_checkout_history_is_git_version_independent(self):
+        head = "a" * 40
+        self.assertTrue(vps_source._initial_history(head, [head]))
+        self.assertTrue(vps_source._initial_history(head, [head, head]))
+        for entries in ([], [head, "b" * 40], [head] * 3, ["b" * 40]):
+            self.assertFalse(vps_source._initial_history(head, entries))
+
     def test_root_bootstrap_pins_exact_standalone_manager(self):
         bootstrap = (BASE / "install.sh").read_text(encoding="utf-8")
         manager = (BASE / "gip_root.py").read_bytes()

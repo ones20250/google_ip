@@ -90,6 +90,12 @@ def _inventory(base, runtime):
     return entries
 
 
+def _initial_history(head, entries):
+    # "checkout --track -b main" on an unborn branch can record both creating
+    # the branch and switching to it. Both entries must be the same pinned SHA.
+    return entries == [head] or entries == [head, head]
+
+
 def record_install(base, runtime):
     """Called once before installing anything, only for the explicit setup command."""
     def git(*args):
@@ -107,7 +113,8 @@ def record_install(base, runtime):
             or git("rev-parse", "HEAD") != git("rev-parse", "refs/remotes/origin/main")
             or set(git("for-each-ref", "--format=%(refname)").splitlines()) - {
                 "refs/heads/main", "refs/remotes/origin/main", "refs/remotes/origin/HEAD"}
-            or len(git("reflog", "show", "--format=%H", "HEAD").splitlines()) != 1
+            or not _initial_history(git("rev-parse", "HEAD"),
+                                    git("reflog", "show", "--format=%H", "HEAD").splitlines())
             or git("status", "--porcelain", "--ignored", "--untracked-files=all")):
         raise SystemExit("请用说明中的浅克隆命令全新安装，已有仓库请使用 vps.sh install。")
     return _inventory(base, runtime)
