@@ -1,139 +1,190 @@
-"""Exercise the installed HTTP worker against real 302 responses on loopback only."""
+"""Exercise the installed HTTP worker with local IPv4 and IPv6 responses only."""
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import StringIO
+import json
 import os
 from pathlib import Path
+import socket
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gip_history as history
 import reanchor as worker
 
 
-# The IP database and the YouTube page both say US. The homepage only gives
-# a regional redirect. News redirects need their own independent diagnosis.
-EXIT = ("api.ipify.org", "/", 200, "8.8.8.8")
-LOCATION = ("ipwho.is", "/", 200, '{"success":true,"ip":"8.8.8.8","country_code":"US",'
-            '"latitude":34.0522354,"longitude":-118.2437}')
-REPLIES = [
-    EXIT, LOCATION,
-    ("www.google.com", "/search", 302, "https://www.google.com.hk/search?q=secret-query"),
-    ("news.google.com", "/home", 302, "/home?ceid=US:en&token=secret-token"),
-    ("news.google.com", "/home", 302, "https://secret-host.invalid/private"),
-    ("www.google.com", "/maps/search/", 200, "ok"),
-    ("connectivitycheck.gstatic.com", "/generate_204", 204, ""),
-    EXIT,
-    ("www.google.com", "/", 302, "https://www.google.com.hk/?id=secret-id"),
-    ("www.youtube.com", "/premium", 200, '<script>{"INNERTUBE_CONTEXT_GL":"US"}</script>'),
-    ("music.youtube.com", "/", 200, "Not available in your country"),
-    EXIT,
-]
-BLOCKED = [
-    EXIT, LOCATION,
-    ("www.google.com", "/search", 302, "https://consent.google.com/m?continue=secret-next"),
-]
-SCENARIO = REPLIES + BLOCKED
+NEWS = "news.google.com"
+HOME = "/home?hl=en&gl=US"
+EDITION = HOME + "&ceid=US:en"
+NORMALIZE = (NEWS, HOME, 302, EDITION)
+OK = (NEWS, EDITION, 200, "secret-content")
+CONSENT = "https://consent.google.com/m?continue=secret-next"
+MAP = ("www.google.com", "/maps/search/", 200, "ok")
+HK = "https://www.google.com.hk/search?q=secret-query"
 
 
 class Reply(BaseHTTPRequestHandler):
     def do_GET(self):
-        _, _, status, value = SCENARIO[int(self.path[1:])]
+        status, value = self.server.reply
         self.send_response(status)
         if status == 302:
             self.send_header("Location", value)
             self.send_header("Set-Cookie", "fixture=secret-cookie; Secure; Path=/")
         self.end_headers()
-        if status == 200:
+        if status != 302:
             self.wfile.write(value.encode("ascii"))
 
     def log_message(self, *_):
         pass
 
 
-def exercise(server, state):
+def exercise(server, state, family):
     real_get = worker.cffi_requests.get
-    seen = 0
+    ip = "8.8.8.8" if family == "4" else "2001:4860:4860::8888"
+    literal = "127.0.0.1" if family == "4" else "[::1]"
+    exit_reply = ("api.ipify.org" if family == "4" else "api6.ipify.org", "/", 200, ip)
+    location = ("ipwho.is", "/", 200, json.dumps(dict(success=True, ip=ip, country_code="US",
+                                                       latitude=34.0522354, longitude=-118.2437)))
+    probes = [exit_reply, ("www.google.com", "/", 302, HK),
+              ("www.youtube.com", "/premium", 200, '<script>{"INNERTUBE_CONTEXT_GL":"US"}</script>'),
+              ("music.youtube.com", "/", 200, "Not available in your country"), exit_reply]
 
-    def local_get(url, **kwargs):
-        # Keep the original origin in Transport for redirect classification. Only
-        # the underlying socket destination changes. Never allow libcurl to follow.
-        nonlocal seen
-        index = seen
-        seen += 1
-        host, path, _, _ = SCENARIO[index]
-        parts = urlsplit(url)
-        assert parts.hostname == host
-        assert parts.path == path or (path == "/maps/search/" and parts.path.startswith(path))
-        if kwargs.get("allow_redirects") is not False:
-            raise AssertionError("refusing to follow a synthetic redirect")
-        kwargs.setdefault("curl_options", {})[worker.CurlOpt.PROXY] = b""
-        return real_get(f"http://127.0.0.1:{server.server_port}/{index}", **kwargs)
+    def run(kinds, actions, *, blocked=False):
+        replies = [exit_reply, location, *actions] + ([] if blocked else probes)
+        seen = []
 
-    def run(kinds):
-        argv = ["worker", "run", "--ipv4", "--expect-country", "US", "--actions", str(len(kinds))]
-        with patch.object(sys, "argv", argv), patch.object(worker, "pick_kind", side_effect=kinds):
-            worker.main()
+        def local_get(url, **kwargs):
+            # Keep the original origin for classification, only replace the socket
+            # destination. An unexpected follow-up never reaches the public network.
+            index = len(seen)
+            seen.append(False)
+            host, path, status, value = replies[index]
+            parts, expected = urlsplit(url), urlsplit(path)
+            assert parts.scheme == "https" and parts.netloc == host
+            assert parts.path == expected.path or (path == MAP[1] and parts.path.startswith(path))
+            if host == NEWS:
+                assert sorted(parse_qsl(parts.query, keep_blank_values=True)) == sorted(parse_qsl(expected.query))
+            assert kwargs.get("allow_redirects") is False
+            opts = kwargs["curl_options"]
+            expected_family = worker.CurlIpResolve.V4 if family == "4" else worker.CurlIpResolve.V6
+            assert opts[worker.CurlOpt.IPRESOLVE] == expected_family
+            opts[worker.CurlOpt.PROXY] = b""
+            server.reply = status, value
+            result = real_get(f"http://{literal}:{server.server_port}/{index}", **kwargs)
+            seen[index] = True
+            return result
 
-    with (patch.object(worker, "STATE_DIR", state),
+        argv = ["worker", "run", "--ipv" + family, "--expect-country", "US", "--actions", str(len(kinds))]
+        before = len(list(history.records(state)))
+        with (patch.object(sys, "argv", argv), patch.object(worker, "pick_kind", side_effect=kinds),
+              patch.object(worker.cffi_requests, "get", local_get)):
+            try:
+                worker.main()
+            except SystemExit as error:
+                assert blocked and error.code == 3
+            else:
+                assert not blocked
+        # The worker can catch request exceptions. Assert every expected socket
+        # transaction separately so a swallowed assertion cannot mask a failure.
+        assert seen == [True] * len(replies), (family, len(seen), len(replies))
+        rows = [record for record, _ in history.records(state)]
+        assert len(rows) == before + 1
+        row = rows[-1]
+        assert (row["route"], row["ip_version"]) == ("dual", family)
+        assert row["verdict"] == ("BLOCKED" if blocked else "PARTIAL")
+        if blocked:
+            assert (row["requests"]["attempted"], row["requests"]["succeeded"]) == (1, 0)
+        return row
+
+    with (patch.dict(os.environ, REANCHOR_MANAGED="1", GIP_DUAL_FAMILY=family),
+          patch.object(worker, "STATE_DIR", state),
           patch.object(worker, "load_keywords", return_value=(["secret-keyword"], "seed")),
-          patch.object(worker.time, "sleep"),
-          patch.object(worker.cffi_requests, "get", local_get),
-          redirect_stdout(StringIO()) as output):
-        run(["search", "news", "news", "maps", "netprobe"])
-        row, = [record for record, _ in history.records(state)]
+          patch.object(worker.time, "sleep"), redirect_stdout(StringIO()) as output):
+        row = run(["search", "news", "news", "news", "news", "maps", "netprobe"], [
+            ("www.google.com", "/search", 302, HK),
+            (NEWS, HOME, 302, EDITION + "&token=secret-token"),
+            (NEWS, HOME, 302, "https://secret-host.invalid/private"),
+            NORMALIZE, OK, OK, MAP, ("connectivitycheck.gstatic.com", "/generate_204", 204, ""),
+        ])
         assert row["ip_country"] == row["expected_country"] == "US"
-        assert (row["jump"], row["yt_premium"], row["yt_music"], row["verdict"]) == ("", "US", "", "PARTIAL")
+        assert (row["jump"], row["yt_premium"], row["yt_music"]) == ("", "US", "")
         homepage = row["signals"]["google"]
         assert homepage["source"] == "redirect" and homepage["redirect"]["host"] == "www.google.com.hk"
         summary = row["requests"]
-        assert (summary["attempted"], summary["succeeded"]) == (5, 2)
+        assert (summary["attempted"], summary["succeeded"], summary["final_succeeded"]) == (7, 3, 4)
         events = summary["events"]
         assert [(e["kind"], e["http"], e["result"]) for e in events] == [
             ("search", 302, "redirect"), ("news", 302, "redirect"), ("news", 302, "redirect"),
-            ("maps", 200, "ok"), ("netprobe", 204, "ok")]
+            ("news", 302, "redirect"), ("news", 200, "ok"), ("maps", 200, "ok"), ("netprobe", 204, "ok")]
         assert events[0]["redirect"]["host"] == "www.google.com.hk"
-        assert events[0]["redirect"]["reason"] == "regional"
-        assert events[1]["redirect"]["reason"] == "same_path"
-        assert events[2]["redirect"]["reason"] == "external"
-        assert all("redirect" not in e for e in events[3:])
-        assert seen == len(REPLIES)
+        assert [e["redirect"]["reason"] for e in events[:3]] == ["regional", "same_path", "external"]
+        assert all("redirect" not in e for e in events[4:])
+        assert [e["followup"]["http"] for e in events if "followup" in e] == [200]
+        assert events[4]["edition_reused"] is True
+        assert summary["outcomes"]["search"]["hk"] == 1
+        news = summary["outcomes"]["news"]
+        assert (news["checked"], news["verified"], news["unresolved"], news["final_succeeded"]) == (1, 1, 2, 2)
         with redirect_stdout(StringIO()) as quality:
             history.quality(state)
-        for host in ("www.google.com.hk", "news.google.com"):
+        for host in ("www.google.com.hk", NEWS):
             assert host in quality.getvalue() and host in output.getvalue()
         history.report(state)
-        try:
-            run(["search", "maps"])
-        except SystemExit as error:
-            assert error.code == 3
-        else:
-            raise AssertionError("Consent redirect did not stop the session")
-        assert seen == len(SCENARIO)
-        _, blocked = [record for record, _ in history.records(state)]
-        assert blocked["verdict"] == "BLOCKED"
-        assert (blocked["requests"]["attempted"], blocked["requests"]["succeeded"]) == (1, 0)
-        event, = blocked["requests"]["events"]
+        assert "双栈效果" in output.getvalue() and "校验成功 1/1" in output.getvalue()
+        for hours in (24, 72):
+            assert f"IPv{family} 最近 {hours} 小时 1 轮" in output.getvalue()
+        assert "搜索 首跳 2xx 0/1" in output.getvalue()
+        assert "新闻 首跳 2xx 1/4" in output.getvalue() and "最终确认 2xx 2/4" in output.getvalue()
+
+        # A verified news result alone suffices to continue with the independent
+        # region probes. The raw HTTP 302 stays observable in the first-hop count.
+        row = run(["news"], [NORMALIZE, OK])
+        assert row["requests"]["succeeded"] == 0 and row["requests"]["final_succeeded"] == 1
+
+        # Another redirect consumes the only check. The next news action cannot
+        # inherit an unverified edition or trigger a third request in this chain.
+        row = run(["news", "news", "maps"], [NORMALIZE, (NEWS, EDITION, 302, EDITION), NORMALIZE, MAP])
+        news = row["requests"]["outcomes"]["news"]
+        assert (news["checked"], news["verified"], news["unresolved"]) == (1, 0, 2)
+        row = run(["search", "maps"], [("www.google.com", "/search", 302, CONSENT)], blocked=True)
+        event, = row["requests"]["events"]
         assert event["result"] == "blocked" and event["redirect"]["reason"] == "consent"
+        for code, value in ((429, "secret-refusal"), (302, CONSENT), (200, f'<form action="{CONSENT}"></form>')):
+            row = run(["news", "maps"], [NORMALIZE, (NEWS, EDITION, code, value)], blocked=True)
+            event, = row["requests"]["events"]
+            assert event["result"] == "redirect" and event["followup"]["result"] == "blocked"
+            assert event["followup"]["http"] == code
+            assert row["requests"]["final_succeeded"] == 0
         history.quality(state)
+        history.report(state)
     stored = b"\n".join(p.read_bytes() for p in state.iterdir() if p.is_file())
-    for private in ("secret-", "8.8.8.8", "34.0522354", "-118.2437"):
+    for private in ("secret-", ip, "34.0522354", "-118.2437", "US:en", "US%3Aen"):
         assert private not in output.getvalue() and private not in quality.getvalue()
         assert private.encode() not in stored
 
 
-if __name__ == "__main__":
-    assert Path("/.dockerenv").exists() and os.geteuid() != 0 and worker.HAVE_CFFI
-    with HTTPServer(("127.0.0.1", 0), Reply) as server, TemporaryDirectory() as temp:
+def loopback(family, state):
+    class LocalServer(HTTPServer):
+        address_family = socket.AF_INET if family == "4" else socket.AF_INET6
+
+    host = "127.0.0.1" if family == "4" else "::1"
+    with LocalServer((host, 0), Reply) as server:
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            exercise(server, Path(temp))
+            exercise(server, state, family)
         finally:
             server.shutdown()
             thread.join()
+    print(f"Verified local IPv{family} regional redirect, one ceid check, reuse, 429 and consent stop.")
+
+
+if __name__ == "__main__":
+    assert Path("/.dockerenv").exists() and os.geteuid() != 0 and worker.HAVE_CFFI
+    with TemporaryDirectory() as temp:
+        for version in ("4", "6"):
+            loopback(version, Path(temp))
     print("Verified local curl 302 diagnostics, 200/204 counts, partial evidence, consent stop and redaction.")

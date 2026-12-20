@@ -1,6 +1,6 @@
 """Bounded HTTP observations. Never persist Location, cookies or request URLs."""
 import re
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 REDIRECTS = (301, 302, 303, 307, 308)
 CONSENT_HOSTS = ("consent.google.com", "consent.youtube.com")
@@ -19,7 +19,8 @@ _REASONS = {
 
 
 def location(headers):
-    return next((v for k, v in (headers or {}).items() if k.lower() == "location"), None)
+    values = [v for k, v in (headers or {}).items() if k.lower() == "location"]
+    return values[0] if len(values) == 1 else None
 
 
 def resolve(url, value):
@@ -79,6 +80,48 @@ def redirect_info(url, headers):
     return dict(info, reason=reason)
 
 
+def is_hk(info):
+    return (isinstance(info, dict) and info.get("reason") == "regional"
+            and info.get("host") in ("www.google.com.hk", "google.com.hk"))
+
+
+def news_target(url, headers):
+    """Accept only an observed edition matching this /home request. Rebuild locally."""
+    raw = location(headers)
+    if not isinstance(raw, str) or len(raw) > 1024 or not raw.isascii() or "#" in raw:
+        return None
+    target = resolve(url, raw)
+    if not target:
+        return None
+    src, dst = urlsplit(url), urlsplit(target)
+    for part in (src, dst):
+        if (part.scheme != "https" or part.netloc.lower() not in ("news.google.com", "news.google.com:443")
+                or part.path != "/home" or part.fragment):
+            return None
+    try:
+        original, changed = (parse_qsl(part.query, strict_parsing=True, keep_blank_values=True,
+                                       max_num_fields=3, errors="strict") for part in (src, dst))
+    except ValueError:
+        return None
+    before, after = dict(original), dict(changed)
+    if (len(original) != 2 or set(before) != {"hl", "gl"} or len(changed) != 3
+            or set(after) != {"hl", "gl", "ceid"}):
+        return None
+    gl, hl = before["gl"], before["hl"]
+    if not re.fullmatch("[A-Z]{2}", gl) or not re.fullmatch(r"[a-zA-Z]{2,3}(?:-[A-Za-z0-9]{2,4}){0,2}", hl):
+        return None
+    language = hl.split("-")[0].lower()
+    # An unqualified en may be expanded to en-US, never to another region.
+    valid = {hl.lower()}
+    if "-" not in hl:
+        valid.add(f"{language}-{gl.lower()}")
+    edition = f"{gl}:{language}"
+    if after["gl"] != gl or after["hl"].lower() not in valid or after["ceid"] != edition:
+        return None
+    params = {"hl": after["hl"], "gl": gl, "ceid": edition}
+    return "https://news.google.com/home?" + urlencode(params, safe=":")
+
+
 def redirect_label(info):
     # History can come from a different version or a restored file.
     if not isinstance(info, dict):
@@ -115,3 +158,77 @@ def describe(event):
     if event.get("result") == "blocked":
         label += " 受限停止"
     return label
+
+
+def describe_action(item):
+    label = describe(item)
+    checked = item.get("followup")
+    if isinstance(checked, dict):
+        label += "，同站校验 " + describe(checked)
+    elif item.get("result") == "redirect":
+        label += "，未跟随"
+    if item.get("edition_reused") is True:
+        label += "（本轮复用已核验的新闻地址）"
+    return label
+
+
+def known_response(item):
+    """Exclude connection errors and redirects without a usable target."""
+    status = item.get("http")
+    if type(status) is not int or not 100 <= status <= 599:
+        return False
+    if status not in REDIRECTS:
+        return True
+    info = item.get("redirect")
+    reason = info.get("reason") if isinstance(info, dict) else None
+    return (isinstance(reason, str) and reason in _REASONS and reason not in ("missing", "invalid")
+            and (reason in ("external", "downgrade", "sorry") or _safe_host(info.get("host"))))
+
+
+_TOTALS = ("final_succeeded", "unresolved", "hk", "ceid", "checked", "verified", "known_target")
+
+
+def count_action(summary, item):
+    """Count one logical action regardless of how many responses were observed."""
+    kind = item["kind"]
+    first_ok = item["result"] == "ok"
+    last = item.get("followup", item)
+    done = last["result"] == "ok"
+    counts = summary["kinds"].setdefault(kind, dict(attempted=0, succeeded=0, redirected=0, http_302=0))
+    counts["attempted"] += 1
+    counts["succeeded"] += int(first_ok)
+    counts["redirected"] += int(item["http"] in REDIRECTS)
+    counts["http_302"] += int(item["http"] == 302)
+    summary["attempted"] += 1
+    summary["succeeded"] += int(first_ok)
+    summary["final_succeeded"] += int(done)
+    totals = summary["outcomes"].setdefault(kind, dict.fromkeys(_TOTALS, 0))
+    totals["known_target"] += int(known_response(item))
+    totals["final_succeeded"] += int(done)
+    totals["unresolved"] += int(item["result"] == "redirect" and last["result"] in ("redirect", "error"))
+    info = item.get("redirect", {})
+    totals["hk"] += int(kind == "search" and is_hk(info))
+    totals["ceid"] += int(kind == "news" and info.get("ceid_added") is True)
+    totals["checked"] += int("followup" in item)
+    totals["verified"] += int("followup" in item and done)
+    if len(summary["events"]) < MAX_EVENTS:
+        summary["events"].append(item)
+
+
+def outcome(summary, kind, counts):
+    """Keep malformed or older data out of the new denominators."""
+    table = summary.get("outcomes")
+    data = table.get(kind) if isinstance(table, dict) else None
+    if not isinstance(data, dict) or not all(type(data.get(k)) is int and data[k] >= 0 for k in _TOTALS):
+        return None
+    n, ok = counts["attempted"], counts["succeeded"]
+    redirects = counts.get("redirected")
+    if (type(redirects) is not int or not 0 <= redirects <= n - ok
+            or not max(ok, data["hk"], data["ceid"]) <= data["known_target"] <= n
+            or data["final_succeeded"] != ok + data["verified"]
+            or data["verified"] > data["checked"] or data["checked"] > min(1, data["ceid"])
+            or data["unresolved"] + data["verified"] > redirects
+            or data["hk"] > (redirects if kind == "search" else 0)
+            or data["ceid"] > (redirects if kind == "news" else 0)):
+        return None
+    return data

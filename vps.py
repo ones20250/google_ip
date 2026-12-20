@@ -58,7 +58,7 @@ gip identity                            仅用 HTTP 核对当前出口、后台�
 gip identity --browser                  另开独立 Chromium 自检，可配合下列任一选项
 gip identity --offline                  仅在本机检查，不查询出口
 gip identity --ipv4 或 --ipv6           指定 HTTP 协议族，浏览器沿用系统路由
-gip report                              查看本地地区变化和最近运行结果（离线）
+gip report                              查看地区变化与双栈 24 / 72 小时统计（离线）
 gip keywords [US]                       查看最近或指定国家的词库状态（离线）
 gip quality                             分线路查看请求完成率和地区核对结果（离线）
 gip probe --expect-country US           按出口定位，与固定期望美国对照

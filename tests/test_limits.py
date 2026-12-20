@@ -115,7 +115,7 @@ class LimitTest(unittest.TestCase):
 
     def test_probe_limit_stops_even_if_history_cannot_be_written(self):
         self.transport.get.return_value = (429, {}, "", {})
-        with patch("builtins.open", side_effect=OSError("private")), self.assertRaises(SystemExit) as stopped:
+        with patch.object(worker.history, "append_record", side_effect=OSError("private")), self.assertRaises(SystemExit) as stopped:
             worker.run_probe(self.region, self.args, "192.0.2.1", self.log)
         self.assertEqual(stopped.exception.code, 3)
         self.transport.get.assert_called_once()
@@ -127,7 +127,7 @@ class LimitTest(unittest.TestCase):
         self.transport.get.return_value = (200, {}, "", {})
         self.log.side_effect = OSError("private")
         with patch.object(browser_check, "verify", return_value={"status": "blocked"}), \
-                patch("builtins.open", MagicMock()), self.assertRaises(SystemExit) as stopped:
+                patch.object(worker.history, "append_record"), self.assertRaises(SystemExit) as stopped:
             worker.run_probe(self.region, self.args, "192.0.2.1", self.log)
         self.assertEqual(stopped.exception.code, 3)
         self.assertEqual(self.log.call_args.args[0], "BROWSER")

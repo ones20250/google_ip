@@ -75,6 +75,16 @@ class DualWorkerTest(unittest.TestCase):
         if code == 75:
             self.assertEqual(health["reason"], "初次出口连接失败")
 
+    def test_all_search_redirects_count_without_region_or_extra_requests(self):
+        with (patch.object(worker, "pick_kind", return_value="search"),
+              patch.object(worker, "load_keywords", return_value=(["sample"], "seed"))):
+            self.stopped([reply(IP6), reply(status=302, Location="https://www.google.com.hk/search?q=" + PRIVATE)],
+                         "--ipv6", *CITY)
+        self.assertFalse((self.state / worker.history.HISTORY).exists())
+        row, = [r for r, _ in worker.history.dual_records(self.state)]
+        self.assertEqual(row["requests"]["outcomes"]["search"]["hk"], 1)
+        self.assertEqual(row["verdict"], "NO_PROBE")
+
     def test_only_first_connection_failures_allow_rotation(self):
         for error in (TimeoutError(PRIVATE), ConnectionRefusedError(PRIVATE),
                       FakeCurlError(6), FakeCurlError(7), FakeCurlError(28)):

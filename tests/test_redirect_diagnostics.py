@@ -16,6 +16,38 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
 
 
 class RedirectTest(unittest.TestCase):
+    def test_news_verification_is_bounded_to_the_requested_edition(self):
+        src = "https://news.google.com/home?hl=en&gl=US"
+        expected = "https://news.google.com/home?hl=en-US&gl=US&ceid=US:en"
+        query = "?gl=US&ceid=US%3Aen&hl=en-US"
+        for dst in (expected, "/home" + query, query):
+            self.assertEqual(gip_http.news_target(src, {"Location": dst}), expected)
+        for dst in ("http://news.google.com/home", "//news.google.com:8443/home", "//name@news.google.com/home",
+                    "//news.google.com.other.example/home", "/other", "//www.google.com/home"):
+            self.assertIsNone(gip_http.news_target(src, {"Location": dst + query}))
+        for dst in (query + "&token=hidden", query + "&ceid=US:en", query + "#x", query.replace("US%", "HK%"),
+                    query.replace("en-US", "en-GB"), query.replace("gl=US", "gl=HK"), "?ceid=US:en",
+                    "?hl=en&gl=US&ceid=US:fr", "?gl=US&gl=US&ceid=US:en"):
+            self.assertIsNone(gip_http.news_target(src, {"Location": dst}))
+
+    def test_failed_followup_is_never_retried_or_counted_as_an_action(self):
+        args = SimpleNamespace(ip_version="4", exit_id="example", actions=3, bind=None,
+                               fast=True, dry_run=False, no_probe=False)
+        redirect = (302, {"location": "/home?hl=en&gl=US&ceid=US:en"}, "")
+        replies = [redirect, TimeoutError("hidden"), redirect, (200, {}, "")]
+        with (patch.object(worker, "pick_kind", return_value="news"),
+              patch.object(worker, "load_keywords", return_value=(["test"], "seed")),
+              patch.object(worker.time, "sleep"), patch.object(worker.Transport, "_request", side_effect=replies) as get):
+            worker.run_session(worker.load_regions()["US-Los_Angeles"], args, Mock(), "192.0.2.1")
+        self.assertEqual(get.call_count, 4)
+        summary = args.request_summary
+        self.assertEqual((summary["attempted"], summary["succeeded"], summary["final_succeeded"]), (3, 1, 1))
+        data = gip_http.outcome(summary, "news", summary["kinds"]["news"])
+        self.assertEqual((data["checked"], data["verified"], data["unresolved"]), (1, 0, 2))
+        self.assertNotIn("hidden", json.dumps(summary))
+        data["checked"] = 2
+        self.assertIsNone(gip_http.outcome(summary, "news", summary["kinds"]["news"]))
+
     def test_safe_categories_and_redaction(self):
         for value, reason in (
             ("https://www.google.com.hk/search?q=hidden", "regional"),

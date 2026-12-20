@@ -187,6 +187,12 @@ class Transport:
         if jar is not None:
             jar.extract_cookies(SimpleNamespace(info=lambda: fields), req)
         public = {k.lower(): v for k, v in fields.items() if k.lower() not in ("set-cookie", "set-cookie2")}
+        locations = fields.get_all("Location", [])
+        if status in gip_http.REDIRECTS and len(locations) > 1:
+            # An ambiguous target must never be followed. Preserve a refusal
+            # even when a different Location appeared later in the response.
+            public["location"] = next((value for value in locations
+                                       if is_blocked(status, url, "", {"location": value})), "")
         return status, public, text
 
 
@@ -824,6 +830,17 @@ def build_action(kind, region, kw, lang_qs, *, share_coordinates=False):
     return CONNECTIVITY_URL
 
 
+def _action_response(transport, kind, url, headers):
+    try:
+        code, received, text, _ = _checked_get(
+            transport, url, headers=headers, cookies=True, allow_redirects=False)
+        blocked = is_blocked(code, transport.final_url, text, received)
+        return gip_http.event(kind, url, code, received, blocked), received
+    except Exception as error:
+        # Never persist the exception message, which can contain the whole URL.
+        return {"kind": kind, "http": 0, "result": "error", "error": type(error).__name__}, {}
+
+
 def run_session(region, args, log, ip):
     ipv = args.ip_version
     fam = f"IPv{ipv}" if ipv else "系统默认"
@@ -837,7 +854,8 @@ def run_session(region, args, log, ip):
     else:
         keywords, src = load_keywords(region, log, ipv, args.bind)
     summary = args.request_summary = {"source": src, "keywords": len(keywords), "planned": 0,
-                                      "attempted": 0, "succeeded": 0, "kinds": {}, "events": []}
+                                      "attempted": 0, "succeeded": 0, "kinds": {}, "events": [],
+                                      "final_succeeded": 0, "outcomes": {}}
     if not keywords:
         log("WARN", "无可用词库，已跳过常规请求。")
         return None
@@ -847,6 +865,8 @@ def run_session(region, args, log, ip):
     summary["planned"] = total
     headers = {"Accept-Language": accept_language(region)}
     t = Transport(args.bind, ipv, body_limit=PAGE_BYTES)
+    news_checked = False
+    edition = None
 
     for i in range(1, total + 1):
         kind = pick_kind()
@@ -859,43 +879,44 @@ def run_session(region, args, log, ip):
         if args.dry_run:
             log("DRY", f"动作[{i}/{total}] {kind:<8} 主机 {urllib.parse.urlsplit(url).hostname}")
             continue
-        summary["attempted"] += 1
-        counts = summary["kinds"].setdefault(kind, {"attempted": 0, "succeeded": 0, "redirected": 0,
-                                                    "http_302": 0})
-        counts["attempted"] += 1
-        event = {"kind": kind, "http": 0, "result": "error"}
-        if len(summary["events"]) < gip_http.MAX_EVENTS:
-            summary["events"].append(event)
-        try:
-            code, response_headers, text, _ = _checked_get(
-                t, url, headers=headers, cookies=True, allow_redirects=False)
-            blocked = is_blocked(code, t.final_url, text, response_headers)
-            event.update(gip_http.event(kind, url, code, response_headers, blocked))
-            if code in gip_http.REDIRECTS:
-                counts["redirected"] += 1
-                counts["http_302"] += int(code == 302)
-            detail = f"动作[{i}/{total}] {kind:<8} {gip_http.describe(event)}"
-            if blocked:
-                args.session_status = "blocked"
-                args.failure_reason = f"访问受限，常规请求 {summary['succeeded']}/{i} 成功，计划 {total}"
-                try:
-                    log("WARN", detail + "，动作请求返回限制或验证码，停止运行")
-                    if not args.no_probe:
-                        run_probe(region, args, ip, log, blocked=True)
-                finally:
-                    sys.exit(3)
-            if 200 <= code < 300:
-                summary["succeeded"] += 1
-                counts["succeeded"] += 1
+        reused = kind == "news" and edition is not None
+        event, received = _action_response(t, kind, edition if reused else url, headers)
+        if reused:
+            event["edition_reused"] = True
+            if event["result"] != "ok":
+                edition = None
+        # One optional same-origin verification per round. Never transfer a
+        # search term, coordinates, or a cookie to another host.
+        if kind == "news" and not news_checked and event["http"] == 302 and event["result"] == "redirect":
+            target = gip_http.news_target(url, received)
+            if target:
+                news_checked = True
+                followup, _ = _action_response(t, kind, target, headers)
+                event["followup"] = followup
+                if followup["result"] == "ok":
+                    edition = target
+        gip_http.count_action(summary, event)
+        last = event.get("followup", event)
+        detail = f"动作[{i}/{total}] {kind:<8} {gip_http.describe_action(event)}"
+        if last["result"] == "blocked":
+            args.session_status = "blocked"
+            args.failure_reason = f"访问受限，常规请求 {summary['final_succeeded']}/{i} 成功，计划 {total}"
+            try:
+                log("WARN", detail + "，动作请求返回限制或验证码，停止运行")
+                if not args.no_probe:
+                    run_probe(region, args, ip, log, blocked=True)
+            finally:
+                sys.exit(3)
+        if last["result"] == "error":
+            log("WARN", detail + " " + last["error"])
+        else:
             log("EXEC", detail)
-        except Exception as e:
-            log("WARN", f"动作[{i}/{total}] {kind} 失败: {type(e).__name__}")
         if i < total:
             wait = random.randint(1, 3) if args.fast else random.randint(45, 75)
             log("WAIT", f"请求间隔 {wait}s")
             time.sleep(wait)
 
-    return args.dry_run or summary["succeeded"] > 0
+    return args.dry_run or summary["final_succeeded"] > 0
 
 
 def region_from_point(point, regions):
@@ -1088,19 +1109,31 @@ def execute(args, ap, regions):
         done = run_session(region, args, log, ip)
         args.session_status = "done" if done else "no_keywords" if done is None else "failed"
         stats = getattr(args, "request_summary", None)
-        if done and stats and stats["succeeded"] < stats["planned"]:
+        confirmed = stats.get("final_succeeded", stats["succeeded"]) if stats else 0
+        if done and stats and confirmed < stats["planned"]:
             args.session_status = "partial"
-            log("WARN", f"常规请求仅 {stats['succeeded']}/{stats['planned']} 成功，继续核对地区。")
+            log("WARN", f"常规请求最终确认 {confirmed}/{stats['planned']} 成功，继续核对地区。")
         if done is False or (not done and args.no_probe):
             args.failure_reason = "常规请求全部失败" if done is False else "无可用词库且未启用探针"
             if done is False and stats:
                 redirects = sum(item["redirected"] for item in stats["kinds"].values())
                 args.failure_reason += f" 0/{stats['attempted']}，重定向 {redirects} 次，未探测地区"
+                if dual:
+                    # No region sample was taken. Never inject this into the maintenance streak.
+                    try:
+                        history.append_failure(STATE_DIR, {
+                            "ts": datetime.now(timezone.utc).isoformat(), "route": "dual",
+                            "exit_id": args.exit_id, "ip_version": args.ip_version,
+                            "region": region["code"], "expected_country": expected_country(region),
+                            "location_source": region.get("location_source", "city"),
+                            "requests": stats, "session": "failed", "verdict": "NO_PROBE"})
+                    except OSError:
+                        log("WARN", "未能保存失败轮次的请求统计。")
             log("ERROR", args.failure_reason + "，已停止。")
             sys.exit(3)
         if args.no_probe:
             partial = args.session_status == "partial"
-            detail = f"常规请求 {stats['succeeded']}/{stats['planned']}，" if stats else ""
+            detail = f"常规请求最终确认 {confirmed}/{stats['planned']}，" if stats else ""
             history.health(STATE_DIR, "部分完成" if partial else "完成", reason=detail + "已关闭探针")
             return
         if confirm_exit(args) != ip:
@@ -1115,7 +1148,7 @@ def execute(args, ap, regions):
     reason = "无词库，仅完成探测" if session == "no_keywords" else ""
     if session == "partial":
         stats = rec["requests"]
-        reason = f"常规请求 {stats['succeeded']}/{stats['planned']} 成功"
+        reason = f"常规请求最终确认 {stats.get('final_succeeded', stats['succeeded'])}/{stats['planned']} 成功"
         redirects = sum(item.get("redirected", 0) for item in stats["kinds"].values())
         if redirects:
             reason += f" 重定向 {redirects} 次"

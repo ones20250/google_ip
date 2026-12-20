@@ -8,8 +8,10 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import gip_http
+import gip_windows
 
 HISTORY = "probe_history.jsonl"
+FAILURES = "dual_failures.jsonl"
 HEALTH = "health.json"
 HISTORY_LIMIT = 8 * 1024 * 1024
 LOG_LIMIT = 2 * 1024 * 1024
@@ -61,10 +63,23 @@ def rotate(path, limit=LOG_LIMIT):
 
 
 def append_record(state, record):
-    path = state / HISTORY
+    _append(state / HISTORY, record, HISTORY_LIMIT)
+
+
+def append_failure(state, record):
+    # A failed action-only round must never enter the region or maintenance data.
+    _append(state / FAILURES, record, LOG_LIMIT)
+
+
+def _append(path, record, limit):
     line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-    rotate(path, HISTORY_LIMIT)
-    with path.open("a+b") as stream:
+    rotate(path, limit)
+    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags, 0o600), "a+b") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
+            raise OSError("历史文件归属或类型异常")
         # A power loss can leave even a partial UTF-8 character at the end.
         # Preserve that line as a streak break without losing the new sample.
         if stream.seek(0, os.SEEK_END):
@@ -76,7 +91,18 @@ def append_record(state, record):
 
 def records(state):
     """Read a previous segment first. A malformed line breaks a success streak."""
-    for name in (HISTORY + ".1", HISTORY):
+    yield from _records(state, HISTORY)
+
+
+def dual_records(state):
+    yield from records(state)
+    for row, stamp in _records(state, FAILURES):
+        if stamp and row.get("session") == "failed" and row.get("route") == "dual":
+            yield row, stamp
+
+
+def _records(state, filename):
+    for name in (filename + ".1", filename):
         path = state / name
         if path.is_symlink() or not path.is_file():
             continue
@@ -361,15 +387,30 @@ def _show_requests(row):
     if not plan:
         print("常规请求未执行")
         return
-    print(f"常规请求成功 {_rate(ok, tried)}，计划 {plan}，仅统计未受限的 HTTP 2xx，含连通检查")
+    print(f"首跳常规请求成功 {_rate(ok, tried)}，计划 {plan}，未受限 HTTP 2xx，含连通检查")
     kinds = _valid_counts(summary)
     if not kinds:
         print("分项统计缺失或无效")
         return
     main = [kinds[key] for key in ("search", "news") if key in kinds]
-    print("搜索和新闻合计", _rate(sum(c["succeeded"] for c in main), sum(c["attempted"] for c in main)))
+    print("首跳搜索和新闻合计", _rate(sum(c["succeeded"] for c in main), sum(c["attempted"] for c in main)))
     print("  ".join(f"{label} {_rate(kinds[key]['succeeded'], kinds[key]['attempted'])}"
                     for key, label in gip_http.KINDS.items() if key in kinds))
+    results = {k: gip_http.outcome(summary, k, c) for k, c in kinds.items()}
+    if all(results.values()):
+        final = sum(c["final_succeeded"] for c in results.values())
+        pending = sum(c["unresolved"] for c in results.values())
+        print("最终确认 2xx", _rate(final, tried), " 未确认的跳转", pending, "次（校验不增加动作分母）")
+        for key in ("search", "news"):
+            if key not in kinds:
+                continue
+            c, n = results[key], kinds[key]["attempted"]
+            text = f"跳香港域名 {c['hk']} 次" if key == "search" else (
+                f"新增 ceid {c['ceid']} 次，同站校验 " +
+                (_rate(c["verified"], c["checked"]) if c["checked"] else "未执行"))
+            print(f"  {gip_http.KINDS[key]}最终确认 2xx {_rate(c['final_succeeded'], n)}  {text}")
+    elif "outcomes" in summary:
+        print("最终统计不完整，仅显示首跳数据。")
     events = summary.get("events")
     if not isinstance(events, list):
         print("旧记录未保存逐次状态码及跳转目标")
@@ -378,7 +419,7 @@ def _show_requests(row):
     for event in events[:gip_http.MAX_EVENTS]:
         kind = event.get("kind") if isinstance(event, dict) else None
         if isinstance(kind, str) and kind in kinds:
-            details[gip_http.KINDS[kind], gip_http.describe(event)] += 1
+            details[gip_http.KINDS[kind], gip_http.describe_action(event)] += 1
     for (kind, label), count in details.items():
         print(f"  {kind} {label} × {count}")
     if tried > sum(details.values()):
@@ -403,10 +444,12 @@ def quality(state, *, idle=False):
     print("运行质量（本机离线，时间为 UTC）")
     show_health(state, idle=idle)
     samples = {}
-    for row, stamp in records(state):
+    for row, stamp in dual_records(state):
         family = row.get("ip_version")
         if stamp and family in ("4", "6", "any"):
-            samples[_route(row), family, row.get("session") == "probe"] = (stamp, row)
+            key = _route(row), family, row.get("session") == "probe"
+            if key not in samples or samples[key][0] <= stamp:
+                samples[key] = (stamp, row)
     if not samples:
         print("暂无地区采样记录。")
         return
@@ -414,6 +457,9 @@ def quality(state, *, idle=False):
     for (route, family, manual), (stamp, row) in sorted(samples.items()):
         print("\n" + _route_label(route, family), "单次探测" if manual else "运行", stamp.isoformat(timespec="seconds"))
         _show_requests(row)
+        if row.get("session") == "failed":
+            print("常规请求全部失败，未执行地区探测。")
+            continue
         codes = [_country(v) for v in reading(row)[:3]]
         print(f"地区读数 {3 - codes.count('-')}/3  Google / YouTube Premium / YouTube Music",
               "/".join(codes))
@@ -479,11 +525,12 @@ def summary(state):
 
 def report(state, *, idle=False):
     show_health(state, idle=idle)
+    gip_windows.show(state)
     groups, bad = summary(state)
     if bad:
         print("已跳过不完整记录", bad)
     if not groups:
-        print("暂无可比较的增强版记录。")
+        print("暂无可比较的增强版地区记录。")
         return
     print("本地记录按出口、线路选择、协议族、期望、定位方式、地区和 Google 来源分组，显示最近 10 组。")
     print("地区编号仅用于区分本次报告中的不同定位地区。")
@@ -509,7 +556,7 @@ def report(state, *, idle=False):
                 ratio = _rate(totals["succeeded"], totals["attempted"])
                 known = totals["known"]
                 redirects = f"{totals['302']}/{known}" if known else "无记录"
-                print(f"本组{gip_http.KINDS[kind]}成功 {ratio}，HTTP 302 / 有统计的请求 {redirects}")
+                print(f"本组{gip_http.KINDS[kind]}成功 {ratio}，HTTP 302 / 有统计的请求 {redirects}（首跳）")
         if not legacy:
             print("最近样本的固定期望", _target_result(row))
         if consistent(row, target):

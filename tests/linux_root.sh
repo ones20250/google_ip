@@ -142,17 +142,17 @@ printf '#!/bin/sh\nexit 0\n' > /usr/bin/systemctl
 chmod 755 /usr/bin/systemctl
 curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$REV/update.sh" > /tmp/update.sh
 echo "$UPDATE_DIGEST  /tmp/update.sh" | sha256sum -c -
-bash /tmp/previous --no-menu --revision "$previous"
-service_uid=$(id -u "$account")
-runtime=$src/.google-ip-vps
-seed_history
-gip autostart | grep -F '开机自启已开启'
 # Keep exit lookups local in this disposable container even if an update
 # started an extra worker prematurely. The first worker only records its family.
 for ip in 127.0.0.1 ::1; do
     echo "$ip api.ipify.org api6.ipify.org api64.ipify.org ipwho.is" >> /etc/hosts
 done
-worker cmp "$src/reanchor.py" - < /root/old-worker
+runtime=$src/.google-ip-vps
+start_waiting_job() {
+service_uid=$(id -u "$account")
+seed_history
+gip autostart | grep -F '开机自启已开启'
+worker cat "$src/reanchor.py" > /root/old-worker
 worker bash -c 'cat > "$1"' _ "$src/reanchor.py" <<'PY'
 import os
 from pathlib import Path
@@ -178,22 +178,12 @@ old_pid=$(worker cat "$state/old-supervisor")
 [[ $old_pid =~ ^[0-9]+$ ]]
 test -s "/root/expected-until"
 test -s "/root/expected-resume.json"
-# Refuse a dirty working tree without disrupting the existing process.
-worker touch "$src/unmanaged"
-if bash /tmp/update.sh --revision "$REV"; then echo 'Updated modified checkout'; exit 1; fi
-worker test -f "$src/unmanaged"
-worker unlink "$src/unmanaged"
-gip status | grep -F '后台运行中'
-test -d "/proc/$old_pid"
-test "$(worker git --no-optional-locks -C "$src" rev-parse HEAD)" = "$previous"
-cat /tmp/update.sh | bash -s -- --revision "$REV"
+}
+check_waiting_job_and_remove() {
 hash -r
 test "$(id -u "$account")" = "$service_uid"
 test "$(worker git --no-optional-locks -C "$src" rev-parse HEAD)" = "$REV"
-gip check-update > /root/version-check
-grep -F '当前版本' /root/version-check
-grep -F '最新版本' /root/version-check
-bash /tmp/update.sh --revision "$REV" | grep -F '已是指定版本'
+worker test ! -e "$runtime/tmp/gip-update"
 gip status | grep -F '后台运行中'
 gip autostart | grep -F '开机自启已开启'
 # The old supervisor must release its lock. Docker bash may not have reaped
@@ -204,6 +194,10 @@ for file in "${files[@]}"; do
     worker cmp "$runtime/$file" - < "/root/expected-${file##*/}"
 done
 test "$(worker cat "$state/offline-calls")" = 4
+gip report > /root/report-after-update
+for family in 4 6; do
+    grep -F "双栈轮换 IPv$family" /root/report-after-update
+done
 gip stop
 install_app
 gip status | grep -F '已安装，后台未运行'
@@ -212,9 +206,61 @@ check_clean
 for path in /etc/systemd/system/{"gip-resume-$service_uid".service,"gip-resume-$service_uid".timer,timers.target.wants/"gip-resume-$service_uid".timer}; do
     test ! -e "$path" && test ! -L "$path" || exit 1
 done
+}
+
+bash /tmp/previous --no-menu --revision "$previous"
+start_waiting_job
+# Refuse a dirty working tree without disrupting the existing process.
+worker touch "$src/unmanaged"
+if bash /tmp/update.sh --revision "$REV"; then echo 'Updated modified checkout'; exit 1; fi
+worker test -f "$src/unmanaged"
+worker unlink "$src/unmanaged"
+gip status | grep -F '后台运行中'
+test -d "/proc/$old_pid"
+test "$(worker git --no-optional-locks -C "$src" rev-parse HEAD)" = "$previous"
+cat /tmp/update.sh | bash -s -- --revision "$REV"
+gip check-update > /root/version-check
+grep -F '当前版本' /root/version-check
+grep -F '最新版本' /root/version-check
+bash /tmp/update.sh --revision "$REV" | grep -F '已是指定版本'
+check_waiting_job_and_remove
+echo "Verified one-command root update from 3e1c217 with active dual job, identical deadline, next IPv6 slot, both history segments, repair and cleanup."
+
+# Exercise the installed CLI on the last release before publishing the candidate.
+# The dedicated account has a fixed PATH. In this disposable container only,
+# substitute the one main lookup. All Git fetches and revision checks stay real.
+installed=af93fb97bf69659fb2b912a1355b027bd5ef1e00
+curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$installed/install.sh" > /tmp/cli-install
+echo "c4b99b0309e9deeb4152c2c1e908dc16e4742c674ab2862874e7310565a7fead  /tmp/cli-install" | sha256sum -c -
+bash /tmp/cli-install --no-menu --revision "$installed"
+test "$(worker git --no-optional-locks -C "$src" rev-parse HEAD)" = "$installed"
+start_waiting_job
+(
+    test -f /.dockerenv
+    [[ $REV =~ ^[0-9a-f]{40}$ && "$REV" != "$installed" ]]
+    test ! -e /usr/bin/gip-test-real-git
+    mv /usr/bin/git /usr/bin/gip-test-real-git
+    trap 'mv -f /usr/bin/gip-test-real-git /usr/bin/git' EXIT
+    cat > /usr/bin/git <<'GIT'
+#!/bin/bash
+if [[ "${*: -4}" == 'ls-remote --exit-code https://github.com/ones20250/google_ip.git refs/heads/main' ]]; then
+    printf '%s\trefs/heads/main\n' 'CANDIDATE'
+else
+    exec -a /usr/bin/git /usr/bin/gip-test-real-git "$@"
+fi
+GIT
+    sed -i "s/CANDIDATE/$REV/" /usr/bin/git
+    chmod 755 /usr/bin/git
+    gip check-update > /root/cli-versions
+    grep -F "当前版本 $installed" /root/cli-versions
+    grep -F "最新版本 $REV" /root/cli-versions
+    gip update
+    gip update | grep -F '已是最新版本'
+)
+check_waiting_job_and_remove
 unlink /usr/bin/systemctl
 rmdir /run/systemd/system
-echo "Verified one-command root update from 3e1c217 with active dual job, identical deadline, next IPv6 slot, both history segments, repair and cleanup."
+echo "Verified gip update from af93fb9 with live dual schedule, original deadline, next IPv6 slot, history, repeat update and clean uninstall."
 
 install_app
 test ! -e "$src/.google-ip-vps/.browser-ready"
