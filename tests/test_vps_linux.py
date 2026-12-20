@@ -457,8 +457,19 @@ def proxy_settings(): return {}
             time.sleep(.1)
         self.assertIn("已保护停止", self.cli("status"))
         self.assertFalse(plan.exists())
+        self.assertIn("退出码 2", self.cli("logs"))
         self.cli("_resume")
         self.assertIn("已保护停止", self.cli("status"))
+
+    def test_resume_refuses_linked_upstream_log(self):
+        plan = self.prepare_boot(["--region", "JP-Tokyo"], original=True)
+        state = self.data / "upstream"
+        state.mkdir()
+        target = self.home / "unrelated"
+        (state / "reanchor.log").symlink_to(target)
+        self.assertIn("恢复失败", self.cli("_resume", success=False))
+        self.assertFalse(plan.exists())
+        self.assertFalse(target.exists())
 
     def test_invalid_recovery_arguments_are_never_run_or_echoed(self):
         plan = self.prepare_boot(["--expect-ip", "private-corrupt-ip"])

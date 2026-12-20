@@ -78,7 +78,10 @@ with (state / "worker-count").open("a") as out:
     print(time.clock_gettime(time.CLOCK_BOOTTIME), file=out)
 time.sleep(300)
 PY
+    echo 'Checking first manual start'
+    grep MemAvailable /proc/meminfo
     gip start 1 --dual-stack --interval-minutes 30 --jitter-seconds 0 --expect-country US
+    test -s "$runtime/resume.json"
     for _ in {1..80}; do test ! -s "$calls" || break; sleep .25; done
     test "$(wc -l < "$calls")" = 1
     gip status | grep -F '后台运行中'
@@ -143,11 +146,13 @@ mkfs.ext4 -q -F -d guest root.ext4
 python3 -I -B - "${kernel[0]}" <<'PY'
 from pathlib import Path
 import subprocess, sys, time
-cmd = ["qemu-system-x86_64", "-accel", "tcg", "-cpu", "max", "-smp", "1", "-m", "640M",
+# Bound QEMU's translated-code cache as well as guest RAM inside the 1 GiB cgroup.
+cmd = ["qemu-system-x86_64", "-accel", "tcg,tb-size=48", "-cpu", "max", "-smp", "1", "-m", "512M",
        "-display", "none", "-nic", "none", "-monitor", "none", "-no-reboot",
        "-kernel", sys.argv[1], "-initrd", "guest.initrd",
        "-drive", "file=root.ext4,if=virtio,format=raw",
        "-append", "root=/dev/vda rw console=ttyS0 init=/lib/systemd/systemd systemd.unit=multi-user.target panic=1 quiet"]
+events = Path("/sys/fs/cgroup/memory.events")
 for stage in ("ONE", "TWO"):
     output = Path("serial-" + stage)
     with subprocess.Popen(cmd + ["-serial", "file:" + str(output)], stdin=subprocess.DEVNULL) as vm:
@@ -165,11 +170,14 @@ for stage in ("ONE", "TWO"):
                     break
                 time.sleep(0.25)
             else:
+                print("Guest", stage, "exited with code", vm.poll(), flush=True)
                 if output.exists():
-                    print(output.read_bytes()[-1600:].decode(errors="replace"))
+                    print(output.read_bytes()[-2400:].decode(errors="replace"))
                 sys.exit("Cold boot check failed")
         finally:
             vm.kill()
             vm.wait(timeout=15)
+            if events.is_file():
+                print("VM container memory events", events.read_text().splitlines(), flush=True)
 print("Verified two distinct Linux boots, delayed systemd resume, dual settings, deadline, stop, unit removal and empty HOME.")
 PY

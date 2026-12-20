@@ -556,7 +556,13 @@ def write_plan(text, *, restart=False):
 
 
 def launch(args, active, control, original=False, *, resume_until=None):
-    days, options, interval, jitter = schedule(args, original)
+    if resume_until is None:
+        days, options, interval, jitter = schedule(args, original)
+    else:
+        # argparse may echo a rejected IP or coordinate. Keep it out of journald.
+        from contextlib import redirect_stderr
+        with open(os.devnull, "w") as sink, redirect_stderr(sink):
+            days, options, interval, jitter = schedule(args, original)
     deadline = float("inf")
     end = "持续运行"
     if days is not None:
@@ -689,15 +695,13 @@ def restore(active, control):
         if browser and not BROWSER_READY.is_file():
             raise ValueError("浏览器未就绪")
         if original:
-            if (HOME / "upstream").is_symlink():
-                raise ValueError("上游目录异常")
-            os.environ["REANCHOR_HOME"] = str(HOME / "upstream")
+            state = HOME / "upstream"
+            if any(p.is_symlink() for p in (state, state / "reanchor.log", state / "probe_history.jsonl")):
+                raise ValueError("上游路径异常")
+            os.environ["REANCHOR_HOME"] = str(state)
         runtime_environment(browser=browser)
         check_env()
-        # argparse may echo a rejected IP or coordinate. Do not send it to journald.
-        from contextlib import redirect_stderr
-        with open(os.devnull, "w") as sink, redirect_stderr(sink):
-            launch(args, active, control, original, resume_until=end)
+        launch(args, active, control, original, resume_until=end)
     except (OSError, ValueError, OverflowError, SystemExit, subprocess.CalledProcessError):
         if not HALTED.exists():
             with vps_launcher.create_exclusive(HALTED) as stream:
