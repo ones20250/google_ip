@@ -34,7 +34,7 @@ class VpsLinuxTest(unittest.TestCase):
         self.project.mkdir()
         for filename in ("vps.sh", "vps.py", "vps_children.py", "vps_source.py", "vps_menu.py",
                          "vps_launcher.py", "vps_libs.py", "identity_state.py", "gip_history.py", "gip_http.py",
-                         "gip_windows.py", "vps_memory.py",
+                         "gip_windows.py", "gip_logs.py", "vps_memory.py",
                          "vps_resume.py"):
             shutil.copyfile(ROOT / filename, self.project / filename)
         (self.project / "regions.json").write_text('{"regions":[{"code":"JP-Tokyo"}]}')
@@ -229,6 +229,53 @@ class VpsLinuxTest(unittest.TestCase):
             self.assertEqual([json.loads(line) for line in stream], [
                 [str(self.data / "state"), ["run", "--region", "JP-Tokyo", "--ipv4"]]
             ])
+
+    def test_logs_merge_old_stop_and_actions_without_touching_the_live_schedule(self):
+        self.data.chmod(0o700)
+        actions = self.data / "state/reanchor.log"
+        errors = self.data / "worker.log"
+        calls = self.project / "calls.jsonl"
+        actions.write_text(
+            "[2001-12-20 11:43:39 UTC] [EXEC ] [AUTO-US] prior-search HTTP 302\n"
+            "[2001-12-20 12:23:57 UTC] [EXEC ] [AUTO-US] prior-maps HTTP 200\n")
+        errors.write_text("2001-12-20T11:44:33.209510+00:00 IPv6 运行退出码 3，已停止\n")
+        (self.project / "reanchor.py").write_text("""
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+with (Path(os.environ["REANCHOR_HOME"]) / "reanchor.log").open("a") as log:
+    print(f"[{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S} UTC] [EXEC ] [AUTO-US] live-maps HTTP 200", file=log)
+""" + WORKER)
+        try:
+            self.cli("start", "7", "--ipv4")
+            deadline = time.monotonic() + 5
+            while not (calls.exists() and calls.stat().st_size):
+                if time.monotonic() >= deadline:
+                    self.fail(self.cli("logs"))
+                time.sleep(0.05)
+            paths = [self.data / name for name in ("until", "schedule.txt", "active.lock")]
+            paths.extend((actions, errors, calls))
+            before = [p.read_bytes() for p in paths]
+            merged = self.cli("logs")
+            self.assertIn("后台运行中", merged)
+            tokens = ("prior-search", "退出码 3", "prior-maps", "live-maps")
+            positions = []
+            for token in tokens:
+                rows = [line for line in merged.splitlines() if token in line]
+                self.assertEqual(len(rows), 1, merged)
+                self.assertIn("本次任务" if token == "live-maps" else "历史", rows[0])
+                positions.append(merged.index(token))
+            self.assertEqual(positions, sorted(positions))
+            current = self.cli("logs", "--current")
+            self.assertIn("live-maps", current)
+            for token in tokens[:-1]:
+                self.assertNotIn(token, current)
+            self.assertEqual([p.read_bytes() for p in paths], before)
+            self.assertIn("后台运行中", self.cli("status"))
+        finally:
+            self.cli("stop")
+        self.assertNotIn("live-maps", self.cli("logs", "--current"))
+        self.assertNotIn("后台运行中", self.cli("logs"))
 
     def test_history_reads_only_managed_state(self):
         (self.legacy / "probe_history.jsonl").write_text('{"region":"legacy"}\n')

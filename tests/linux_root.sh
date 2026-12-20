@@ -277,6 +277,42 @@ update_to_candidate
 check_waiting_job_and_remove
 echo "Verified gip update from af93fb9 with live dual schedule, original deadline, next IPv6 slot, history, repeat update and clean uninstall."
 
+# The old logs command printed worker.log last, so a previous stop appeared
+# after the actions of a running job. Upgrade between IPv4 and IPv6 slots.
+install_cli_release 42e22a9bfb789ae48eb10fbae3a863117bc336bc
+start_waiting_job
+worker bash -c 'umask 077; cat >> "$1"' _ "$runtime/worker.log" <<'LOG'
+2026-12-20T11:44:33.209510+00:00 IPv6 运行退出码 3，已停止
+LOG
+worker bash -c 'umask 077; cat >> "$1"' _ "$state/reanchor.log" <<'LOG'
+[2026-12-20 11:44:32 UTC] [ERROR] [AUTO-US] 常规请求全部失败 0/8，重定向 8 次，未探测地区，已停止。
+[2026-12-20 12:42:46 UTC] [EXEC ] [AUTO-US] 动作[6/7] maps     HTTP 200
+LOG
+update_to_candidate
+log_snapshot() (
+    cd "$runtime"
+    local paths=(worker.log state/reanchor.log active.lock resume.json until schedule.txt state/offline-calls)
+    stat -c '%n %i %y' "${paths[@]}"
+    sha256sum "${paths[@]}"
+)
+log_snapshot > /root/before-logs
+gip logs > /root/merged-logs
+gip logs --current > /root/current-logs
+log_snapshot > /root/after-logs
+cmp /root/before-logs /root/after-logs
+python3 -I -B - <<'PY'
+from pathlib import Path
+merged = Path("/root/merged-logs").read_text(encoding="utf-8")
+current = Path("/root/current-logs").read_text(encoding="utf-8")
+assert "后台运行中" in merged
+stop = "IPv6 运行退出码 3"
+assert merged.index("常规请求全部失败 0/8") < merged.index(stop) < merged.index("动作[6/7]")
+assert merged.count(stop) == 1 and any("历史" in line and stop in line for line in merged.splitlines())
+assert stop not in current and "常规请求全部失败 0/8" not in current
+PY
+check_waiting_job_and_remove
+echo "Verified gip logs update from 42e22a9, chronological history, current-only filtering, unchanged live schedule, logs and cleanup."
+
 # Reproduce a legacy protection stop. Capture the end as an operator could
 # from the original start output. The old supervisor deletes its own copy.
 install_cli_release 8b4bf63364f8a363eff1c77ffd107ee61dcd682f

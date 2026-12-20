@@ -27,6 +27,7 @@ import vps_libs
 import vps_source
 import vps_resume as resume
 import gip_history as history
+import gip_logs
 
 
 def _paths(base):
@@ -83,7 +84,9 @@ bash vps.sh probe --region US-Los_Angeles  按洛杉矶预设探测
 bash vps.sh probe --lat 34.0522 --lon -118.2437 --gl US  手动设置经纬度
 bash vps.sh upstream regions            调用上游原脚本，使用独立数据目录
 bash vps.sh status                      查看状态与计划结束时间
-bash vps.sh logs                        查看运行日志和错误
+gip logs                                按 UTC 合并运行和调度日志，标注当前状态和记录归属
+gip logs --current                      只看本次后台任务的日志
+gip logs --history                      只看本次任务之前的日志
 bash vps.sh history                     查看最近的探测记录
 bash vps.sh stop                        停止后台任务，保留数据
 bash vps.sh uninstall                   停止并清除运行环境和数据
@@ -666,6 +669,13 @@ def launch(args, active, control, original=False, *, resume_until=None, handoff=
                         signal.signal(sig, signal.SIG_DFL)
                     signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
 
+                kind = "restore" if resume_until else "start"
+                if manual:
+                    kind = "manual"
+                elif handoff:
+                    kind = "update"
+                gip_logs.begin(HOME, active, original, kind)
+
                 def notify_start():
                     result = b"1"
                     if restart is not None:
@@ -694,7 +704,7 @@ def launch(args, active, control, original=False, *, resume_until=None, handoff=
                           else "后台任务异常中止，请核对运行环境和配置")
                 try:
                     HALTED.write_text(reason, encoding="utf-8")
-                    print(reason, file=errors, flush=True)
+                    print(datetime.now(timezone.utc).isoformat(), reason, file=errors, flush=True)
                 finally:
                     os._exit(1)
             os._exit(0)
@@ -1011,8 +1021,14 @@ def dispatch(action, args, control, original=False):
                                    regions=load_regions(), map_terms=MAP_LOCAL_TERMS,
                                    country_languages=COUNTRY_LANGUAGE)
     if action == "logs":
-        tail(state / "reanchor.log")
-        return tail(HOME / "worker.log")
+        view = args[0] if args else ""
+        try:
+            current = active_file(create=False)
+        except FileNotFoundError:
+            return gip_logs.show(HOME, None, original, view)
+        with current:
+            running = not lock(current)
+            return gip_logs.show(HOME, current.fileno() if running else None, original, view)
     with active_file() as file:
         active = file.fileno()
         if action in ("stop", "uninstall"):
@@ -1154,11 +1170,14 @@ def main(argv):
     elif action == "keywords":
         if len(args) > 1 or (args and not (len(args[0]) == 2 and args[0].isascii() and args[0].isalpha())):
             raise SystemExit("用法：gip keywords [US]")
+    elif action == "logs":
+        if args not in ([], ["--current"], ["--history"]):
+            raise SystemExit("用法：gip logs [--current | --history]")
     elif action == "autostart":
         if args not in ([], ["on"], ["off"]):
             raise SystemExit("用法：gip autostart [on|off]")
     elif action not in ("start", "resume", "regions", "probe", "exits", "fingerprint", "run"):
-        if args or action not in ("stop", "uninstall", "browser-uninstall", "status", "_resume", "logs", "history",
+        if args or action not in ("stop", "uninstall", "browser-uninstall", "status", "_resume", "history",
                                   "report", "quality", "check-update", "update"):
             raise SystemExit(HELP)
     # A menu action spawns its own manager. Never keep this lock or its private HOME in the menu.
