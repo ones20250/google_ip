@@ -26,6 +26,7 @@ check_clean() {
         exit 1
     fi
     test ! -e "$launcher" && test ! -L "$launcher" || exit 1
+    test ! -e /usr/local/sbin/gip && test ! -L /usr/local/sbin/gip || exit 1
     test ! -e "$base" && test ! -L "$base" || exit 1
     test ! -e /root/google-ip
 }
@@ -147,6 +148,14 @@ test -x "$launcher"
 getent passwd "$account" >/dev/null
 # Simulate the administrator moving retained files to a backup before retrying.
 mv "$src" /tmp/retained-source
+gip uninstall
+check_clean
+# Only this disposable container changes its test directory permissions.
+chmod g+w /usr/local/bin
+install_app
+test ! -e "$launcher"
+test "$(command -v gip)" = /usr/local/sbin/gip
+gip status
 gip uninstall
 check_clean
 git --version

@@ -20,7 +20,7 @@ install_google_ip() (
     if (( EUID == 0 )); then
         local existing original_path="$PATH"
         existing=$(type -P gip || true)
-        if [[ -n "$existing" && "$existing" != /usr/local/bin/gip ]]; then
+        if [[ -n "$existing" && "$existing" != /usr/local/bin/gip && "$existing" != /usr/local/sbin/gip ]]; then
             echo '已存在其他 gip 命令，请先核对 command -v gip。' >&2
             exit 1
         fi
@@ -66,7 +66,7 @@ install_google_ip() (
     fi
     if (( EUID == 0 )); then
         echo '2/3 下载并校验 root 管理入口'
-        local digest=66ada79e6548afcf063a6c8bf5524814f12358ff9c7442066fcdfb81d1f4d55b work
+        local digest=2f8ef43c54ce0d684619b0f8ae69cdf9d931b31d8163b8c9afaa00633755103b work
         work=$(mktemp -d /tmp/gip-install.XXXXXXXX)
         trap 'rm -f -- "$work/gip_root.py"; rmdir -- "$work"' EXIT
         /usr/bin/curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 \
@@ -79,11 +79,11 @@ install_google_ip() (
         echo '3/3 准备专用账号、运行环境与 gip'
         /usr/bin/python3 -I -B "$work/gip_root.py" --provision "$mode" </dev/null
         echo '安装完成。用 root 输入 gip 管理，输入 gip uninstall 卸载。'
-        if [[ ":$original_path:" != *:/usr/local/bin:* ]]; then
-            echo '当前 PATH 缺少 /usr/local/bin。请直接输入 /usr/local/bin/gip 或把该目录添加到 PATH。'
+        if ! (PATH="$original_path"; hash -r; type -P gip >/dev/null); then
+            echo '当前 PATH 缺少命令目录。请直接输入上面显示的管理命令完整路径。'
         fi
         if [[ "$menu" == yes ]] && ( : < /dev/tty ) 2>/dev/null; then
-            /usr/local/bin/gip menu </dev/tty
+            /usr/bin/python3 -I -B "$work/gip_root.py" menu </dev/tty
         fi
         exit 0
     fi

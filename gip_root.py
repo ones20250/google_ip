@@ -19,7 +19,8 @@ BASE = Path("/var/lib/google-ip")
 HOME = BASE / "home"
 SRC = HOME / "google-ip"
 RECORD = BASE / "owner.json"
-COMMAND = Path("/usr/local/bin/gip")
+COMMANDS = (Path("/usr/local/bin/gip"), Path("/usr/local/sbin/gip"))
+COMMAND = COMMANDS[0]
 REPO = "https://github.com/ones20250/google_ip.git"
 SHELL = "/usr/sbin/nologin"
 SYSTEM = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8", "HOME": "/root"}
@@ -50,6 +51,30 @@ def root_file(path, mode):
     info = path.lstat()
     require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == 0
             and stat.S_IMODE(info.st_mode) == mode, f"管理文件已变化，已保留 {path}")
+
+
+def select_command():
+    # A hosting provider can give a non-root user write access to /usr/local/bin.
+    # Never put a privileged command there or change that directory's permissions.
+    for parent in (Path("/var"), BASE.parent, Path("/usr"), Path("/usr/local")):
+        directory(parent)
+    if exists(BASE):
+        directory(BASE)
+        root_file(RECORD, 0o600)
+        stored = json.loads(RECORD.read_text(encoding="utf-8"))["command"]
+        for candidate in COMMANDS:
+            if str(candidate) == stored:
+                return candidate
+        raise SystemExit("安装记录中的命令位置异常，已保留。")
+    for candidate in COMMANDS:
+        require(not exists(candidate), f"已有同名命令，已保留 {candidate}")
+    for candidate in COMMANDS:
+        try:
+            directory(candidate.parent)
+        except (OSError, SystemExit):
+            continue
+        return candidate
+    raise SystemExit("找不到 root 独占的 /usr/local/bin 或 /usr/local/sbin。请检查目录归属和权限。")
 
 
 def check_paths():
@@ -134,7 +159,7 @@ def provision():
             os.fchmod(target.fileno(), 0o700)
         save({"ids": ids, "base": identity(BASE), "home": identity(HOME),
               "launcher": identity(COMMAND), "digest": hashlib.sha256(data).hexdigest(),
-              "source": None, "phase": "empty"})
+              "source": None, "phase": "empty", "command": str(COMMAND)})
         rollback.pop_all()
 
 
@@ -143,7 +168,8 @@ def verify():
     directory(BASE)
     root_file(RECORD, 0o600)
     record = json.loads(RECORD.read_text(encoding="utf-8"))
-    require(record["base"] == identity(BASE), "管理目录与原记录不符，已保留。")
+    require(record["base"] == identity(BASE) and record["command"] == str(COMMAND),
+            "管理目录与原记录不符，已保留。")
     retiring = record["phase"] == "retiring"
     if not retiring or exists(COMMAND):
         root_file(COMMAND, 0o700)
@@ -226,14 +252,16 @@ def finalize(record):
 
 
 def manage(args):
+    global COMMAND
     require(os.geteuid() == os.getuid() == 0, "请用安装时的 root 账号管理此副本。")
     os.umask(0o077)
     os.chdir("/")
+    COMMAND = select_command()
     check_paths()
     installing = args in (["--provision", "--light"], ["--provision", "--browser"])
     # Use a stable, trusted directory descriptor across creation and removal of BASE.
     with ExitStack() as stack:
-        lock = os.open(COMMAND.parent, os.O_RDONLY | os.O_DIRECTORY)
+        lock = os.open(BASE.parent, os.O_RDONLY | os.O_DIRECTORY)
         stack.callback(os.close, lock)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if installing and not exists(BASE):
@@ -247,6 +275,7 @@ def manage(args):
             return 0
         if installing:
             setup(record, args[1])
+            print(f"管理命令已就绪 {COMMAND}")
             return 0
         if args == ["uninstall"] and (record["phase"] == "removing" or not exists(SRC)):
             finalize(record)

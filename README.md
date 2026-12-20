@@ -4,15 +4,15 @@
 
 ## 一行安装
 
-用**普通用户**登录 Linux VPS，复制下面一行执行。请勿用 root 或 `sudo bash` 运行整个脚本。
+**只有 root 也可以直接安装。** root 和普通用户都复制下面同一行，在 Linux VPS 终端执行。无需手动建账号或切换用户。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ones20250/google_ip/main/install.sh | bash
 ```
 
-安装器从[公开仓库](https://github.com/ones20250/google_ip)下载到 `~/google-ip`，自动检查依赖，默认安装独立的无头 Chromium 并验证沙箱。无需 GitHub 账号或令牌。交互式终端装完会打开菜单，**选 3 并确认后才启动后台任务**。
+安装器从[公开仓库](https://github.com/ones20250/google_ip)下载程序，自动检查依赖，默认安装独立的无头 Chromium 并验证沙箱。无需 GitHub 账号或令牌。交互式终端装完会打开菜单，**选 3 并确认后才启动后台任务**。
 
-以后用同一用户登录，直接输入
+**以后用安装时的账号管理。** 用 root 安装就继续用 root，直接输入
 
 ```bash
 gip
@@ -26,12 +26,24 @@ gip
 | 停止并保留数据 | `gip stop` |
 | 停止并删除本项目及运行数据 | `gip uninstall` |
 
+### 只有 root 的 VPS
+
+root 直接执行上面一行即可，无需安装 sudo。安装器创建密码锁定、禁止登录的系统账号和同名组 `gip-runner`。以后直接用 root 输入 `gip`，菜单、Git 下载、Python 项目依赖、浏览器和后台任务都会以该专属账号运行。不会关掉 Chromium 沙箱。
+
+| 安装时的账号 | 项目目录 | 管理入口 |
+| --- | --- | --- |
+| root | `/var/lib/google-ip/home/google-ip` | `gip`，完整路径见安装提示 |
+| 普通用户 | `~/google-ip` | `gip` |
+
+**请只执行你信任的安装脚本。** root 会运行[安装脚本](install.sh)和由它校验 SHA-256 的[管理入口](gip_root.py)，用于安装系统软件、管理专属账号和清理资源。首次下载的脚本来自公开仓库的 main 分支。已用普通用户安装的副本请继续用原账号管理。直接运行源码目录中的 `vps.sh` 会绕过 root 管理入口，root 用户请始终使用 `gip`。
+
 <details>
 <summary>安装条件、旧版迁移和问题排查</summary>
 
-- **系统**　建议使用 Ubuntu 22.04 / 24.04 或 Debian 12。执行上面命令前需有 Bash、curl 和可用的 HTTPS 证书。可先[查看安装脚本](install.sh)。安装器检查 Git、CPython 3.10+、venv 和证书。Debian / Ubuntu 缺少基础软件时会列出包名并调用 sudo 和 apt-get，可能要求输入当前用户的 sudo 密码。
-- **命令位置**　优先使用已在 PATH 中的 `~/.local/bin` 或 `~/bin`。若 PATH 只有系统命令目录，可能通过 sudo 注册 `/usr/local/bin/gip`，仅安装用户能运行，卸载也需要 sudo。不会改写 Shell 配置或覆盖已有同名命令。若没有 sudo，先确保基础软件齐全，再执行 `export PATH="$HOME/.local/bin:$PATH"` 并重新安装。该设置只在当前终端生效，后续登录也需要 PATH 包含该目录。
-- **已有旧版**　在原目录执行 `bash vps.sh stop`，先备份需要的日志和历史，再执行 `bash vps.sh uninstall`。如保留了源码，请先自行备份并移走，确认 `~/google-ip` 空闲后再运行上面的安装命令。重复执行一键安装只修复当前副本的环境，不自动拉取更新。
+- **系统**　建议使用 Ubuntu 22.04 / 24.04 或 Debian 12。执行上面命令前需有 Bash、curl 和可用的 HTTPS 证书。可先[查看安装脚本](install.sh)。安装器检查 Git、CPython 3.10+、venv 和证书。Debian / Ubuntu 缺少基础软件时会列出包名并使用 apt-get 补装。普通用户可能需要输入 sudo 密码。root 模式还需要系统自带或可由 apt 补装的 passwd、util-linux。
+- **root 用户**　管理入口优先放在 `/usr/local/bin/gip`。如果该目录允许其他用户写入，会尝试受保护的 `/usr/local/sbin/gip`。若 PATH 中没有该目录，请使用安装时显示的完整路径。已有同名命令、账号或组且无法验证归属时会停止，保留已有资源。检查 `command -v gip` 和 `getent passwd gip-runner`，请勿删除其他应用的账号。安装中断可重新运行安装命令。若提示正在管理中，请先退出另一窗口的菜单。
+- **普通用户的命令位置**　优先使用已在 PATH 中的 `~/.local/bin` 或 `~/bin`。若 PATH 只有系统命令目录，可能通过 sudo 注册 `/usr/local/bin/gip`，仅安装用户能运行，卸载也需要 sudo。不会改写 Shell 配置或覆盖已有同名命令。若没有 sudo，先确保基础软件齐全，再执行 `export PATH="$HOME/.local/bin:$PATH"` 并重新安装。该设置只在当前终端生效，后续登录也需要 PATH 包含该目录。
+- **普通用户已有旧版**　在原目录执行 `bash vps.sh stop`，先备份需要的日志和历史，再执行 `bash vps.sh uninstall`。如保留了源码，请先自行备份并移走，确认 `~/google-ip` 空闲后再运行上面的安装命令。重复执行一键安装只修复当前副本的环境，不自动拉取更新。
 - **浏览器安装失败**　检查网络、APT 软件源索引和 [Chromium 沙箱环境](https://playwright.dev/python/docs/docker)。安装器尽可能把缺少的浏览器动态库解压到项目内。遇到无法补齐的库或沙箱无法启动，会报告失败。解决后重新执行安装命令即可。若已有 `gip`，也可选菜单 `8` 修复。
 - **只安装轻量环境**　将上面安装命令末尾的 `| bash` 换成 `| bash -s -- --light`。在非交互脚本中可以使用 `| bash -s -- --no-menu` 跳过菜单。
 - **手动管理的源码**　在开发仓库中执行 `bash vps.sh install` 和 `bash vps.sh menu`。手动安装不注册 `gip`，卸载保留开发仓库。
@@ -88,24 +100,32 @@ gip
 
 ## 隐私与数据
 
-运行时数据存放在本机 `~/google-ip/.google-ip-vps/` 下。脚本不会把历史、位置或 Cookie 上传到 GitHub。开源代码包含[上游作者已公开的示例截图](README.upstream.md)，这些图片不代表当前用户的运行结果。默认已忽略运行目录、日志、常见密钥文件和导出的历史。请勿在公开提交、截图或问题报告里粘贴令牌、真实地址、坐标、Cookie 或完整日志。
+运行时数据存放在上表项目目录内的 `.google-ip-vps/` 下。脚本不会把历史、位置或 Cookie 上传到 GitHub。开源代码包含[上游作者已公开的示例截图](README.upstream.md)，这些图片不代表当前用户的运行结果。默认已忽略运行目录、日志、常见密钥文件和导出的历史。请勿在公开提交、截图或问题报告里粘贴令牌、真实地址、坐标、Cookie 或完整日志。
 
 ## 一键卸载
 
-如果需要历史，先按 `7` 停止，将 `~/google-ip/.google-ip-vps/state/probe_history.jsonl` 复制到项目以外。在菜单中选 `9` 并确认，或执行下面的命令直接卸载。命令行不会再次确认。
+如果需要历史，先按 `7` 停止，将上表项目目录内的 `.google-ip-vps/state/probe_history.jsonl` 复制到项目以外。在菜单中选 `9` 并确认，或执行下面的命令直接卸载。命令行不会再次确认。
 
 ```bash
 gip uninstall
 ```
 
 - 一键安装会记录初始文件清单。卸载会等受管任务退出，清理本工具创建且未被替换的 `gip`、虚拟环境、独立 Chromium、项目内的动态库、临时目录、缓存、Cookie、日志、探测记录和原版兼容模式数据。源码和 Git 目录与安装清单一致才一起清除。清理完成后会检查目录是否仍存在。
-- 为避免影响其他应用，系统共用的 Git、Python、venv、证书等软件包会保留，包括安装时通过 apt 补装的包。不会删除系统浏览器。安装中断或 `gip` 无法使用时，若专用目录仍在，可运行 `bash ~/google-ip/vps.sh uninstall`。
+- **root 安装**　清空专属家目录后还会删除 `gip-runner` 账号、同名组、已登记的 `gip` 和 `/var/lib/google-ip`。若发现新增文件或改动，会保留相应内容及必要的管理入口。按提示核对并将需要保留的文件移出专属目录，确认目录为空后重试 `gip uninstall`。不要用 root 直接运行项目里的清理脚本。
+- 为避免影响其他应用，系统共用的 Git、Python、venv、证书等软件包会保留，包括安装时通过 apt 补装的包。不会删除系统浏览器。**普通用户**安装中断或 `gip` 无法使用时，若专用目录仍在，可运行 `bash ~/google-ip/vps.sh uninstall`。
 - 若新增文件、修改源码、改变权限或 Git 元数据变化，会保留源码并给出提示。发现挂载点、异常链接或进程仍在运行时，可能拒绝清理。按提示排查后重试。手动安装、旧压缩包、其他副本、个人 SSH 密钥、原版的 `~/.ip-reanchor` 和自行添加的 cron 都不属于清理范围。
 - 卸载后一键版可以再检查一次。如果两项均已清除，下面的命令会显示“命令和目录已清除”。
 
 ```bash
 hash -r
-if command -v gip || [ -e ~/google-ip ] || [ -L ~/google-ip ]; then
+project="$HOME/google-ip"
+if [ "$(id -u)" = 0 ]; then
+  project=/var/lib/google-ip
+  if getent passwd gip-runner >/dev/null || getent group gip-runner >/dev/null; then
+    echo '仍有同名账号或组，请核对卸载提示'
+  fi
+fi
+if command -v gip || [ -e "$project" ] || [ -L "$project" ]; then
   echo '仍有命令或目录，请查看卸载提示'
 else
   echo '命令和目录已清除'
@@ -157,6 +177,6 @@ gip upstream history
 <details>
 <summary>如何复核安装和清理</summary>
 
-运行 `python3 -I -B -m unittest discover -s tests -v` 进行本地离线单测。手动触发的 [Linux 验收](.github/workflows/vps-smoke.yml)还会用 curl 下载并核对同一提交的公开安装脚本，在临时家目录中安装，验证当前终端与子 Shell 能找到 `gip`，核对本机 UA，用本地模拟页面验证定位，在沙箱浏览器运行时卸载并复查命令、进程和目录。验收不向 Google 发起真实搜索。
+运行 `python3 -I -B -m unittest discover -s tests -v` 进行本地离线单测。手动触发的 [Linux 验收](.github/workflows/vps-smoke.yml)还会用 curl 下载并核对同一提交的公开安装脚本，在临时家目录中安装，验证当前终端与子 Shell 能找到 `gip`，核对本机 UA，用本地模拟页面验证定位，在沙箱浏览器运行时卸载并复查命令、进程和目录。root 路径另用无 sudo 的精简 Ubuntu 容器检查账号冲突、中断恢复和卸载，再用 GitHub 托管运行器验证实际的沙箱浏览器。验收针对当前 main 提交，分支更新后请重新触发。测试不向 Google 发起真实搜索。
 
 </details>

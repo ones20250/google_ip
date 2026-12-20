@@ -63,11 +63,14 @@ jobs:
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$GITHUB_SHA/install.sh" > "$RUNNER_TEMP/root-bootstrap"
           cmp install.sh "$RUNNER_TEMP/root-bootstrap"
           sudo -n /bin/bash -s -- --no-menu < "$RUNNER_TEMP/root-bootstrap"
-          sudo -n /usr/local/bin/gip identity
-          printf '4\n0\n' | sudo -n /usr/local/bin/gip menu
-          sudo -n /usr/local/bin/gip status
-          sudo -n /usr/local/bin/gip uninstall
+          manager=$(sudo -n /usr/bin/python3 -I -B -c 'import json; print(json.load(open("/var/lib/google-ip/owner.json"))["command"])')
+          [[ "$manager" == /usr/local/bin/gip || "$manager" == /usr/local/sbin/gip ]]
+          sudo -n "$manager" identity
+          printf '4\n0\n' | sudo -n "$manager" menu
+          sudo -n "$manager" status
+          sudo -n "$manager" uninstall
           test ! -e /usr/local/bin/gip
+          test ! -e /usr/local/sbin/gip
           test ! -e /var/lib/google-ip
           if getent passwd gip-runner || getent group gip-runner; then exit 1; fi
           echo "Verified root entry, unprivileged sandboxed Chromium and account removal."
