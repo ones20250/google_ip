@@ -11,21 +11,28 @@ import subprocess
 
 _MENU = """
 Google IP 地区检查
-  1  查询公网出口（联网）    2  单次探测       3  启动后台运行
+  1  查询公网出口（联网）    2  单次探测       3  默认出口后台运行（HTTP）
   4  查看运行状态            5  运行日志       6  探测历史
   7  停止运行并保留数据      8  安装或修复 Chromium
-  9  卸载                   10  核对当前出口与运行环境（联网）
+  9  卸载整个工具           10  HTTP 核对当前出口与运行环境（联网）
  11  查看地区变化报告（本机）
- 12  双栈后台运行（IPv4 和 IPv6 轮流检查，仅轻量模式）
+ 12  双栈后台运行（IPv4 和 IPv6 轮流检查，仅 HTTP）
+ 13  HTTP 和 Chromium 联合自检（联网）    14  单独卸载 Chromium
   0  退出菜单（后台继续运行）
 
-选项 10 会查询 ipify 和 ipwho.is。仅检查本机请在终端输入 gip identity --offline。"""
+选项 10 和 13 会查询 ipify 和 ipwho.is。仅检查本机可用 gip identity --offline。
+选项 3、10、12 不启动浏览器。按 8 安装 Chromium 后，可在 2 或 13 手动使用。
+后台运行时可直接选 10。要使用 2、8、13、14，请先按 7 停止后台。"""
 
 _COMMANDS = {
     "1": ["exits"], "4": ["status"], "5": ["logs"], "6": ["history"],
     "7": ["stop"], "8": ["install", "--browser"], "10": ["identity"],
-    "11": ["report"],
+    "11": ["report"], "13": ["identity", "--browser"],
 }
+
+
+def _browser_ready(base: Path) -> bool:
+    return (base / ".google-ip-vps" / ".browser-ready").is_file()
 
 
 def _region(base: Path) -> str | None:
@@ -153,6 +160,8 @@ def _check_args(base: Path, background: bool, *, dual_stack: bool = False) -> li
         print("每轮只用一条线路，先 IPv4 后 IPv6，轮流检查，不启动浏览器。")
         print("本轮首次连接不通就跳过，下一轮按原计划检查另一条线路。")
         print("两条线路接连不通，或任意一条访问受限，整个任务都会停止。")
+    elif background:
+        print("后台使用系统默认出口，仅用轻量 HTTP，不启动浏览器。单次浏览器探测请选菜单 2。")
     target = _target(base)
     if not target:
         return None
@@ -166,30 +175,29 @@ def _check_args(base: Path, background: bool, *, dual_stack: bool = False) -> li
         action, args = schedule
     args.extend(options)
 
-    mode = "1"
-    if not dual_stack and (base / ".google-ip-vps" / ".browser-ready").is_file():
-        print("1 轻量（默认）   2 浏览器   3 浏览器并临时授权定位   0 返回")
-        while True:
-            mode = input("选择模式 > ").strip() or "1"
-            if mode == "0":
-                return None
-            if mode in ("1", "2", "3"):
-                break
-            print("请输入 0、1、2 或 3。")
-    elif not dual_stack:
+    mode = 1
+    if not dual_stack and _browser_ready(base):
+        # Keep the former mode prompt so a previous browser choice (2) cannot grant coordinate sharing.
+        if background:
+            print("1 继续设置 HTTP 后台（默认）   0 返回")
+            mode = _number("是否继续 > ", 0, 1, 1)
+        else:
+            print("1 轻量 HTTP（默认）   2 浏览器   3 浏览器并临时授权定位   0 返回")
+            mode = _number("选择模式 > ", 0, 3, 1)
+        if mode == 0:
+            return None
+    elif not background:
         print("当前使用轻量模式，可从菜单 8 安装浏览器。")
-    if mode in ("2", "3"):
+    if mode in (2, 3):
         args.append("--browser")
-    if mode == "3":
+    if mode == 3:
         args.append("--allow-location")
         print("浏览器会模拟选定坐标并将其提供给 Google 地图，不读取设备实际位置。请勿使用家庭住址。")
-    if background or mode != "1":
+    if background or mode != 1:
         print("自动搜索可能触发验证码或限流，也可能影响同一出口的其他用户。")
         if background:
             print("1 运行，普通 HTTP 地图请求不发送坐标（推荐）")
             print("2 运行，同意普通 HTTP 地图请求向 Google 发送坐标。请勿使用家庭住址。")
-            if mode == "3":
-                print("两种选项都会保留刚才选择的浏览器临时定位授权。")
             choice = input(f"{region} {action}，确认有权运行请选择 1 或 2，其他键取消 > ").strip()
             if choice == "2":
                 args.append("--share-coordinates")
@@ -219,6 +227,14 @@ def menu(base: Path) -> None:
                 if input("此操作无法撤销。确认卸载请输入 9，其他键取消 > ").strip() != "9":
                     continue
                 args = ["uninstall"]
+            elif choice == "14":
+                print("清理本工具的独立 Chromium、浏览器私有运行库和缓存。保留轻量功能、日志和历史。")
+                if input("确认单独卸载 Chromium 请输入 14，其他键取消 > ").strip() != "14":
+                    continue
+                args = ["browser-uninstall"]
+            elif choice == "13" and not _browser_ready(base):
+                print("Chromium 未就绪，请先选菜单 8 安装或修复。只做 HTTP 自检请选 10。")
+                continue
             elif choice in _COMMANDS:
                 args = _COMMANDS[choice]
             else:
@@ -230,7 +246,7 @@ def menu(base: Path) -> None:
                 result = subprocess.run([*command, "--private"], input=json.dumps(args), text=True, check=False)
             else:
                 result = subprocess.run([*command, *args], check=False)
-            if choice == "10" and result.returncode in (3, 4):
+            if choice in ("10", "13") and result.returncode in (3, 4):
                 print("请参考上方核对结果，检查不会更改系统或后台任务。")
             elif result.returncode:
                 print(f"命令退出码 {result.returncode}，请查看上方提示。")

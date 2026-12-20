@@ -62,6 +62,96 @@ class VpsLinuxTest(unittest.TestCase):
         self.assertEqual(result.returncode == 0, success, (args, result.stdout))
         return result.stdout
 
+    def browser_fixture(self):
+        if os.geteuid() == 0:
+            self.skipTest("Browser commands run under the unprivileged service account")
+        (self.data / ".browser-ready").touch()
+        (self.data / "browsers").mkdir()
+        (self.data / "browsers/shell").write_text("fixture")
+        (self.project / "identity_check.py").write_text(
+            "import json, os, sys\n"
+            "assert 'LD_LIBRARY_PATH' not in os.environ\n"
+            "print(json.dumps([os.environ['GIP_ACTIVE'], sys.argv[1:]]))\n")
+
+    def test_dual_keeps_running_during_http_identity_and_rejects_browser_commands(self):
+        import fcntl
+        self.browser_fixture()
+        (self.data / "native").mkdir()
+        (self.data / "native/unexpected").touch()  # Browser library validation would fail.
+        self.env["LD_LIBRARY_PATH"] = str(self.home / "outside")
+        (self.project / "vps_memory.py").write_text("RESERVE_MIB = 192\ndef available_mib(): return 450\n")
+        (self.project / "reanchor.py").write_text("import os\nassert 'LD_LIBRARY_PATH' not in os.environ\n" + WORKER)
+        calls = self.project / "calls.jsonl"
+        try:
+            self.cli("start", "--dual-stack")
+            deadline = time.monotonic() + 5
+            while not (calls.exists() and calls.stat().st_size):
+                if time.monotonic() >= deadline:
+                    self.fail(self.cli("logs"))
+                time.sleep(0.05)
+            self.assertEqual(json.loads(self.cli("identity")), ["1", []])
+            for args in (("install", "--browser"), ("browser-uninstall",), ("identity", "--browser")):
+                with self.subTest(args=args):
+                    self.assertIn("已有后台任务", self.cli(*args, success=False))
+            self.assertEqual(json.loads(self.cli("identity", "--ipv6")), ["1", ["--ipv6"]])
+            self.assertIn("后台运行中", self.cli("status"))
+            self.assertEqual(json.loads(calls.read_text())[1], ["run", "--ipv4"])
+            with calls.open() as stream, self.assertRaises(BlockingIOError):
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue((self.data / ".browser-ready").is_file())
+            self.assertTrue((self.data / "native/unexpected").is_file())
+        finally:
+            self.cli("stop")
+
+    def test_browser_uninstall_without_pip_keeps_http_and_history(self):
+        self.browser_fixture()
+        for name in ("native", "profile", "tmp"):
+            (self.data / name).mkdir()
+            (self.data / name / "leftover").touch()
+        (self.data / "upstream").mkdir()
+        for name in ("state", "upstream"):
+            (self.data / name / "probe_history.jsonl").write_text(name + "\n")
+        for _ in range(2):
+            self.cli("browser-uninstall")
+            for name in (".browser-ready", "browsers", "native", "profile", "tmp"):
+                self.assertFalse((self.data / name).exists(), name)
+        self.assertTrue((self.data / ".ready").is_file())
+        self.assertEqual(self.cli("history").strip(), "state")
+        self.assertEqual(self.cli("upstream", "history").strip(), "upstream")
+        self.assertEqual(json.loads(self.cli("identity", "--offline")), ["0", ["--offline"]])
+        self.assertIn("gip install --browser", self.cli("identity", "--browser", success=False))
+        self.assertFalse((self.data / "browsers").exists())
+
+    def test_browser_uninstall_protects_foreign_files_links_and_broken_venv(self):
+        self.browser_fixture()
+        unrelated = self.data / "personal.txt"
+        unrelated.write_text("keep")
+        self.cli("browser-uninstall", success=False)
+        self.assertEqual(unrelated.read_text(), "keep")
+        unrelated.unlink()
+        link = self.data / "native"
+        link.symlink_to(self.legacy, target_is_directory=True)
+        (self.legacy / "keep").touch()
+        self.cli("browser-uninstall", success=False)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue((self.legacy / "keep").is_file())
+        link.unlink()
+        (self.data / "venv/pyvenv.cfg").unlink()
+        self.assertIn("无法确认项目虚拟环境", self.cli("browser-uninstall", success=False))
+        self.assertTrue((self.data / ".browser-ready").is_file())
+        self.assertEqual((self.data / "browsers/shell").read_text(), "fixture")
+
+    def test_browser_arguments_require_explicit_unambiguous_commands(self):
+        self.browser_fixture()
+        for args in (("--browser", "--offline"), ("--ipv4", "--browser"), ("--browser", "--ipv6")):
+            self.assertEqual(json.loads(self.cli("identity", *args)), ["0", list(args)])
+        for args in (("identity", "--browser", "--browser"), ("identity", "--browser", "--offline", "--ipv4"),
+                     ("install", "--light", "--browser"), ("browser-uninstall", "--force"),
+                     ("uninstall", "--browser")):
+            with self.subTest(args=args):
+                self.cli(*args, success=False)
+                self.assertTrue((self.data / ".browser-ready").is_file())
+
     def test_dual_deferral_releases_manager_and_stops_without_worker(self):
         (self.project / "vps_memory.py").write_text("RESERVE_MIB = 192\ndef available_mib(): return 40\n")
         try:
@@ -173,7 +263,8 @@ time.sleep(30)
             self.cli("stop")
 
     def test_menu_private_input_never_dispatches_management_actions(self):
-        for payload in (["uninstall"], ["upstream", "uninstall"], ["setup"], ["probe", 42], []):
+        for payload in (["uninstall"], ["browser-uninstall"], ["upstream", "uninstall"],
+                        ["setup"], ["probe", 42], []):
             result = subprocess.run(["bash", self.project / "vps.sh", "--private"],
                                     cwd=self.home, env=self.env, timeout=15, text=True,
                                     input=json.dumps(payload), capture_output=True)

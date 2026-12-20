@@ -7,6 +7,7 @@ import hashlib
 from io import BytesIO, StringIO
 import json
 import os
+import re
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
@@ -28,6 +29,42 @@ class EnhancedTest(unittest.TestCase):
         health = patch.object(reanchor.history, "health")
         health.start()
         self.addCleanup(health.stop)
+
+    def test_only_browser_wheels_are_uninstalled(self):
+        def packages(name):
+            pins = (BASE / name).read_text(encoding="utf-8")
+            return set(re.findall(r"^([\w-]+)==", pins, re.M))
+
+        self.assertEqual(set(vps.BROWSER_PACKAGES), packages("requirements-browser.txt"))
+        self.assertFalse(packages("requirements-vps.txt").intersection(vps.BROWSER_PACKAGES))
+
+    def test_default_install_and_failed_browser_addition_preserve_http(self):
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            python = home / "venv/bin/python"
+            marker = home / ".browser-ready"
+            with (patch.multiple(vps, HOME=home, STATE=home / "state", PYTHON=python, BROWSER_READY=marker),
+                  patch.object(vps, "install_wheels") as wheels, patch.object(vps, "check_env"),
+                  patch.object(vps, "runtime_environment") as env, patch.object(subprocess, "run") as run,
+                  redirect_stdout(StringIO())):
+                vps.install()
+                wheels.assert_called_once_with("requirements-vps.txt")
+                env.assert_not_called()
+                self.assertFalse(marker.exists())
+                python.parent.mkdir(parents=True)
+                python.touch()
+                marker.touch()
+                ready = home / ".ready"
+                ready.write_text("untouched")
+                run.reset_mock()
+                wheels.reset_mock()
+                wheels.side_effect = subprocess.CalledProcessError(1, "pip")
+                with self.assertRaises(subprocess.CalledProcessError):
+                    vps.install(browser=True)
+                wheels.assert_called_once_with("requirements-browser.txt")
+                run.assert_not_called()
+                self.assertFalse(marker.exists())
+                self.assertEqual(ready.read_text(), "untouched")
 
     def test_pinned_initial_checkout_history_is_git_version_independent(self):
         head = "a" * 40

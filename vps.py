@@ -35,20 +35,23 @@ STOP = HOME / "stop"
 UNTIL = HOME / "until"
 HALTED = HOME / "halted"
 BROWSER_READY = HOME / ".browser-ready"
+BROWSER_PACKAGES = ("playwright", "greenlet")
 PLAN = HOME / "schedule.txt"
 DEFAULT_INTERVAL = 20
 DEFAULT_JITTER = 180
 
 HELP = """gip                                     打开中文菜单
-gip identity                            核对当前出口、后台目标和本机环境（联网）
+gip identity                            仅用 HTTP 核对当前出口、后台目标和本机环境（联网）
+gip identity --browser                  另开独立 Chromium 自检，可配合下列任一选项
 gip identity --offline                  仅在本机检查，不查询出口
 gip identity --ipv4 或 --ipv6           指定 HTTP 协议族，浏览器沿用系统路由
 gip report                              查看本地地区变化和最近运行结果（离线）
 gip probe --expect-country US           按出口定位，与固定期望美国对照
 gip start --dual-stack                  双栈轻量后台，IPv4、IPv6 按轮次交替
 bash vps.sh setup                       首次安装专用副本，卸载时核对并清除未改源码
-bash vps.sh install                     默认安装独立 Chromium，不启动任务
-bash vps.sh install --light             只安装轻量环境
+bash vps.sh install                     安装轻量 HTTP 环境，兼容 --light，保留已装的浏览器
+gip install --browser                   安装或修复独立 Chromium，验证沙箱，随后关闭
+gip browser-uninstall                   单独清除浏览器，保留轻量功能和历史
 bash vps.sh exits                       查看 IPv4、IPv6 和默认出口
 bash vps.sh regions                     查看地区列表
 bash vps.sh probe                       按 IP 出口定位并探测一次
@@ -97,9 +100,9 @@ def lock(fd):
         return False
 
 
-def runtime_environment():
+def runtime_environment(browser=False):
     # Keep Playwright, Chrome, pip and font caches under this copy, even if interrupted.
-    for name in ("profile", "tmp", "browsers"):
+    for name in ("profile", "tmp"):
         directory = HOME / name
         if directory.is_symlink():
             raise SystemExit("运行目录不能是符号链接")
@@ -109,7 +112,12 @@ def runtime_environment():
                       PLAYWRIGHT_BROWSERS_PATH=str(HOME / "browsers"),
                       XDG_CACHE_HOME=str(profile / ".cache"), XDG_CONFIG_HOME=str(profile / ".config"),
                       XDG_DATA_HOME=str(profile / ".local/share"), XDG_STATE_HOME=str(profile / ".local/state"))
-    vps_libs.configure(HOME)
+    os.environ.pop("LD_LIBRARY_PATH", None)
+    if browser:
+        if (HOME / "browsers").is_symlink():
+            raise SystemExit("浏览器目录不能是符号链接")
+        (HOME / "browsers").mkdir(mode=0o700, exist_ok=True)
+        vps_libs.configure(HOME)
 
 
 def active_file():
@@ -168,25 +176,36 @@ def check_env():
 
 
 def install_wheels(name):
-    subprocess.run([PYTHON, "-I", "-B", "-m", "pip", "--isolated", "--no-cache-dir",
+    subprocess.run([PYTHON, "-I", "-B", "-m", "pip", "--isolated", "--require-virtualenv", "--no-cache-dir",
                     "--disable-pip-version-check", "--no-input", "install", "--no-deps",
                     "--only-binary=:all:", "--require-hashes", "-r", BASE / name], check=True)
 
 
-def install(browser=True):
+def install(browser=False):
     if sys.version_info < (3, 10) or sys.implementation.name != "cpython":
         raise SystemExit("需要 CPython 3.10+ 和 venv")
     if (HOME / "venv").is_symlink() or STATE.is_symlink():
         raise SystemExit("拒绝使用链接作为虚拟环境或状态目录")
     STATE.mkdir(mode=0o700, exist_ok=True)
     ready = HOME / ".ready"
-    ready.unlink(missing_ok=True)
-    subprocess.run([sys.executable, "-I", "-B", "-m", "venv", HOME / "venv"], check=True)
-    install_wheels("requirements-vps.txt")
-    check_env()
-    ready.touch()
+    # Adding an optional component must not take a working HTTP installation offline.
+    reuse = browser and ready.is_file() and PYTHON.is_file()
+    if reuse:
+        try:
+            check_env()
+        except subprocess.CalledProcessError:
+            reuse = False
+    if not reuse:
+        if not PYTHON.is_file():
+            BROWSER_READY.unlink(missing_ok=True)
+        ready.unlink(missing_ok=True)
+        subprocess.run([sys.executable, "-I", "-B", "-m", "venv", HOME / "venv"], check=True)
+        install_wheels("requirements-vps.txt")
+        check_env()
+        ready.touch()
     if browser:
         BROWSER_READY.unlink(missing_ok=True)
+        runtime_environment(browser=True)
         install_wheels("requirements-browser.txt")
         vps_libs.ensure_node(HOME)
         subprocess.run([PYTHON, "-I", "-B", "-m", "playwright", "install",
@@ -199,8 +218,50 @@ def install(browser=True):
                         "with sync_playwright() as pw:\n"
                         "    pw.chromium.launch(chromium_sandbox=True).close()"], check=True)
         BROWSER_READY.touch()
-    print("独立 Chromium 沙箱已验证。" if browser else "轻量环境已就绪。")
+        print("独立 Chromium 沙箱已验证。仅在手动选择浏览器时使用。")
+    elif BROWSER_READY.is_file():
+        print("轻量环境已就绪。已保留现有 Chromium，默认不启动。")
+    else:
+        print("轻量环境已就绪。需要 Chromium 时可在菜单选 8。")
     print("安装完成，未启动后台任务。")
+
+
+def has_browser_packages():
+    # Never pass an uninstall request to a system interpreter, even if pyvenv.cfg is lost.
+    script = (
+        "import sys, importlib.util, importlib.metadata, pathlib\n"
+        "if sys.prefix == sys.base_prefix or pathlib.Path(sys.prefix) != pathlib.Path(sys.argv[1]):\n"
+        "    sys.exit('无法确认项目虚拟环境，已停止清理。')\n"
+        "for name in sys.argv[2:]:\n"
+        "    try: importlib.metadata.distribution(name)\n"
+        "    except importlib.metadata.PackageNotFoundError:\n"
+        "        if importlib.util.find_spec(name) is None: continue\n"
+        "    print(name)\n"
+    )
+    return bool(subprocess.check_output([PYTHON, "-I", "-B", "-c", script, HOME / "venv", *BROWSER_PACKAGES]))
+
+
+def uninstall_browser():
+    """Remove only this copy's optional components, even after a partial download."""
+    vps_source.reject_mounts(HOME)
+    entries = vps_source.runtime_entries(HOME)
+    venv = HOME / "venv"
+    packages = False
+    if venv in entries:
+        if not PYTHON.is_file() or (venv / "bin").is_symlink():
+            raise SystemExit("虚拟环境不完整，请先运行 gip install 修复后再清理浏览器。")
+        packages = has_browser_packages()
+    BROWSER_READY.unlink(missing_ok=True)
+    if packages:
+        subprocess.run([PYTHON, "-I", "-B", "-m", "pip", "--isolated", "--require-virtualenv",
+                        "--disable-pip-version-check", "--no-cache-dir", "--no-input",
+                        "uninstall", "-y", *BROWSER_PACKAGES], check=True)
+    if (packages and has_browser_packages()) or os.path.lexists(venv / "bin/playwright"):
+        raise SystemExit("浏览器组件清理未完成，请用菜单 8 修复后重试。")
+    for item in entries:
+        if item.name in {"browsers", "native", "profile", "tmp"}:
+            shutil.rmtree(item)
+    print("已清理独立 Chromium 及其依赖，保留轻量环境、配置和历史。")
 
 
 class Schedule(NamedTuple):
@@ -521,8 +582,8 @@ def dispatch(action, args, control, original=False):
     if action not in ("uninstall", "stop", "status") and os.path.lexists(HOME / ".uninstalling"):
         raise SystemExit("上次卸载未完成，请继续执行 gip uninstall。")
     first = action == "setup"
-    adding_browser = action in ("setup", "install") and "--light" not in args
-    if (adding_browser or "--browser" in args or action == "identity") and os.geteuid() == 0:
+    browser = "--browser" in args
+    if (browser or action == "browser-uninstall") and os.geteuid() == 0:
         raise SystemExit("请用普通用户执行，保留 Chromium 沙箱。")
     checkout = vps_source.record_install(BASE, HOME) if first else None
     if first:
@@ -579,16 +640,19 @@ def dispatch(action, args, control, original=False):
             if os.path.lexists(HOME / ".uninstalling"):
                 print("上次卸载未完成，请继续执行 gip uninstall。")
             return
-        if not idle and action != "identity":
-            raise SystemExit("已有后台任务，先用 stop 停止。")
-        if action != "install" and "--browser" in args and not BROWSER_READY.is_file():
-            raise SystemExit("请先执行 bash vps.sh install --browser")
+        if not idle and (action != "identity" or browser):
+            raise SystemExit("已有后台任务，请先运行 gip stop 或在菜单选 7 停止。")
+        if action != "install" and browser and not BROWSER_READY.is_file():
+            print("独立 Chromium 未就绪。请先选菜单 8 或运行 gip install --browser。", file=sys.stderr)
+            raise SystemExit(4 if action == "identity" else 1)
         if action == "install" and "--gip" in args:
             vps_launcher.install(BASE, HOME)
-        runtime_environment()
-        if action == "install":
+        runtime_environment(browser=browser and action != "install")
+        if action in ("install", "browser-uninstall"):
             with child_guard():
-                return install(browser=adding_browser)
+                if action == "browser-uninstall":
+                    return uninstall_browser()
+                return install(browser=browser)
         if not (HOME / ".ready").is_file():
             raise SystemExit("安装未完成，请重新执行 bash vps.sh install")
         check_env()
@@ -636,10 +700,11 @@ def main(argv):
                 or ("--browser" in args and "--light" in args)):
             raise SystemExit(HELP)
     elif action == "identity":
-        if args not in ([], ["--offline"], ["--ipv4"], ["--ipv6"]):
-            raise SystemExit("用法：gip identity [--offline | --ipv4 | --ipv6]")
+        modes = [arg for arg in args if arg != "--browser"]
+        if args.count("--browser") > 1 or modes not in ([], ["--offline"], ["--ipv4"], ["--ipv6"]):
+            raise SystemExit("用法：gip identity [--offline | --ipv4 | --ipv6] [--browser]")
     elif action not in ("start", "regions", "probe", "exits", "fingerprint", "run"):
-        if args or action not in ("stop", "uninstall", "status", "logs", "history", "report"):
+        if args or action not in ("stop", "uninstall", "browser-uninstall", "status", "logs", "history", "report"):
             raise SystemExit(HELP)
     # A menu action spawns its own manager. Never keep this lock or its private HOME in the menu.
     previous = dict(os.environ)

@@ -23,11 +23,13 @@ test -z "$(ls -A)"
 if command -v git; then echo 'Expected a minimal image without git'; exit 1; fi
 curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$REV/install.sh" > /tmp/bootstrap
 echo "$DIGEST  /tmp/bootstrap" | sha256sum -c -
-cat /tmp/bootstrap | bash -s -- --light --no-menu --revision "$REV"
+cat /tmp/bootstrap | bash -s -- --no-menu --revision "$REV"
 test "$(command -v gip)" = /usr/local/bin/gip
 test "$(stat -c %u /usr/local/bin/gip)" = 0
 test "$(git --no-optional-locks -C google-ip rev-parse HEAD)" = "$REV"
 gip status
+test ! -e "$HOME/google-ip/.google-ip-vps/browsers"
+gip identity --offline | grep -F '仅检查 HTTP，未启动浏览器'
 "$HOME/google-ip/.google-ip-vps/venv/bin/python" -I -B "$HOME/google-ip/tests/linux_dual.py"
 # Exercise real apt download, architecture verification and private extraction.
 python3 -I -B - <<'PY'

@@ -94,9 +94,11 @@ class LibraryTests(unittest.TestCase):
                     (dest / "unrelated.so").touch()
                 return ""
 
+            (home / "tmp").mkdir()
             with patch.object(libs, "_run", side_effect=fake_run):
                 libs._extract(home, "libatomic1", libs._ARCHES["x86_64"])
-            self.assertEqual(list(home.iterdir()), [home / "native"])
+            self.assertEqual(set(home.iterdir()), {home / "native", home / "tmp"})
+            self.assertEqual(list((home / "tmp").iterdir()), [])
             self.assertEqual(list((home / "native").iterdir()), [home / "native/libatomic.so.1"])
             self.assertEqual((home / "native/libatomic.so.1").read_bytes(), elf(62))
             self.assertEqual(os.environ.get("LD_LIBRARY_PATH"), str(home / "native"))

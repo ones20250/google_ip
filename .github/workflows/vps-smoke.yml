@@ -29,7 +29,8 @@ jobs:
           python3 -I -B -m unittest discover -s tests -v
       - name: Install pinned wheels and read the local region list
         run: |
-          bash vps.sh install --light
+          bash vps.sh install
+          test ! -e .google-ip-vps/browsers
           bash vps.sh status
           bash vps.sh report | grep -F '暂无可比较'
           bash vps.sh regions > "$RUNNER_TEMP/regions.txt"
@@ -63,13 +64,13 @@ jobs:
         run: |
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$GITHUB_SHA/install.sh" > "$RUNNER_TEMP/root-bootstrap"
           cmp install.sh "$RUNNER_TEMP/root-bootstrap"
-          sudo -n /bin/bash -s -- --no-menu --revision "$GITHUB_SHA" < "$RUNNER_TEMP/root-bootstrap"
+          sudo -n /bin/bash -s -- --browser --no-menu --revision "$GITHUB_SHA" < "$RUNNER_TEMP/root-bootstrap"
           manager=$(sudo -n /usr/bin/python3 -I -B -c 'import json; print(json.load(open("/var/lib/google-ip/owner.json"))["command"])')
           [[ "$manager" == /usr/local/bin/gip || "$manager" == /usr/local/sbin/gip ]]
           # Live lookup on the disposable runner only. Missing evidence is distinct
           # from a failed check, and a network outage cannot certify agreement.
           rc=0
-          sudo -n "$manager" identity > "$RUNNER_TEMP/identity-result" || rc=$?
+          sudo -n "$manager" identity --browser > "$RUNNER_TEMP/identity-result" || rc=$?
           cat "$RUNNER_TEMP/identity-result"
           grep -F '浏览器请求与页面 UA    一致' "$RUNNER_TEMP/identity-result"
           grep -F 'HTTP UA 与配置    一致' "$RUNNER_TEMP/identity-result"
@@ -79,8 +80,22 @@ jobs:
             4) grep -F '无法确定的项目' "$RUNNER_TEMP/identity-result" ;;
             *) exit 1 ;;
           esac
-          printf '4\n0\n' | sudo -n "$manager" menu
-          sudo -n "$manager" status
+          runtime=/var/lib/google-ip/home/google-ip/.google-ip-vps
+          sudo -n test -f "$runtime/.browser-ready"
+          sudo -n -u gip-runner touch "$runtime/state/browser_fixture.time"
+          printf '14\n14\n4\n0\n' | sudo -n "$manager" menu
+          for path in .browser-ready browsers native profile tmp venv/bin/playwright; do
+            sudo -n test ! -e "$runtime/$path"
+          done
+          sudo -n "$manager" browser-uninstall
+          sudo -n test -f "$runtime/state/browser_fixture.time"
+          sudo -n -u gip-runner "$runtime/venv/bin/python" -I -B -c 'from importlib.util import find_spec; from curl_cffi import requests; assert not find_spec("playwright") and not find_spec("greenlet")'
+          sudo -n "$manager" status | grep -F '浏览器未安装'
+          sudo -n "$manager" identity --offline | grep -F '仅检查 HTTP，未启动浏览器'
+          sudo -n "$manager" regions > "$RUNNER_TEMP/after-removal"
+          grep -F 'US-Los_Angeles' "$RUNNER_TEMP/after-removal"
+          sudo -n test ! -e "$runtime/browsers"
+          echo "Verified isolated browser removal, preserved history marker and working HTTP runtime."
           sudo -n "$manager" uninstall
           test ! -e /usr/local/bin/gip
           test ! -e /usr/local/sbin/gip

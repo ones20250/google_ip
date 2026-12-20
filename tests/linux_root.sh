@@ -18,7 +18,7 @@ account=gip-runner
 base=/var/lib/google-ip
 src="$base/home/google-ip"
 launcher=/usr/local/bin/gip
-install_app() { cat /tmp/bootstrap | bash -s -- --light --no-menu --revision "$REV"; }
+install_app() { cat /tmp/bootstrap | bash -s -- --no-menu --revision "$REV"; }
 check_clean() {
     hash -r
     if command -v gip || getent passwd "$account" || getent group "$account"; then
@@ -51,6 +51,9 @@ if getent group "$account"; then groupdel "$account"; fi
 check_clean
 
 install_app
+test ! -e "$src/.google-ip-vps/.browser-ready"
+test ! -e "$src/.google-ip-vps/browsers"
+gip identity --offline | grep -F '仅检查 HTTP，未启动浏览器'
 test "$(command -v gip)" = "$launcher"
 test "$(stat -c %u "$launcher" "$base")" = "$(printf '0\n0')"
 test "$(stat -c %U "$src")" = "$account"

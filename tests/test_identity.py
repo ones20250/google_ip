@@ -4,6 +4,7 @@ from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 import os
 from pathlib import Path
+import runpy
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
@@ -43,7 +44,7 @@ class IdentityTest(unittest.TestCase):
         page.url = URL
         page.evaluate.return_value = PAGE
         with patch.object(identity, "_probe_page", return_value=nullcontext((URL, HEADERS))), \
-                patch.object(identity, "sync_playwright", driver), \
+                patch.dict(sys.modules, {"playwright.sync_api": MagicMock(sync_playwright=driver)}), \
                 patch.dict(os.environ, {"http_proxy": "disabled", "ALL_PROXY": "disabled"}):
             self.assertEqual(identity._browser_identity(), ("129.0", HEADERS, PAGE))
         kwargs = launch.call_args.kwargs
@@ -66,9 +67,12 @@ class IdentityTest(unittest.TestCase):
         context.close.assert_called_once()
         browser.close.assert_called_once()
 
-    def report(self, browser, *, http=None, installed=True, task=None, point=None, argv=(), active=False):
+    def report(self, browser=None, *, http=None, task=None, point=None, argv=(), active=False):
         out = StringIO()
-        address = "192.0.2.8"
+        family = "6" if "--ipv6" in argv else "4" if "--ipv4" in argv else None
+        address = "2001:db8::8" if family == "6" else "192.0.2.8"
+        if browser is not None:
+            argv = [*argv, "--browser"]
         if point is None:
             point = {"gl": "US", "lat": 34.05, "lon": -118.24, "timezone": "UTC"}
         if http is None:
@@ -84,24 +88,56 @@ class IdentityTest(unittest.TestCase):
                 patch.dict(os.environ, GIP_ACTIVE="1" if task or active else "0"), \
                 patch.object(identity, "_http_identity", side_effect=http), \
                 patch.object(identity, "_browser_identity", side_effect=[browser]) as inspect, \
-                patch.object(identity, "sync_playwright", True if installed else None), redirect_stdout(out):
+                redirect_stdout(out):
             status = identity.main(argv)
         self.output = out.getvalue()
         if task or active:
-            task_reader.assert_called_once_with(identity.reanchor.STATE_DIR, None if "--offline" in argv else "4")
+            task_reader.assert_called_once_with(identity.reanchor.STATE_DIR,
+                                                None if "--offline" in argv else family or "4")
         self.assertNotIn(address, self.output)
         self.assertNotIn("118.24", self.output)
         if "--offline" in argv:
             public.assert_not_called()
             geo.assert_not_called()
         else:
-            public.assert_called_once_with(ip_version="4" if "--ipv4" in argv else None)
+            public.assert_called_once_with(ip_version=family)
             self.assertEqual(geo.call_args.args[1], address)
-        if installed:
+        if browser is not None:
             inspect.assert_called_once_with(None if "--offline" in argv else address)
         else:
             inspect.assert_not_called()
         return status
+
+    def test_http_modes_do_not_import_or_start_playwright(self):
+        with patch.object(sys, "path", list(sys.path)), patch("builtins.__import__", wraps=__import__) as imports:
+            runpy.run_path(identity.__file__)
+            for argv in ([], ["--offline"], ["--ipv4"], ["--ipv6"]):
+                with self.subTest(argv=argv):
+                    self.assertEqual(self.report(argv=argv), 0, self.output)
+                    self.assertIn("HTTP UA 与配置    一致", self.output)
+                    self.assertIn("未启动浏览器", self.output)
+                    self.assertNotIn("浏览器检查未完成", self.output)
+            self.assertFalse(any(call.args[0].split(".")[0] == "playwright"
+                                 for call in imports.call_args_list))
+
+    def test_http_only_keeps_differences_and_incomplete_results(self):
+        self.assertEqual(self.report(http=HEADERS), 3)
+        self.assertIn("HTTP UA 与配置    有差异", self.output)
+        self.assertEqual(self.report(active=True, argv=["--ipv6"]), 4)
+        self.assertIn("IPv6", self.output)
+        self.assertEqual(self.report(point=identity.ip_location.ExitMismatch("出口不符")), 3)
+        self.assertEqual(self.report(point=identity.ip_location.LocationError("限流")), 4)
+
+    def test_ipv6_browser_compares_against_ipv6_http_and_task(self):
+        task = {"mode": "ip", "family": "6", "observed": "2026-12-20T08:00:00+00:00",
+                "country": "US", "language": "en-US", "source": "preset",
+                "exit_id": identity.hashlib.sha256(b"2001:db8::8").hexdigest()[:16]}
+        self.assertEqual(self.report(task=task, argv=["--ipv6"]), 0)
+        self.assertIn("任务与本次 HTTP 出口    一致", self.output)
+        self.assertEqual(self.report(("129.0", HEADERS, dict(PAGE, same_exit=False)),
+                                     task=task, argv=["--ipv6"]), 3)
+        self.assertIn("浏览器与 HTTP 出口    有差异", self.output)
+        self.assertIn("出口与浏览器时区    无法确定", self.output)
 
     def test_reports_browser_signals_and_header_mismatch(self):
         self.assertEqual(self.report(("129.0", HEADERS, PAGE)), 0, self.output)
@@ -112,10 +148,13 @@ class IdentityTest(unittest.TestCase):
         self.assertEqual(self.report(("129.0", HEADERS, PAGE), http=HEADERS), 3)
 
     def test_incomplete_results_do_not_expose_errors(self):
-        self.assertEqual(self.report(None, installed=False), 4)
+        self.assertEqual(self.report(ImportError("private path")), 4)
         self.assertIn("浏览器检查未完成", self.output)
+        self.assertIn("菜单 8", self.output)
+        self.assertNotIn("private", self.output)
+        self.assertEqual(self.report(ImportError(), http=HEADERS), 3)
         self.assertEqual(self.report(RuntimeError("private browser")), 1)
-        self.assertEqual(self.report(None, http=OSError("private path"), installed=False), 1)
+        self.assertEqual(self.report(http=OSError("private path")), 1)
         self.assertNotIn("private", self.output)
         self.assertIn("HTTP 实测未完成", self.output)
 
@@ -211,7 +250,7 @@ class IdentityTest(unittest.TestCase):
                                     "ALL_PROXY": "http://127.0.0.1:1", "NO_PROXY": ""}), \
                 patch.object(identity.reanchor, "public_ip", side_effect=AssertionError), \
                 redirect_stdout(out):
-            self.assertIn(identity.main(["--offline"]), (0, 3, 4), out.getvalue())
+            self.assertIn(identity.main(["--offline", "--browser"]), (0, 3, 4), out.getvalue())
         self.assertIn(identity.reanchor.HTTP_USER_AGENT, out.getvalue())
         self.assertIn("浏览器请求与页面 UA    一致", out.getvalue())
         self.assertIn("HTTP 语言与配置    一致", out.getvalue())

@@ -21,11 +21,6 @@ import ip_location
 
 _IP = "https://api64.ipify.org/"
 
-try:
-    from playwright.sync_api import sync_playwright
-except ImportError:
-    sync_playwright = None
-
 
 _OBSERVE = """async () => {
     let permission = 'unknown';
@@ -114,6 +109,8 @@ def _browser_exit(page, expected):
 
 
 def _browser_identity(expected_ip=None):
+    from playwright.sync_api import sync_playwright
+
     # The browser needs its normal locale, home and runtime, never proxy credentials.
     fields = {"PATH", "HOME", "LANG", "LANGUAGE", "TZ", "TZDIR", "TMPDIR", "LD_LIBRARY_PATH"}
     env = {k: v for k, v in os.environ.items() if k in fields or k.startswith(("LC_", "XDG_"))}
@@ -243,6 +240,7 @@ class Checks:
 
 def main(argv=()) -> int:
     parser = argparse.ArgumentParser(prog="gip identity", allow_abbrev=False)
+    parser.add_argument("--browser", action="store_true", help="另启动 Chromium 核对浏览器环境（系统路由）")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--offline", action="store_true")
     mode.add_argument("--ipv4", action="store_const", dest="family", const="4")
@@ -317,11 +315,11 @@ def main(argv=()) -> int:
         print("HTTP 实测未完成，请检查本机回环访问和依赖。")
         return 1
 
-    print("\n3  原生 Chromium（独立会话，系统路由）")
-    if sync_playwright is None:
-        print("未安装 Playwright，浏览器检查未完成。")
-        checks.compare("浏览器", None)
+    if not args.browser:
+        print("仅检查 HTTP，未启动浏览器。如需核对 Chromium，请加 --browser。")
         return checks.finish()
+
+    print("\n3  原生 Chromium（独立会话，系统路由）")
     try:
         version, headers, page = _browser_identity(address)
         match = bool(page["ua"]) and headers["ua"] == page["ua"]
@@ -357,6 +355,10 @@ def main(argv=()) -> int:
         print("自动化标志     navigator.webdriver =", _flag(page.get("webdriver")))
         print("页面激活标志  ", _flag(page.get("activated")), "（自动化也可能触发）")
         print("定位权限      ", permission.get(page["permission"], "未知"), "（仅本地页面，未请求坐标）")
+    except ImportError:
+        print("未能加载 Playwright，浏览器检查未完成。请从 gip 菜单 8 安装 Chromium。")
+        checks.compare("浏览器", None)
+        return checks.finish()
     except Exception:
         print("浏览器检查未完成，请检查 Chromium 安装、系统库和沙箱。")
         return 1

@@ -134,7 +134,8 @@ def _extract(home, package, architecture):
     lib = home / "native"
     lib.mkdir(mode=0o700, exist_ok=True)
     configure(home)
-    with tempfile.TemporaryDirectory(dir=home, prefix=".apt-") as scratch:
+    # An interrupted download must stay inside a managed, removable directory.
+    with tempfile.TemporaryDirectory(dir=home / "tmp", prefix=".apt-") as scratch:
         work = Path(scratch)
         _run(["/usr/bin/apt-get", "-o", "APT::Get::AllowUnauthenticated=false", "download",
               f"{package}:{arch}"], cwd=work)

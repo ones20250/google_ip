@@ -4,18 +4,21 @@ install_google_ip() (
     set -euo pipefail
     umask 077
     local repo=https://github.com/ones20250/google_ip.git dest="${HOME:-}/google-ip"
-    local mode=--browser menu=yes action=setup revision= explicit=no
+    local mode=--light selected= menu=yes action=setup revision= explicit=no
     local -a missing=() elevate=(/usr/bin/sudo)
     while (( $# )); do
         case "$1" in
-            --light) mode=--light ;;
+            --light|--browser)
+                [[ -z "$selected" || "$selected" == "$1" ]] || { echo '请只选 --light 或 --browser。' >&2; exit 2; }
+                selected=$1
+                mode=$1 ;;
             --no-menu) menu=no ;;
             --revision)
                 [[ ${2:-} =~ ^[0-9a-f]{40}$ ]] || { echo '请指定完整的 40 位小写提交编号。' >&2; exit 2; }
                 revision=$2
                 explicit=yes
                 shift ;;
-            *) echo '可选参数为 --light、--no-menu 和 --revision 提交编号。' >&2; exit 2 ;;
+            *) echo '可选参数为 --light（默认）或 --browser、--no-menu 和 --revision 提交编号。' >&2; exit 2 ;;
         esac
         shift
     done
@@ -33,7 +36,7 @@ install_google_ip() (
         export PATH=/usr/sbin:/usr/bin:/sbin:/bin
         cd /
         elevate=()
-        echo '检测到 root。将用专属无登录账号 gip-runner 运行程序和浏览器，保留沙箱。'
+        echo '检测到 root。将用专属无登录账号 gip-runner 运行程序。选装 Chromium 时保留沙箱。'
         [[ -x /usr/bin/setpriv ]] || missing+=(util-linux)
         [[ -x /usr/sbin/useradd && -x /usr/sbin/userdel && -x /usr/sbin/groupdel ]] || missing+=(passwd)
         [[ -x /usr/bin/curl ]] || missing+=(curl)

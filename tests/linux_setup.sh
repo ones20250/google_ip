@@ -21,6 +21,11 @@ fi
 test ! -e "$HOME/google-ip/.google-ip-vps"
 grep -q 'private fixture' "$HOME/google-ip/.git/hooks/local-only"
 mv "$HOME/google-ip" "$work/manual"
+if bash "$work/bootstrap" --light --browser --no-menu --revision "$GITHUB_SHA"; then
+  echo 'Accepted conflicting installation options'
+  exit 1
+fi
+test ! -e "$HOME/google-ip"
 cat "$work/bootstrap" | bash -s -- --no-menu --revision "$GITHUB_SHA"
 test "$(command -v gip)" = "$HOME/.local/bin/gip"
 test "$(git --no-optional-locks -C "$HOME/google-ip" rev-parse HEAD)" = "$GITHUB_SHA"
@@ -29,19 +34,43 @@ bash --noprofile --norc -c 'gip status'
 printf '4\n0\n' | script -qec gip /dev/null | tee "$work/menu"
 grep -F 'Google IP 地区检查' "$work/menu"
 grep -F '已安装，后台未运行' "$work/menu"
+runtime="$HOME/google-ip/.google-ip-vps"
+test ! -e "$runtime/.browser-ready"
+test ! -e "$runtime/browsers"
+test ! -e "$runtime/native"
+"$runtime/venv/bin/python" -I -B -c 'from importlib.util import find_spec; assert not find_spec("playwright") and not find_spec("greenlet")'
+rc=0
+gip identity --offline --browser > "$work/no-browser" 2>&1 || rc=$?
+test "$rc" = 4
+grep -F '菜单 8' "$work/no-browser"
 rc=0
 gip identity --offline > "$work/offline" || rc=$?
 cat "$work/offline"
-[[ "$rc" == 0 || "$rc" == 3 || "$rc" == 4 ]]
+test "$rc" = 0
 grep -F '离线自检' "$work/offline"
-grep -F '浏览器请求与页面 UA    一致' "$work/offline"
+grep -F '仅检查 HTTP，未启动浏览器' "$work/offline"
 grep -F 'HTTP UA 与配置    一致' "$work/offline"
+test ! -e "$runtime/browsers"
 gip upstream regions > "$work/regions"
 cd "$HOME/google-ip"
 grep -F 'US-Los_Angeles' "$work/regions"
 ./vps.sh run --lat 34.0522 --lon -118.2437 --gl US --dry-run --actions 1
-runtime="$PWD/.google-ip-vps"
+printf '8\n0\n' | gip menu
 test -f "$runtime/.browser-ready"
+test -d "$runtime/browsers"
+test -x "$runtime/venv/bin/playwright"
+# Repairing the HTTP environment must preserve an existing optional installation.
+gip install --light
+test -f "$runtime/.browser-ready"
+gip identity --offline > "$work/http-only"
+grep -F '仅检查 HTTP，未启动浏览器' "$work/http-only"
+if grep -F '浏览器请求与页面 UA' "$work/http-only"; then exit 1; fi
+rc=0
+gip identity --browser --offline > "$work/combined" || rc=$?
+[[ "$rc" == 0 || "$rc" == 3 || "$rc" == 4 ]]
+grep -F '浏览器请求与页面 UA    一致' "$work/combined"
+grep -F 'HTTP UA 与配置    一致' "$work/combined"
+echo "Verified light default, manual add-on, HTTP-only identity and explicit browser checks."
 # The same real Chromium executable as production, with every page fulfilled by a fixture.
 (
   export REANCHOR_BROWSER_TEST=1 PLAYWRIGHT_BROWSERS_PATH="$runtime/browsers" TMPDIR="$runtime/tmp"
@@ -82,6 +111,8 @@ with sync_playwright() as pw:
 PY
 ./vps.sh start --region US-Los_Angeles --browser --interval-minutes 25 --jitter-seconds 90
 ./vps.sh status | grep -F "持续运行"
+if gip browser-uninstall; then echo 'Removed a busy browser'; exit 1; fi
+test -f "$runtime/.browser-ready"
 for n in {1..150}; do
   if test -s "$RECORD_PIDS"; then break; fi
   sleep 0.1

@@ -60,8 +60,28 @@ class MenuTest(unittest.TestCase):
 
     def test_identity_discloses_network_and_offline_option_before_selection(self):
         self.assertEqual(self.interact("0"), [])
-        for label in ("核对当前出口与运行环境（联网）", "ipify", "ipwho.is", "gip identity --offline"):
+        for label in ("10  HTTP 核对当前出口与运行环境（联网）", "13  HTTP 和 Chromium 联合自检（联网）",
+                      "ipify", "ipwho.is", "gip identity --offline", "3、10、12 不启动浏览器",
+                      "后台运行时可直接选 10", "2、8、13、14，请先按 7 停止后台"):
             self.assertIn(label, self.output)
+
+    def test_browser_identity_needs_explicit_choice_and_installed_browser(self):
+        self.assertEqual(self.interact("13", "10", "0"), [command("identity")])
+        self.assertIn("请先选菜单 8", self.output)
+        for status in (3, 4):
+            for choice, options in (("10", ()), ("13", ("--browser",))):
+                with self.subTest(status=status, choice=choice):
+                    self.assertEqual(self.interact(choice, "0", ready=True, status=status),
+                                     [command("identity", *options)])
+                    self.assertIn("检查不会更改系统或后台任务", self.output)
+                    self.assertNotIn("命令退出码", self.output)
+
+    def test_browser_changes_take_effect_without_reopening_the_menu(self):
+        with patch.object(vps_menu, "_browser_ready", side_effect=[False, True, False]):
+            self.assertEqual(self.interact("13", "8", "13", "10", "14", "14", "13", "10", "0"), [
+                command("install", "--browser"), command("identity", "--browser"), command("identity"),
+                command("browser-uninstall"), command("identity"),
+            ])
 
     def test_probe_by_number_or_code_without_browser(self):
         self.assertEqual(self.interact("2", "3", "99", "1", "2", "3", "us-los_angeles", "0"), [
@@ -110,6 +130,18 @@ class MenuTest(unittest.TestCase):
         ])
         self.assertIn("自动搜索", self.output)
         self.assertIn("0–180 秒", self.output)
+        self.assertIn("系统默认出口", self.output)
+        self.assertIn("仅用轻量 HTTP，不启动浏览器", self.output)
+        self.assertNotIn("选择模式 > ", self.prompts)
+
+    def test_old_background_browser_choices_cannot_confirm_coordinate_sharing(self):
+        for mode in ("2", "3"):
+            for consent in ("1", "2"):
+                with self.subTest(mode=mode, consent=consent):
+                    self.assertEqual(self.interact("3", "", "", "", mode, consent, "0", "0", ready=True), [])
+        self.assertEqual(self.interact("3", "", "", "", "1", "2", "0", ready=True), [
+            command("start", "--auto-location", "--share-coordinates"),
+        ])
 
     def test_dual_stack_skips_browser_and_explains_rotation_before_confirmation(self):
         for ready in (False, True):
@@ -124,11 +156,11 @@ class MenuTest(unittest.TestCase):
 
     def test_dual_stack_custom_schedule_and_country_do_not_change_normal_start(self):
         actions = self.interact("12", "4", "ca", "7", "2", "30", "0", "1",
-                                "3", "", "", "", "2", "1", "0", ready=True)
+                                "3", "", "", "", "1", "1", "0", ready=True)
         self.assertEqual(actions, [
             command("start", "7", "--dual-stack", "--interval-minutes", "30", "--jitter-seconds", "0",
                     "--auto-location", "--expect-country", "CA"),
-            command("start", "--auto-location", "--browser"),
+            command("start", "--auto-location"),
         ])
 
     def test_dual_stack_keeps_coordinates_private_and_asks_each_time(self):
@@ -163,14 +195,14 @@ class MenuTest(unittest.TestCase):
 
     def test_rejects_unlisted_regions_invalid_days_and_non_numeric_modes(self):
         actions = self.interact("3", "3", "--browser", "1", "-1", "00", "5", "", "--allow-location",
-                                "2", "1", "0", ready=True)
-        self.assertEqual(actions, [command("start", "5", "--region", "US-Los_Angeles", "--browser")])
+                                "1", "1", "0", ready=True)
+        self.assertEqual(actions, [command("start", "5", "--region", "US-Los_Angeles")])
 
     def test_location_explicit_and_does_not_persist_across_probes(self):
-        actions = self.interact("3", "2", "34.0522", "-118.2437", "US", "7", "", "3", "1",
+        actions = self.interact("2", "2", "34.0522", "-118.2437", "US", "3", "1",
                                 "2", "1", "", "0", ready=True)
         self.assertEqual(actions, [
-            private_command("start", "7", "--lat", "34.0522", "--lon", "-118.2437", "--gl", "US",
+            private_command("probe", "--lat", "34.0522", "--lon", "-118.2437", "--gl", "US",
                             "--browser", "--allow-location"),
             command("probe", "--auto-location"),
         ])
@@ -199,6 +231,27 @@ class MenuTest(unittest.TestCase):
         self.assertEqual(self.interact("9", "", "9", "1", "0"), [])
         self.assertEqual(self.interact("9", "9"), [command("uninstall")])
         self.assertIn("备份", self.output)
+
+    def test_browser_uninstall_confirms_separately_and_keeps_root_menu(self):
+        with patch.dict("os.environ", GIP_ROOT_MENU="1"):
+            for answer in ("", "0", "1", "9", EOFError, KeyboardInterrupt):
+                with self.subTest(answer=answer):
+                    self.assertEqual(self.interact("14", answer, "0", ready=True), [])
+            # An interrupted installation may leave files without the browser-ready marker.
+            for ready in (False, True):
+                self.assertEqual(self.interact("14", "14", "4", "0", ready=ready),
+                                 [command("browser-uninstall"), command("status")])
+                self.assertIn("浏览器私有运行库和缓存", self.output)
+                self.assertIn("保留轻量功能、日志和历史", self.output)
+
+    def test_failed_browser_actions_never_stop_or_uninstall_the_tool(self):
+        for answers, expected in [(("8",), command("install", "--browser")),
+                                  (("13",), command("identity", "--browser")),
+                                  (("14", "14"), command("browser-uninstall"))]:
+            with self.subTest(answers=answers):
+                self.assertEqual(self.interact(*answers, "4", "0", ready=True, status=1),
+                                 [expected, command("status")])
+                self.assertIn("退出码 1", self.output)
 
     def test_failed_command_returns_to_menu(self):
         self.assertEqual(self.interact("9", "9", "4", "0", status=1),
