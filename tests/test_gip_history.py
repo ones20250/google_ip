@@ -153,6 +153,39 @@ class HistoryTest(unittest.TestCase):
                     self.write(route="dual", ts=(now - timedelta(hours=age)).isoformat())
                 self.assertIsNone(reanchor.decide_maintain(self.region, self.args, lambda *_: None))
 
+    def test_contradictory_signals_cannot_confirm_target_or_extend_streak(self):
+        row = dict(jump="US", yt_premium="US", yt_music="US", verdict="OK", expected_country="US")
+        self.assertTrue(history.consistent(row, "US"))  # older rows did not record signals
+        self.assertEqual(history._target_result(row), "US 达标")
+        for channel, signal in (
+            ("google", {"source": "redirect"}),
+            ("google", {"http": 302}),
+            ("yt_music", {"source": "unsupported"}),
+            ("yt_premium", {"source": "conflict"}),
+            ("yt_premium", {"source": "INNERTUBE_CONTEXT_GL", "country": "CA"}),
+            ("google", {"source": "footer_ip", "country": ""}),
+            ("google", {"source": ["footer_ip"]}),
+        ):
+            with self.subTest(channel=channel, signal=signal):
+                record = dict(row, signals={channel: signal})
+                self.assertFalse(history.consistent(record, "US"))
+                self.assertIn("无法确定", history._target_result(record))
+                record.update(expected_country=None, verdict="ALIGNED")
+                self.assertFalse(history.consistent(record, None))
+        self.write()
+        self.write(signals={"google": {"source": "footer_ip"}, "yt_music": {"source": "unsupported"}})
+        end = self.write()
+        self.assertEqual(reanchor._ok_streak(self.region, self.args), (1, end, end))
+        footer = {"source": "browser_footer_ip", "country": "US", "homepage": {"source": "redirect"}}
+        self.assertTrue(history.consistent(dict(row, signals={"google": footer}), "US"))
+
+    def test_negative_target_requires_supporting_readings(self):
+        row = dict(jump="CN", yt_premium="CN", yt_music="", verdict="CN_LOCKED", expected_country="US",
+                   signals={"yt_music": {"source": "unsupported", "country": ""}})
+        self.assertEqual(history._target_result(row), "US 未达标")
+        self.assertIn("无法确定", history._target_result(dict(row, jump="")))
+        self.assertIn("无法确定", history._target_result(dict(row, verdict="DRIFT")))
+
     def test_unset_target_cannot_combine_changing_countries(self):
         self.region["expected_country"] = None
         for gl in ("US", "CN", "US"):

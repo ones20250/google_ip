@@ -35,6 +35,7 @@ offline=$(gip identity --offline) || rc=$?
 gip keywords US | grep -F '国家 US 本地种子 100'
 gip quality | grep -F '暂无地区采样记录'
 "$HOME/google-ip/.google-ip-vps/venv/bin/python" -I -B "$HOME/google-ip/tests/linux_dual.py"
+"$HOME/google-ip/.google-ip-vps/venv/bin/python" -I -B "$HOME/google-ip/tests/linux_redirects.py"
 python3 -I -B "$HOME/google-ip/tests/linux_cycle.py"
 test -x /usr/local/bin/gip
 test -f "$HOME/google-ip/.google-ip-vps/.ready"

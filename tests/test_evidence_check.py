@@ -281,14 +281,20 @@ class SignalTest(unittest.TestCase):
         config = '<script>ytcfg.set({"INNERTUBE_CONTEXT_GL":"US"});</script>'
         for text in ("not available in your country", "isn't available in your area",
                      "unavailable in your region", "not supported in your country",
+                     "YouTube Music is not available in your location.",
+                     "YouTube Music isn’t available in your current location yet.",
+                     "YouTube Music 在您所在的国家/地区尚无法使用",
+                     "YouTube Music 在您所在的國家或地區目前無法使用",
                      "您所在国家/地区暂不支持", "您所在的國家/地區暫不支援"):
             with self.subTest(text=text):
                 self.assertEqual(check.youtube_signal(config + f"<p>{text}</p>"),
                                  {"country": "", "source": "unsupported"})
         hidden = """
             <script>{"error":"not available in your country"}</script>
+            <template>YouTube Music is not available in your location.</template>
             <div aria-hidden="true">not supported in your region</div>
             <div style="display:none">您所在国家/地区暂不支持</div>
+            <p>YouTube Music is available in your location.</p>
         """
         self.assertEqual(check.youtube_signal(config + hidden)["country"], "US")
 

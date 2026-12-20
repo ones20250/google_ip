@@ -49,6 +49,7 @@ if str(BASE_DIR) not in sys.path:
 import evidence_check
 import ip_location
 import gip_history as history
+import gip_http
 import gip_keywords
 STATE_DIR = Path(os.environ.get("REANCHOR_HOME", Path.home() / ".ip-reanchor"))
 TIMEOUT = 15
@@ -116,14 +117,17 @@ class Transport:
         if cookies is True and origin[0] == "https":
             jar = self._jars.setdefault(origin, CookieJar())
         # 两种传输都关闭自动重定向，逐跳限制同源，避免把 Cookie 带到其他主机。
-        for _ in range(6):
-            self.final_url = url
+        for hop in range(6):
+            self.response_url = self.final_url = url
             status, response_headers, text = self._request(url, headers, jar)
-            location = response_headers.get("location")
-            if not allow_redirects or status not in (301, 302, 303, 307, 308) or not location:
+            if not allow_redirects or status not in gip_http.REDIRECTS:
                 break
-            url = urllib.parse.urljoin(url, location)
-            if _origin(url) != origin or urllib.parse.urlsplit(url).path.startswith("/sorry"):
+            if is_blocked(status, url, text, response_headers):
+                break
+            url = gip_http.resolve(url, gip_http.location(response_headers))
+            if not url:
+                break
+            if _origin(url) != origin or hop == 5:
                 self.final_url = url
                 break
         return status, response_headers, text, {}
@@ -421,7 +425,7 @@ PROBES = (
 
 
 _REFUSALS = (401, 403, 429)
-_CONSENT_HOSTS = ("consent.google.com", "consent.youtube.com")
+_CONSENT_HOSTS = gip_http.CONSENT_HOSTS
 
 
 def _checked_get(transport, url, **kwargs):
@@ -456,15 +460,21 @@ class _ConsentPage(HTMLParser):
 
 def is_blocked(status, url, text, headers=None):
     def restricted(target):
-        parts = urllib.parse.urlsplit(target)
-        return parts.path.startswith("/sorry") or parts.hostname in _CONSENT_HOSTS
+        try:
+            parts = urllib.parse.urlsplit(target)
+        except ValueError:
+            return False
+        return parts.path.startswith("/sorry") or (parts.hostname or "").rstrip(".") in _CONSENT_HOSTS
 
     if status in _REFUSALS or restricted(url):
         return True
     if 300 <= status < 400 and headers:
         for key, value in headers.items():
             if key.lower() == "location":
-                target = urllib.parse.urljoin(url, value)
+                try:
+                    target = urllib.parse.urljoin(url, value)
+                except (ValueError, TypeError):
+                    continue
                 if restricted(target):
                     return True
     folded = text.lower()
@@ -485,13 +495,17 @@ def read_signal(transport, url, parser):
         final_url = getattr(transport, "final_url", url)
         if is_blocked(status, final_url, text, headers):
             source = "blocked"
-        elif urllib.parse.urlsplit(final_url).hostname != urllib.parse.urlsplit(url).hostname:
+        elif status in gip_http.REDIRECTS or _origin(final_url) != _origin(url):
             source = "redirect"
         elif status != 200:
             source = "http_error"
         else:
             return {**parser(text), "http": status}
-        return {"country": "", "source": source, "http": status}
+        signal = {"country": "", "source": source, "http": status}
+        if status in gip_http.REDIRECTS:
+            origin = getattr(transport, "response_url", None)
+            signal["redirect"] = gip_http.redirect_info(origin if isinstance(origin, str) else url, headers)
+        return signal
     except Exception as exc:
         return {"country": "", "source": "error", "error": type(exc).__name__}
 
@@ -570,7 +584,7 @@ def run_probe(region, args, ip, log, *, blocked=False):
         result = "CONFLICT"
     else:
         result = evidence_check.verdict(target, google, prem, music)
-        if browser_failed and result != "UNKNOWN":
+        if browser_failed and result not in ("UNKNOWN", "CONFLICT"):
             result = "PARTIAL"
     unavailable = all(s["source"] in ("http_error", "error", "redirect") for s in signals.values())
     if not (blocked or browser_failed or unavailable):
@@ -601,6 +615,10 @@ def run_probe(region, args, ip, log, *, blocked=False):
         detail = " ".join(f"{name}={item['country'] or '-'}({item['source']})"
                           for name, item in signals.items())
         log("PROBE", f"{result} 期望={target or '未设置'} 出口={args.exit_id} {detail}")
+        for name, signal in signals.items():
+            response = signal.get("homepage", signal)
+            if "redirect" in response:
+                log("PROBE", f"{name} 探针 {gip_http.describe(response)}")
         if stop:
             log("WARN", args.failure_reason + "，已停止。请人工检查。")
     finally:
@@ -819,7 +837,7 @@ def run_session(region, args, log, ip):
     else:
         keywords, src = load_keywords(region, log, ipv, args.bind)
     summary = args.request_summary = {"source": src, "keywords": len(keywords), "planned": 0,
-                                      "attempted": 0, "succeeded": 0, "kinds": {}}
+                                      "attempted": 0, "succeeded": 0, "kinds": {}, "events": []}
     if not keywords:
         log("WARN", "无可用词库，已跳过常规请求。")
         return None
@@ -842,15 +860,26 @@ def run_session(region, args, log, ip):
             log("DRY", f"动作[{i}/{total}] {kind:<8} 主机 {urllib.parse.urlsplit(url).hostname}")
             continue
         summary["attempted"] += 1
-        counts = summary["kinds"].setdefault(kind, {"attempted": 0, "succeeded": 0})
+        counts = summary["kinds"].setdefault(kind, {"attempted": 0, "succeeded": 0, "redirected": 0,
+                                                    "http_302": 0})
         counts["attempted"] += 1
+        event = {"kind": kind, "http": 0, "result": "error"}
+        if len(summary["events"]) < gip_http.MAX_EVENTS:
+            summary["events"].append(event)
         try:
             code, response_headers, text, _ = _checked_get(
                 t, url, headers=headers, cookies=True, allow_redirects=False)
-            if is_blocked(code, t.final_url, text, response_headers):
+            blocked = is_blocked(code, t.final_url, text, response_headers)
+            event.update(gip_http.event(kind, url, code, response_headers, blocked))
+            if code in gip_http.REDIRECTS:
+                counts["redirected"] += 1
+                counts["http_302"] += int(code == 302)
+            detail = f"动作[{i}/{total}] {kind:<8} {gip_http.describe(event)}"
+            if blocked:
                 args.session_status = "blocked"
+                args.failure_reason = f"访问受限，常规请求 {summary['succeeded']}/{i} 成功，计划 {total}"
                 try:
-                    log("WARN", f"动作请求返回限制或验证码 (HTTP {code})，停止运行")
+                    log("WARN", detail + "，动作请求返回限制或验证码，停止运行")
                     if not args.no_probe:
                         run_probe(region, args, ip, log, blocked=True)
                 finally:
@@ -858,7 +887,7 @@ def run_session(region, args, log, ip):
             if 200 <= code < 300:
                 summary["succeeded"] += 1
                 counts["succeeded"] += 1
-            log("EXEC", f"动作[{i}/{total}] {kind:<8} HTTP {code}")
+            log("EXEC", detail)
         except Exception as e:
             log("WARN", f"动作[{i}/{total}] {kind} 失败: {type(e).__name__}")
         if i < total:
@@ -1064,6 +1093,9 @@ def execute(args, ap, regions):
             log("WARN", f"常规请求仅 {stats['succeeded']}/{stats['planned']} 成功，继续核对地区。")
         if done is False or (not done and args.no_probe):
             args.failure_reason = "常规请求全部失败" if done is False else "无可用词库且未启用探针"
+            if done is False and stats:
+                redirects = sum(item["redirected"] for item in stats["kinds"].values())
+                args.failure_reason += f" 0/{stats['attempted']}，重定向 {redirects} 次，未探测地区"
             log("ERROR", args.failure_reason + "，已停止。")
             sys.exit(3)
         if args.no_probe:
@@ -1084,6 +1116,9 @@ def execute(args, ap, regions):
     if session == "partial":
         stats = rec["requests"]
         reason = f"常规请求 {stats['succeeded']}/{stats['planned']} 成功"
+        redirects = sum(item.get("redirected", 0) for item in stats["kinds"].values())
+        if redirects:
+            reason += f" 重定向 {redirects} 次"
     if count < 3:
         reason = (reason + " " if reason else "") + f"取得 {count}/3 路国家读数"
     history.health(STATE_DIR, "部分完成" if reason else "完成", reason=reason,

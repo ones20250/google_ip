@@ -3,7 +3,12 @@
 set -euo pipefail
 test "$GITHUB_ACTIONS" = true
 test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
+# Reuse the published procedure verbatim except for selecting the candidate commit.
+recipe=$(awk '/^```bash$/ {inside=1; next} /^```$/ && inside {exit} inside {print}' UPGRADE.md |
+    sed "s/^target=refs\/heads\/main$/target=$GITHUB_SHA/")
+grep -Fxq "target=$GITHUB_SHA" <<< "$recipe"
 docker run --rm -i -e "REV=$GITHUB_SHA" -e "DIGEST=$(sha256sum install.sh | cut -d' ' -f1)" \
+    -e "UPGRADE_RECIPE=$recipe" \
     ubuntu:22.04 bash -se <<'CONTAINER'
 set -euo pipefail
 test -f /.dockerenv
@@ -61,6 +66,67 @@ test ! -e "$base"
 userdel "$account"
 if getent group "$account"; then groupdel "$account"; fi
 check_clean
+
+# Upgrade the real previous release, including a pending dual job and both history
+# segments. Only the worker is substituted. No Google request is sent.
+previous=3e1c217063f6ef5b947340513540a7b6a9763d67
+curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$previous/install.sh" > /tmp/previous
+echo "e82e804205b8aef3114c5b1406a038df2846cdfdcb8267b4fa9d5103f833c789  /tmp/previous" | sha256sum -c -
+bash /tmp/previous --no-menu --revision "$previous"
+worker() { setpriv --reuid="$account" --regid="$account" --clear-groups --no-new-privs "$@"; }
+test "$(worker git --no-optional-locks -C "$src" rev-parse HEAD)" = "$previous"
+state=$src/.google-ip-vps/state
+worker python3 -I -B - "$state" <<'PY'
+import json, os, sys
+from pathlib import Path
+os.umask(0o077)
+for family, suffix in (("4", ".1"), ("6", "")):
+    row = dict(ts=f"2026-12-20T07:0{family}:00+00:00", region="AUTO-US", ip_version=family,
+               target="US", expected_country="US", ip_country="US", route="dual",
+               location_source="ip", exit_id="fixture" + family, session="partial",
+               jump="", yt_premium="US", yt_music="", verdict="PARTIAL",
+               signals={"google": {"source": "redirect", "country": "", "http": 302}},
+               requests={"succeeded": 1, "attempted": 2, "planned": 2})
+    with (Path(sys.argv[1]) / ("probe_history.jsonl" + suffix)).open("x") as file:
+        print(json.dumps(row), file=file)
+PY
+worker cat "$src/reanchor.py" > /root/old-worker
+worker bash -c 'cat > "$1"' _ "$src/reanchor.py" <<'PY'
+import os, time
+from pathlib import Path
+Path(os.environ["REANCHOR_HOME"], "offline-job").touch()
+time.sleep(300)
+PY
+gip start 14 --dual-stack --expect-country US
+for _ in {1..50}; do worker test ! -f "$state/offline-job" || break; sleep .1; done
+worker test -f "$state/offline-job"
+worker bash -c 'cat > "$1"' _ "$src/reanchor.py" < /root/old-worker
+gip status | grep -F '后台运行中'
+bash -c "$UPGRADE_RECIPE" | tee /root/upgrade-output
+grep -F '升级完成，未启动任务' /root/upgrade-output
+test "$(worker git --no-optional-locks -C "$src" rev-parse HEAD)" = "$REV"
+backup=(/root/gip-history.*)
+test "${#backup[@]}" = 1
+test "$(stat -c %u:%a "$backup")" = 0:700
+for name in probe_history.jsonl.1 probe_history.jsonl; do
+    test "$(stat -c %u:%a "$backup/$name")" = 0:600
+    test "$(worker stat -c %U:%a "$state/$name")" = "$account:600"
+    worker cmp "$state/$name" - < "$backup/$name"
+done
+worker test ! -e "$state/offline-job"
+worker test ! -e "$src/.google-ip-vps/resume.json"
+gip status | grep -F '已安装，后台未运行'
+gip quality > /root/quality
+gip report > /root/report
+for family in 4 6; do
+    grep -F "双栈轮换 IPv$family" /root/quality
+    grep -F "双栈轮换 IPv$family" /root/report
+done
+service_uid=$(id -u "$account")
+gip uninstall
+check_clean
+test -f "$backup/probe_history.jsonl"
+echo "Verified upgrade from 3e1c217 with active offline dual job, both history segments, private ownership and cleanup."
 
 install_app
 test ! -e "$src/.google-ip-vps/.browser-ready"

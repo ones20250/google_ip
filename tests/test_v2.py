@@ -92,6 +92,13 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual((rec["jump"], rec["verdict"]), ("", "PARTIAL"))
         self.assertEqual(self.probe(status="no_footer")["verdict"], "PARTIAL")
 
+    def test_failed_browser_preserves_http_country_conflicts(self):
+        with self.assertRaises(SystemExit) as failed:
+            self.probe(google=GOOGLE.replace("JP", "US"), status="exit_mismatch")
+        self.assertEqual(failed.exception.code, 3)
+        row = json.loads(self.history.read_text(encoding="utf-8"))
+        self.assertEqual(row["verdict"], "CONFLICT")
+
     def test_failed_browser_halts_and_does_not_skip_next_check(self):
         self.args.cmd = "run"
         with self.assertRaises(SystemExit) as failed:

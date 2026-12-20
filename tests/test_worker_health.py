@@ -209,6 +209,14 @@ class WorkerHealthTest(unittest.TestCase):
         args.exit_id = "fixture-" + args.ip_version
         return IP if args.ip_version == "4" else "2001:db8::5"
 
+    def test_all_redirects_stop_with_counts_without_reusing_old_evidence(self):
+        self.request.side_effect = [WORDS, (302, {"location": "https://www.google.com.hk/"}, ""),
+                                    (307, {"location": "/maps"}, "")]
+        self.stopped("run", *CITY, "--actions", "2")
+        self.assertEqual(self.request.call_count, 3)
+        self.assertFalse(self.history.exists())
+        self.assertIn("0/2，重定向 2 次，未探测地区", self.health()["reason"])
+
     def test_timeouts_stop_actions_and_probes_and_track_failures(self):
         self.request.side_effect = [WORDS, TimeoutError(), TimeoutError()]
         self.stopped("run", *CITY, "--actions", "2")

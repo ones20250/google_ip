@@ -1,10 +1,13 @@
 """Local, bounded diagnostics. No network access or browser dependencies."""
+from collections import Counter
 import json
 import os
 import stat
 import tempfile
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+
+import gip_http
 
 HISTORY = "probe_history.jsonl"
 HEALTH = "health.json"
@@ -100,15 +103,16 @@ def read_health(state):
     if not isinstance(routes, dict) or set(routes) - {"4", "6"}:
         return {}
     for row in routes.values():
-        if not isinstance(row, dict) or set(row) - {"phase", "reason", "verdict", "attempt", "evidence", "failures"}:
+        if not isinstance(row, dict) or set(row) - {
+                "phase", "reason", "verdict", "attempt", "evidence", "failures", "partials"}:
             return {}
         if row.get("phase") not in ("开始", "完成", "部分完成", "降频跳过", "资源等待", "失败",
                                     "已停止", "线路未通", "未取得结果"):
             return {}
-        if type(row.get("failures", 0)) is not int or row.get("failures", 0) < 0:
+        if any(type(row.get(k, 0)) is not int or row.get(k, 0) < 0 for k in ("failures", "partials")):
             return {}
         if any(not isinstance(v, str) or not v.isprintable() or len(v) > 100
-               for k, v in row.items() if k != "failures"):
+               for k, v in row.items() if k not in ("failures", "partials")):
             return {}
         for key in ("attempt", "evidence"):
             if key in row:
@@ -149,6 +153,11 @@ def health(state, phase, *, reason="", verdict="", evidence=False, family=None):
         old["failures"] = (count if isinstance(count, int) else 0) + 1
     elif phase in ("完成", "部分完成", "降频跳过"):
         old["failures"] = 0
+    if phase == "部分完成":
+        count = old.get("partials")
+        old["partials"] = (count if type(count) is int else 0) + 1
+    elif phase not in ("开始", "资源等待"):
+        old.pop("partials", None)
     old.update(phase=phase, reason=reason, verdict=verdict)
     if dual:
         routes[family] = old
@@ -200,7 +209,9 @@ def _show_one(label, info, idle):
     print(label + "最近尝试", _text(info.get("attempt")), _text(phase),
           _text(info.get("verdict")), _text(info.get("reason")))
     count = info.get("failures", 0)
-    print("最近取得地区读数", _text(info.get("evidence")), "连续失败", count if type(count) is int else "-")
+    partials = info.get("partials")
+    print("最近取得地区读数", _text(info.get("evidence")), "整轮连续失败", count if type(count) is int else "-",
+          f"连续部分完成 {partials}" if type(partials) is int else "")
 
 
 MAX_GAP = timedelta(hours=12)
@@ -217,6 +228,29 @@ def _country(value):
     return value if isinstance(value, str) and len(value) == 2 and value.isascii() and value.isalpha() else "-"
 
 
+def _signals_match(row):
+    """Older samples may omit details. Never ignore a contradictory channel."""
+    signals = row.get("signals")
+    if signals is None:
+        return True
+    if not isinstance(signals, dict):
+        return False
+    for channel, field in (("google", "jump"), ("yt_premium", "yt_premium"), ("yt_music", "yt_music")):
+        item = signals.get(channel, {})
+        country = row.get(field)
+        if not isinstance(item, dict) or item.get("country", country) != country:
+            return False
+        source = item.get("source")
+        if source in ("blocked", "conflict") or (country and item.get("http", 200) != 200):
+            return False
+        if country and source not in (None, ""):
+            allowed = (("footer_ip", "userLocationCountryCode", "browser_footer_ip") if channel == "google"
+                       else ("INNERTUBE_CONTEXT_GL", "contentRegion"))
+            if source not in allowed:
+                return False
+    return True
+
+
 def consistent(row, target):
     """A success label alone does not establish three matching country readings."""
     if target == "":
@@ -224,7 +258,7 @@ def consistent(row, target):
     google, premium, music, _ = reading(row)
     if _country(google) == "-" or not google == premium == music:
         return False
-    if row.get("expected_country", target) != target:
+    if row.get("expected_country", target) != target or not _signals_match(row):
         return False
     if not target:
         return row.get("verdict") == "ALIGNED"
@@ -238,11 +272,66 @@ def _target_result(row):
     if target == "-":
         return "未设置固定期望，读数一致也不代表达标"
     verdict = row.get("verdict")
-    if verdict == "OK" and all(code == target for code in reading(row)[:3]):
+    if consistent(row, target):
         return f"{target} 达标"
-    if verdict in ("CN_LOCKED", "DRIFT"):
+    google, premium, music, _ = reading(row)
+    drift = verdict == "DRIFT" and google == premium == music and _country(google) not in ("-", target)
+    locked = (verdict == "CN_LOCKED" and target != "CN" and google == "CN"
+              and "CN" in (premium, music) and all(code in ("CN", "", None) for code in (premium, music)))
+    if (drift or locked) and _signals_match(row):
         return f"{target} 未达标"
     return f"{target} 无法确定"
+
+
+def _valid_counts(summary):
+    """Reject incomplete or overlapping breakdowns instead of guessing denominators."""
+    if not isinstance(summary, dict) or not isinstance(summary.get("kinds"), dict):
+        return {}
+    kinds = summary["kinds"]
+    total = done = 0
+    for key, counts in kinds.items():
+        if key not in gip_http.KINDS or not isinstance(counts, dict):
+            return {}
+        ok, tried = counts.get("succeeded"), counts.get("attempted")
+        if type(ok) is not int or type(tried) is not int or not 0 <= ok <= tried:
+            return {}
+        total += tried
+        done += ok
+    if (any(type(summary.get(key)) is not int for key in ("attempted", "succeeded", "planned"))
+            or total > summary["planned"]
+            or (total, done) != (summary["attempted"], summary["succeeded"])):
+        return {}
+    return kinds
+
+
+def _rate(ok, attempts):
+    if not attempts:
+        return "未执行"
+    return f"{ok}/{attempts}（{ok / attempts:.1%}）"
+
+
+def _show_signals(row):
+    signals = row.get("signals")
+    if not isinstance(signals, dict):
+        return
+    labels = {"unsupported": "页面提示地区不可用，未提供国家", "conflict": "页面证据冲突",
+              "unknown": "未找到国家字段", "blocked": "访问受限", "error": "请求异常",
+              "skipped": "未执行", "http_error": "HTTP 异常", "redirect": "跳转未取得国家"}
+    for key, title in (("google", "Google 首页"), ("yt_premium", "YouTube Premium"),
+                       ("yt_music", "YouTube Music")):
+        info = signals.get(key)
+        if isinstance(info, dict):
+            info = info.get("homepage", info)
+        if not isinstance(info, dict):
+            continue
+        source = info.get("source")
+        if not isinstance(source, str) or source not in labels:
+            continue
+        http = info.get("http")
+        detail = gip_http.describe(info) if type(http) is int and 100 <= http <= 599 else ""
+        if source == "redirect" and http not in gip_http.REDIRECTS:
+            detail = "未记录跳转目标"
+        print(title, labels[source], detail)
 
 
 def _show_requests(row):
@@ -272,19 +361,28 @@ def _show_requests(row):
     if not plan:
         print("常规请求未执行")
         return
-    print(f"常规请求成功 {ok}/{tried}，计划 {plan}，成功仅表示 HTTP 2xx")
-    kinds = summary.get("kinds")
-    if isinstance(kinds, dict):
-        detail = []
-        for key, label in (("search", "搜索"), ("maps", "地图"), ("news", "新闻"),
-                           ("eco", "其他"), ("netprobe", "连通检查")):
-            counts = kinds.get(key)
-            if isinstance(counts, dict):
-                a, b = counts.get("succeeded"), counts.get("attempted")
-                if type(a) is int and type(b) is int and 0 <= a <= b <= tried:
-                    detail.append(f"{label} {a}/{b}")
-        if detail:
-            print("  ".join(detail))
+    print(f"常规请求成功 {_rate(ok, tried)}，计划 {plan}，仅统计未受限的 HTTP 2xx，含连通检查")
+    kinds = _valid_counts(summary)
+    if not kinds:
+        print("分项统计缺失或无效")
+        return
+    main = [kinds[key] for key in ("search", "news") if key in kinds]
+    print("搜索和新闻合计", _rate(sum(c["succeeded"] for c in main), sum(c["attempted"] for c in main)))
+    print("  ".join(f"{label} {_rate(kinds[key]['succeeded'], kinds[key]['attempted'])}"
+                    for key, label in gip_http.KINDS.items() if key in kinds))
+    events = summary.get("events")
+    if not isinstance(events, list):
+        print("旧记录未保存逐次状态码及跳转目标")
+        return
+    details = Counter()
+    for event in events[:gip_http.MAX_EVENTS]:
+        kind = event.get("kind") if isinstance(event, dict) else None
+        if isinstance(kind, str) and kind in kinds:
+            details[gip_http.KINDS[kind], gip_http.describe(event)] += 1
+    for (kind, label), count in details.items():
+        print(f"  {kind} {label} × {count}")
+    if tried > sum(details.values()):
+        print("仅显示已保存的明细，成功率按全部尝试计算")
 
 
 def _route(row):
@@ -321,6 +419,7 @@ def quality(state, *, idle=False):
               "/".join(codes))
         print("IP 库估计", _country(row.get("ip_country")), " 页面判定", _text(row.get("verdict")),
               " 页面固定期望", _target_result(row))
+        _show_signals(row)
         country = _country(row.get("ip_country"))
         if country != "-" and codes == [codes[0]] * 3 and codes[0] not in ("-", country):
             print("IP 库估计与三路页面读数不同，请分别核对。")
@@ -355,6 +454,18 @@ def summary(state):
             recent.clear()
             continue
         group = groups.setdefault(key, dict(first=rec, start=stamp, count=0, last=rec, end=stamp))
+        kinds = _valid_counts(rec.get("requests"))
+        for kind in ("search", "news"):
+            counts = kinds.get(kind)
+            if not counts:
+                continue
+            totals = group.setdefault(kind, Counter())
+            totals["attempted"] += counts["attempted"]
+            totals["succeeded"] += counts["succeeded"]
+            found = counts.get("http_302")
+            if type(found) is int and 0 <= found <= counts["attempted"] - counts["succeeded"]:
+                totals["known"] += counts["attempted"]
+                totals["302"] += found
         gap = stamp - group["end"]
         last = group["last"]
         if (recent.get(series) != key or not timedelta(0) <= gap <= MAX_GAP
@@ -391,6 +502,14 @@ def report(state, *, idle=False):
             print(name, _text(row.get("ts")), "IP 库", _text(row.get("ip_country")),
                   observed, _text(row.get("verdict")))
         row = item["last"]
+        _show_signals(row)
+        for kind in ("search", "news"):
+            totals = item.get(kind)
+            if totals and totals["attempted"]:
+                ratio = _rate(totals["succeeded"], totals["attempted"])
+                known = totals["known"]
+                redirects = f"{totals['302']}/{known}" if known else "无记录"
+                print(f"本组{gip_http.KINDS[kind]}成功 {ratio}，HTTP 302 / 有统计的请求 {redirects}")
         if not legacy:
             print("最近样本的固定期望", _target_result(row))
         if consistent(row, target):

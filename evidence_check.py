@@ -286,9 +286,10 @@ class _Page(HTMLParser):
 
 _FIELD = re.compile(r'"(userLocationCountryCode|INNERTUBE_CONTEXT_GL|contentRegion)"\s*:\s*"([a-zA-Z]{2})"')
 _UNSUPPORTED = re.compile(
-    r"\b(?:not available|isn['’]t available|unavailable|not supported) in your (?:country|area|region)\b"
-    r"|所在(?:的)?(?:国|國)家(?:/地[区區])?(?:暂|暫)?不(?:支持|支援|提供)"
-    r"|所在地[区區](?:暂|暫)?不(?:支持|支援|提供)", re.I)
+    r"\b(?:not available|isn['’]t available|unavailable|not supported) in your "
+    r"(?:current )?(?:country|area|region|location)\b"
+    r"|所在的?(?:[国國]家(?:[/或]地[区區])?|地[区區])(?:目前|[暂暫]|尚)?"
+    r"(?:不(?:支持|支援|提供)|[无無]法使用)", re.I)
 
 
 def has_captcha(html: str) -> bool:
