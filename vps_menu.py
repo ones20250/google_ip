@@ -19,12 +19,13 @@ Google IP 地区检查
  12  双栈后台运行（IPv4 和 IPv6 轮流检查，仅 HTTP）
  13  HTTP 和 Chromium 联合自检（联网）    14  单独卸载 Chromium
  15  查看词库状态（离线）                 16  查看运行质量（离线）
+ 17  开机自启（默认开启，查看或修改）
   0  退出菜单（后台继续运行）
 
 选项 10 和 13 会查询 ipify 和 ipwho.is。仅检查本机可用 gip identity --offline。
 选项 13 在浏览器出口一致时自动适配临时会话的语言和时区，不改系统设置。
 选项 3、10、12 不启动浏览器。按 8 安装 Chromium 后，可在 2 或 13 手动使用。
-后台运行时可直接选 10、11、15、16。要使用 2、8、13、14，请先按 7 停止后台。
+后台运行时可直接选 10、11、15、16、17。要使用 2、8、13、14，请先按 7 停止后台。
 按国家或地区查看词库状态，可在终端输入 gip keywords US（以美国为例）。"""
 
 _COMMANDS = {
@@ -200,6 +201,7 @@ def _check_args(base: Path, background: bool, *, dual_stack: bool = False) -> li
     if background or mode != 1:
         print("自动搜索可能触发验证码或限流，也可能影响同一出口的其他用户。")
         if background:
+            print("一键安装版在任务期间将运行参数（含手动坐标）存入本机私有文件。自启开关见 17。")
             print("1 运行，普通 HTTP 地图请求不发送坐标（推荐）")
             print("2 运行，同意普通 HTTP 地图请求向 Google 发送坐标。请勿使用家庭住址。")
             choice = input(f"{region} {action}，确认有权运行请选择 1 或 2，其他键取消 > ").strip()
@@ -219,6 +221,7 @@ def menu(base: Path) -> None:
             choice = input("请选择 > ").strip()
             if choice == "0":
                 return
+            command = ["bash", str(base / "vps.sh")]
             if choice in ("2", "3", "12"):
                 args = _check_args(base, background=choice != "2", dual_stack=choice == "12")
                 if not args:
@@ -239,12 +242,22 @@ def menu(base: Path) -> None:
             elif choice == "13" and not _browser_ready(base):
                 print("Chromium 未就绪，请先选菜单 8 安装或修复。只做 HTTP 自检请选 10。")
                 continue
+            elif choice == "17":
+                status = subprocess.run([*command, "autostart"], check=False)
+                if status.returncode:
+                    print(f"命令退出码 {status.returncode}，请查看上方提示。")
+                    continue
+                print("开机后随机等待 1–3 分钟，按原配置恢复你手动启动且重启前仍在运行的后台任务。")
+                print("手动停止、保护停止或已到期的任务不会恢复。修改设置不影响当前任务。")
+                setting = _number("1 开启   2 关闭   0 返回 > ", 0, 2, 0)
+                if not setting:
+                    continue
+                args = ["autostart", "on" if setting == 1 else "off"]
             elif choice in _COMMANDS:
                 args = _COMMANDS[choice]
             else:
                 print("请输入菜单中的数字。")
                 continue
-            command = ["bash", str(base / "vps.sh")]
             if any(arg.split("=", 1)[0] in ("--lat", "--lon", "--expect-ip") for arg in args):
                 # Keep coordinates and addresses out of the shell and worker command lines.
                 result = subprocess.run([*command, "--private"], input=json.dumps(args), text=True, check=False)

@@ -58,6 +58,33 @@ class MenuTest(unittest.TestCase):
             command("stop"), command("install", "--browser"), command("identity"), command("report"),
         ])
 
+    def test_autostart_shows_status_before_each_explicit_change(self):
+        for managed in ("0", "1"):
+            with self.subTest(managed=managed), patch.dict("os.environ", GIP_ROOT_MENU=managed):
+                self.assertEqual(self.interact("17", "2", "17", "1", "4", "0"), [
+                    command("autostart"), command("autostart", "off"),
+                    command("autostart"), command("autostart", "on"), command("status"),
+                ])
+                for text in ("17  开机自启", "默认开启", "随机等待 1–3 分钟", "手动启动",
+                             "手动停止", "保护停止", "已到期"):
+                    self.assertIn(text, self.output)
+
+    def test_autostart_never_changes_on_cancel_or_failed_query(self):
+        for reply in ("0", "", EOFError, KeyboardInterrupt):
+            with self.subTest(reply=reply):
+                self.assertEqual(self.interact("17", reply, "0"), [command("autostart")])
+        self.assertEqual(self.interact("17", "3", "０", "0", "0"), [command("autostart")])
+        self.assertEqual(self.interact("17", "4", "0", status=1),
+                         [command("autostart"), command("status")])
+        self.assertIn("退出码 1", self.output)
+
+    def test_background_confirmation_explains_private_resume_settings(self):
+        for choice in ("3", "12"):
+            with self.subTest(choice=choice):
+                self.assertEqual(self.interact(choice, "", "", "", "0", "0"), [])
+                self.assertIn("手动坐标", self.output)
+                self.assertIn("本机私有文件", self.output)
+
     def test_offline_reports_need_no_prompts_or_browser_in_either_menu(self):
         for managed in ("0", "1"):
             with patch.dict("os.environ", GIP_ROOT_MENU=managed):

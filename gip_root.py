@@ -32,6 +32,198 @@ SYSTEM = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8", "HOME": 
 MENU_REMOVED = 79
 
 
+# Only this fixed program crosses sudo. It accepts no unit content, paths or UIDs
+# from the user and never imports anything from the installed checkout.
+_TIMER_HELPER = r'''
+from contextlib import ExitStack
+import os, pwd, re, stat, subprocess, sys
+from pathlib import Path
+
+units = Path("/etc/systemd/system")
+ctl = Path("/usr/bin/systemctl")
+running = Path("/run/systemd/system").is_dir() and ctl.is_file()
+action, scope = sys.argv[1:]
+if os.geteuid() == 0:
+    if scope == "root":
+        user = pwd.getpwnam("gip-runner")
+        if user.pw_dir != "/var/lib/google-ip/home":
+            sys.exit(1)
+    else:
+        user = pwd.getpwuid(int(os.environ["SUDO_UID"]))
+else:
+    if action not in ("status", "present"):
+        sys.exit(1)
+    user = pwd.getpwuid(os.getuid())
+
+uid, home = user.pw_uid, user.pw_dir
+# Reject all syntax interpreted specially in systemd paths and command lines.
+if uid <= 0 or not re.fullmatch(r"(/[A-Za-z0-9_.-]+)+", home) or any(p in (".", "..") for p in home.split("/")):
+    sys.exit(1)
+base = home + "/google-ip"
+state = base + "/.google-ip-vps"
+name = f"gip-resume-{uid}"
+service = units / (name + ".service")
+timer = units / (name + ".timer")
+wants = units / "timers.target.wants"
+link = wants / timer.name
+dest = "../" + timer.name
+header = f"# ones20250/google_ip resume v1 uid={uid}\n"
+contents = {
+    service: (header + f"""[Unit]
+Description=Restore a manually started gip job
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists={state}/resume.json
+ConditionPathExists=!{state}/autostart.off
+ConditionPathExists=!{state}/halted
+ConditionPathExists=!{state}/stop
+ConditionPathExists=!{state}/.uninstalling
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User={uid}
+NoNewPrivileges=yes
+UMask=0077
+Environment=HOME={home} LANG=C.UTF-8
+ExecStart=/usr/bin/python3 -I -B {base}/vps.py _resume
+""").encode(),
+    timer: (header + """[Unit]
+Description=Check gip recovery once after boot
+
+[Timer]
+OnBootSec=60s
+RandomizedDelaySec=120s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+""").encode()
+}
+def trusted(path):
+    st = path.lstat()
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022
+
+def matches(path):
+    st = path.lstat()
+    if st.st_uid != 0 or st.st_nlink != 1:
+        return False
+    if path == link:
+        return stat.S_ISLNK(st.st_mode) and os.readlink(path) == dest
+    return (stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o644
+            and st.st_size == len(contents[path]) and path.read_bytes() == contents[path])
+
+def control(*args):
+    subprocess.run([ctl, *args], check=True, timeout=30, stdin=subprocess.DEVNULL,
+                   env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+
+def safe_unlink(path):
+    if not matches(path):
+        sys.exit("自启文件已变化，已保留。")
+    path.unlink()
+
+def discard(path, before):
+    if os.path.lexists(path):
+        now = path.lstat()
+        if now.st_nlink == 1 and os.path.samestat(before, now):
+            path.unlink()
+
+def main():
+    if not all(trusted(p) for p in (Path("/etc"), units.parent, units)):
+        return False
+    if os.path.lexists(wants) and not trusted(wants):
+        return False
+    existing = {p for p in (*contents, link) if os.path.lexists(p)}
+    owned = {p for p in existing if matches(p)}
+    if action == "remove" and not owned:
+        if existing:
+            print("存在未能核实归属的同名 systemd 文件，已保留，请核对", name, file=sys.stderr)
+        return True
+    if existing != owned:
+        return False
+    # Never shadow another unit or run local overrides when stopping ours.
+    for folder in (units, Path("/run/systemd/system"), Path("/usr/local/lib/systemd/system"),
+                   Path("/usr/lib/systemd/system"), Path("/lib/systemd/system")):
+        for path in contents:
+            other = folder / path.name
+            if (other != path and os.path.lexists(other)) or os.path.lexists(str(other) + ".d"):
+                return False
+    if action == "status":
+        return running and len(owned) == 3
+    if action == "remove":
+        if running:
+            for path in (timer, service):
+                if path in owned:
+                    control("stop", path.name)
+        for path in (link, timer, service):
+            if path in owned:
+                safe_unlink(path)
+        if running:
+            control("daemon-reload")
+        return True
+    if action != "install" or not running:
+        return False
+    if len(owned) == 3:
+        return True
+    # Publish the enable link last. Do not start this timer in the current boot.
+    os.umask(0o022)
+    with ExitStack() as cleanup:
+        for path, data in contents.items():
+            if path in owned:
+                continue
+            with path.open("xb") as out:
+                cleanup.callback(discard, path, os.fstat(out.fileno()))
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            if not matches(path):
+                return False
+        if link not in owned:
+            wants.mkdir(mode=0o755, exist_ok=True)
+            link.symlink_to(dest)
+            cleanup.callback(safe_unlink, link)
+        control("daemon-reload")
+        cleanup.pop_all()
+    return True
+
+try:
+    sys.exit(0 if main() else 1)
+except (OSError, subprocess.SubprocessError):
+    sys.exit(1)
+'''
+
+
+def system_timer(action, *, interactive=False):
+    """Manage this account's boot timer. Queries never request privileges."""
+    if action not in ("status", "present", "install", "remove"):
+        raise ValueError("未知自启操作")
+    root = os.geteuid() == 0
+    if action in ("present", "remove"):
+        user = lookup(pwd.getpwnam) if root else pwd.getpwuid(os.getuid())
+        if user is None:
+            return action == "remove"
+        folder = Path("/etc/systemd/system")
+        name = f"gip-resume-{user.pw_uid}"
+        paths = (folder / (name + ".service"), folder / (name + ".timer"),
+                 folder / "timers.target.wants" / (name + ".timer"))
+        present = any(exists(path) for path in paths)
+        if action == "present":
+            return present
+        if not present:
+            return True
+    if action in ("install", "status") and not Path("/run/systemd/system").is_dir():
+        return False
+    command = ["/usr/bin/python3", "-I", "-B", "-c", _TIMER_HELPER, action, "root" if root else "user"]
+    if not root and action in ("install", "remove"):
+        command = ["/usr/bin/sudo", *([] if interactive or action == "remove" else ["-n"]), *command]
+    try:
+        return subprocess.run(command, cwd="/", env=SYSTEM if root else None, stdin=subprocess.DEVNULL,
+                              timeout=150, stderr=subprocess.DEVNULL if not interactive and action != "remove"
+                              else None).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def require(ok, message):
     if not ok:
         raise SystemExit(message)
@@ -391,6 +583,12 @@ def setup(record, mode, revision=None, pinned=False):
     if record["phase"] != "installed":
         record.update(phase="installed")
         save(record)
+    # An older installed manager cannot uninstall new units.
+    if record.get("digest") == hashlib.sha256(Path(__file__).read_bytes()).hexdigest():
+        if system_timer("install"):
+            print("已登记 systemd 开机恢复。可在菜单 17 查看或切换。")
+        else:
+            print("未能登记开机恢复，请核对 systemd 和同名服务。手动运行不受影响。")
 
 
 def finalize(record):
@@ -409,6 +607,8 @@ def finalize(record):
     if record["phase"] != "retiring":
         record.update(phase="retiring")
         save(record)
+    if lookup(pwd.getpwnam):
+        require(system_timer("remove"), "开机恢复服务清理失败，请核对 systemd 配置后重试 gip uninstall。")
     remove_account(record["ids"], tag=record.get("tag"))
     for path in checkpoint_files(record):
         path.unlink()

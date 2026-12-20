@@ -7,27 +7,54 @@ test -f /tmp/gip-snapshot/.google-ip-vps/checkout.json
 test ! -e /usr/local/bin/gip
 disk=$(mktemp -d /tmp/gip-vm.XXXXXXXX)
 cd "$disk"
-mkdir -p guest/{dev,proc,sys,tmp,run,home/tester,root,var/tmp}
+apt-get -qq -y --no-install-recommends install systemd systemd-sysv dbus >/dev/null
+visudo -cf /etc/sudoers.d/gip-test
+mkdir -p guest/{dev,proc,sys,tmp,run,home/tester,root,var/tmp,var/lib/dbus,var/log}
 chmod 1777 guest/{tmp,var/tmp}
 cp -a /bin /sbin /lib /lib64 /usr /etc guest/
+for tool in lib/systemd/systemd usr/bin/{systemctl,sudo,python3,setpriv,cmp}; do
+    test -x "guest/$tool"
+done
+systemd-machine-id-setup --root="$disk/guest"
+test -s guest/etc/machine-id
+ln -s /etc/machine-id guest/var/lib/dbus/machine-id
 chown tester:tester guest/home/tester
 cp -a /tmp/gip-snapshot guest/home/tester/google-ip
 # The launcher's inode must be registered on the guest filesystem, not overlayfs.
 unlink guest/home/tester/google-ip/.google-ip-vps/launcher.json
-cat >guest/gip-init <<'INIT'
+# Launch the test harness under a real system manager on both boots. Only the
+# harness is preinstalled. The application itself must register its own timer.
+units=guest/etc/systemd/system
+mkdir -p "$units/multi-user.target.wants"
+cat >"$units/gip-check.service" <<'UNIT'
+[Unit]
+Description=Offline gip cold boot test
+After=basic.target timers.target
+[Service]
+Type=simple
+ExecStart=/bin/bash /gip-check
+StandardOutput=tty
+TTYPath=/dev/ttyS0
+StandardError=inherit
+UNIT
+ln -s ../gip-check.service "$units/multi-user.target.wants/gip-check.service"
+ln -s /dev/null "$units/serial-getty@ttyS0.service"
+cat >guest/gip-check <<'INIT'
 #!/bin/bash
 set -euo pipefail
-test "$$" = 1
-mountpoint -q /proc || mount -t proc proc /proc
-mountpoint -q /sys || mount -t sysfs sysfs /sys
-mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
-export HOME=/home/tester PATH=/home/tester/.local/bin:/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8
-cd "$HOME"
-setpriv --reuid=tester --regid=tester --init-groups /bin/bash -se <<'CHECK'
+trap 'echo "GIP_BOOT_FAILED line $LINENO"' ERR
+test "$(cat /proc/1/comm)" = systemd
+unit=gip-resume-$(id -u tester)
+cd /home/tester
+setpriv --reuid=tester --regid=tester --init-groups /usr/bin/env -i \
+    HOME=/home/tester USER=tester LOGNAME=tester LANG=C.UTF-8 \
+    PATH=/home/tester/.local/bin:/usr/local/bin:/usr/bin:/bin /bin/bash -se <<'CHECK'
 set -euo pipefail
+trap 'echo "Guest check failed at line $LINENO"' ERR
 app=$HOME/google-ip
 runtime=$app/.google-ip-vps
-if [[ ! -f /tmp/boot-one ]]; then
+calls=$runtime/state/worker-count
+if [[ ! -f /var/tmp/boot-one ]]; then
     python3 -I -B - "$app" <<'PY'
 from pathlib import Path
 import sys
@@ -36,50 +63,74 @@ sys.path.insert(0, str(app))
 import vps_launcher
 vps_launcher.install(app, app / ".google-ip-vps")
 PY
+    gip autostart on
     gip status | grep -F '后台未运行'
-    cp -p "$app/reanchor.py" /tmp/original
+    cp -p "$app/reanchor.py" /var/tmp/original
     cat > "$app/reanchor.py" <<'PY'
 from pathlib import Path
-import os, time
+import os, pwd, sys, time
 state = Path(os.environ["REANCHOR_HOME"])
+assert os.getuid() == pwd.getpwnam("tester").pw_uid != 0
 assert os.environ["GIP_DUAL_FAMILY"] == "4"
+assert sys.argv[1:] == ["run", "--expect-country", "US", "--ipv4"]
 (state / "active-identity-4.json").write_text("{}")
 with (state / "worker-count").open("a") as out:
-    print("started", file=out)
+    print(time.clock_gettime(time.CLOCK_BOOTTIME), file=out)
 time.sleep(300)
 PY
-    gip start --dual-stack
-    for _ in {1..80}; do test ! -s "$runtime/state/worker-count" || break; sleep .25; done
-    test -s "$runtime/state/worker-count"
+    gip start 1 --dual-stack --interval-minutes 30 --jitter-seconds 0 --expect-country US
+    for _ in {1..80}; do test ! -s "$calls" || break; sleep .25; done
+    test "$(wc -l < "$calls")" = 1
     gip status | grep -F '后台运行中'
     test -s "$runtime/schedule.txt"
-    cat /proc/sys/kernel/random/boot_id > /tmp/boot-one
+    cp "$runtime/until" /var/tmp/deadline
+    cat /proc/sys/kernel/random/boot_id > /var/tmp/boot-one
 else
-    test "$(cat /tmp/boot-one)" != "$(cat /proc/sys/kernel/random/boot_id)"
-    test -s "$runtime/schedule.txt"
-    test -f "$runtime/state/active-identity-4.json"
-    gip status | grep -F '上次任务异常中断'
-    gip quality | grep -F '已停止，未完成本轮'
-    for name in schedule.txt until stop state/active-identity-4.json; do test ! -e "$runtime/$name"; done
-    test "$(wc -l < "$runtime/state/worker-count")" = 1
-    gip start --dual-stack
-    for _ in {1..80}; do [[ $(wc -l < "$runtime/state/worker-count") == 2 ]] && break; sleep .25; done
-    test "$(wc -l < "$runtime/state/worker-count")" = 2
+    test "$(cat /var/tmp/boot-one)" != "$(cat /proc/sys/kernel/random/boot_id)"
+    # No manual start here. The only new worker must come from the real timer.
+    for _ in {1..215}; do [[ $(wc -l < "$calls") == 1 ]] || break; sleep 1; done
+    if [[ $(wc -l < "$calls") != 2 ]]; then
+        gip status
+        systemctl status "gip-resume-$(id -u)."{timer,service} --no-pager || true
+        exit 1
+    fi
+    python3 -I -B - "$calls" <<'PY'
+from pathlib import Path
+import sys
+_, elapsed = map(float, Path(sys.argv[1]).read_text().splitlines())
+# Allow for systemd dispatch and Python startup in single-core software emulation.
+assert 60 <= elapsed <= 210, elapsed
+print(f"Guest worker resumed at {elapsed:.1f}s")
+PY
+    cmp /var/tmp/deadline "$runtime/until"
+    gip status | grep -F '后台运行中'
+    grep -F '基础间隔 30 分钟' "$runtime/schedule.txt"
+    grep -F '额外随机等待 0–0 秒' "$runtime/schedule.txt"
     gip stop
     gip status | grep -F '已安装，后台未运行'
-    cat /tmp/original > "$app/reanchor.py"
+    cat /var/tmp/original > "$app/reanchor.py"
     gip uninstall
     hash -r
     test -z "$(ls -A)"
     if command -v gip; then exit 1; fi
-    touch /tmp/boot-two
+    touch /var/tmp/boot-two
 fi
 CHECK
-sync
-if [[ -f /tmp/boot-two ]]; then echo GIP_BOOT_TWO; else echo GIP_BOOT_ONE; fi
+if [[ -f /var/tmp/boot-two ]]; then
+    for path in /etc/systemd/system/{"$unit".timer,"$unit".service,timers.target.wants/"$unit".timer}; do
+        test ! -e "$path"
+        test ! -L "$path"
+    done
+    if systemctl is-active --quiet "$unit.timer" "$unit.service"; then exit 1; fi
+    sync
+    echo GIP_BOOT_TWO
+else
+    systemctl is-enabled "$unit.timer"
+    sync
+    echo GIP_BOOT_ONE
+fi
 exec sleep infinity
 INIT
-chmod 755 guest/gip-init
 apt-get -qq -y --no-install-recommends install e2fsprogs qemu-system-x86 busybox-initramfs \
     initramfs-tools zstd linux-image-virtual >/dev/null
 kernel=(/boot/vmlinuz-*)
@@ -96,14 +147,20 @@ cmd = ["qemu-system-x86_64", "-accel", "tcg", "-cpu", "max", "-smp", "1", "-m", 
        "-display", "none", "-nic", "none", "-monitor", "none", "-no-reboot",
        "-kernel", sys.argv[1], "-initrd", "guest.initrd",
        "-drive", "file=root.ext4,if=virtio,format=raw",
-       "-append", "root=/dev/vda rw console=ttyS0 init=/gip-init panic=1 quiet"]
+       "-append", "root=/dev/vda rw console=ttyS0 init=/lib/systemd/systemd systemd.unit=multi-user.target panic=1 quiet"]
 for stage in ("ONE", "TWO"):
     output = Path("serial-" + stage)
     with subprocess.Popen(cmd + ["-serial", "file:" + str(output)], stdin=subprocess.DEVNULL) as vm:
         try:
-            limit = time.monotonic() + 180
+            limit = time.monotonic() + (180 if stage == "ONE" else 330)
             while time.monotonic() < limit and vm.poll() is None:
-                if output.exists() and ("GIP_BOOT_" + stage).encode() in output.read_bytes():
+                log = output.read_bytes() if output.exists() else b""
+                if b"GIP_BOOT_FAILED" in log:
+                    sys.exit(log[-1900:].decode(errors="replace"))
+                if ("GIP_BOOT_" + stage).encode() in log:
+                    for line in log.decode(errors="replace").splitlines():
+                        if "Guest worker resumed at" in line:
+                            print(line)
                     print("Verified Linux guest boot", stage, flush=True)
                     break
                 time.sleep(0.25)
@@ -114,5 +171,5 @@ for stage in ("ONE", "TWO"):
         finally:
             vm.kill()
             vm.wait(timeout=15)
-print("Verified two distinct Linux boots, interrupted dual job, no replay, manual resume and empty HOME.")
+print("Verified two distinct Linux boots, delayed systemd resume, dual settings, deadline, stop, unit removal and empty HOME.")
 PY

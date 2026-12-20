@@ -33,7 +33,8 @@ class VpsLinuxTest(unittest.TestCase):
         self.project = self.home / "project"
         self.project.mkdir()
         for filename in ("vps.sh", "vps.py", "vps_children.py", "vps_source.py", "vps_menu.py",
-                         "vps_launcher.py", "vps_libs.py", "identity_state.py", "gip_history.py", "vps_memory.py"):
+                         "vps_launcher.py", "vps_libs.py", "identity_state.py", "gip_history.py", "vps_memory.py",
+                         "vps_resume.py"):
             shutil.copyfile(ROOT / filename, self.project / filename)
         (self.project / "regions.json").write_text('{"regions":[{"code":"JP-Tokyo"}]}')
         (self.project / "reanchor.py").write_text(WORKER)
@@ -365,6 +366,107 @@ time.sleep(30)
         self.assertEqual((self.data / "active.lock").read_bytes(), b"")
         self.cli("uninstall")
         self.assertFalse(self.data.exists())
+
+    def prepare_boot(self, args=(), *, original=False, until="持续运行"):
+        # Replace only the external systemd and boot evidence in this private copy.
+        helper = self.project / "vps_resume.py"
+        with helper.open("a") as handle:
+            handle.write("""
+def timer(home, action, **kwargs): return action in ('status', 'install')
+def installation(home): return 'user'
+def boot(): return 'b' * 64
+def proxy_settings(): return {}
+""")
+        self.data.chmod(0o700)
+        (self.data / "active.lock").write_bytes(b"1")
+        plan = self.data / "resume.json"
+        plan.write_text(json.dumps(dict(version=1, boot="a"*64, original=original,
+                                        until=until, args=list(args))))
+        plan.chmod(0o600)
+        return plan
+
+    def test_autostart_resumes_once_until_the_original_deadline(self):
+        from datetime import datetime, timezone, timedelta
+        end = (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat(timespec="seconds")
+        plan = self.prepare_boot(["1", "--interval-minutes", "32", "--jitter-seconds", "45",
+                                  "--lat", "34.0522", "--lon=-118.2437", "--gl", "US"], until=end)
+        self.assertIn("等待定时器", self.cli("status"))
+        try:
+            self.assertIn("已启动", self.cli("_resume"))
+            self.assertEqual((self.data / "until").read_text(), end)
+            self.assertIn("32 分钟", self.cli("status"))
+            self.assertEqual(plan.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(plan.read_text())["boot"], "b"*64)
+            self.assertNotIn("34.0522", self.cli("autostart") + self.cli("status") + self.cli("logs"))
+            self.assertNotIn("已启动", self.cli("_resume"))
+            self.assertIn("已关闭", self.cli("autostart", "off"))
+            self.assertIn("后台运行中", self.cli("status"))
+            self.assertIn("已开启", self.cli("autostart", "on"))
+        finally:
+            self.cli("stop")
+        self.assertFalse(plan.exists())
+        self.cli("_resume")
+        self.assertIn("后台未运行", self.cli("status"))
+
+    def test_stop_or_disable_during_boot_delay_cancels_the_task(self):
+        plan = self.prepare_boot()
+        self.cli("stop")
+        self.assertFalse(plan.exists())
+        self.cli("_resume")
+        plan = self.prepare_boot()
+        self.cli("autostart", "off")
+        self.cli("_resume")
+        self.cli("autostart", "on")
+        self.cli("_resume")
+        self.assertFalse(plan.exists())
+        self.assertFalse((self.project / "calls.jsonl").exists())
+        self.cli("uninstall")
+        self.assertFalse(self.data.exists())
+
+    def test_protection_invalid_permissions_same_boot_and_expiry_block_resume(self):
+        for key in ("halted", "stop", "autostart.off"):
+            flag = self.data / key
+            flag.touch()
+            self.prepare_boot()
+            self.cli("_resume")
+            self.assertTrue(flag.exists())
+            flag.unlink()
+        plan = self.prepare_boot()
+        plan.chmod(0o644)
+        self.cli("_resume")
+        plan.chmod(0o600)
+        plan.write_text(plan.read_text().replace("a"*64, "b"*64))
+        self.cli("_resume")
+        self.assertIn("上次任务异常中断", self.cli("status"))
+        self.assertFalse(plan.exists())
+        plan.write_bytes(b"{")
+        self.cli("_resume")
+        self.prepare_boot(["1"], until="2020-01-01T00:00:00+00:00")
+        self.cli("_resume")
+        self.assertFalse(plan.exists())
+        self.assertFalse((self.project / "calls.jsonl").exists())
+        self.assertIn("已安装，后台未运行", self.cli("status"))
+
+    def test_protective_stop_withdraws_permission_before_next_boot(self):
+        plan = self.prepare_boot()
+        (self.project / "reanchor.py").write_text("raise SystemExit(2)\n")
+        self.cli("_resume")
+        for _ in range(60):
+            if "已保护停止" in self.cli("status"):
+                break
+            time.sleep(.1)
+        self.assertIn("已保护停止", self.cli("status"))
+        self.assertFalse(plan.exists())
+        self.cli("_resume")
+        self.assertIn("已保护停止", self.cli("status"))
+
+    def test_invalid_recovery_arguments_are_never_run_or_echoed(self):
+        plan = self.prepare_boot(["--expect-ip", "private-corrupt-ip"])
+        out = self.cli("_resume", success=False) + self.cli("status")
+        self.assertNotIn("private-corrupt-ip", out)
+        self.assertIn("开机恢复失败", out)
+        self.assertFalse(plan.exists())
+        self.assertFalse((self.project / "calls.jsonl").exists())
 
     def test_uninstall_preserves_other_data(self):
         unrelated = self.project / "state-backup"

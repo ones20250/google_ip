@@ -1,4 +1,4 @@
-"""Manage Linux background jobs without installing a service or editing cron."""
+"""Manage Linux background jobs and resume eligible jobs once per boot."""
 
 import argparse
 import ipaddress
@@ -24,6 +24,7 @@ import identity_state
 import vps_launcher
 import vps_libs
 import vps_source
+import vps_resume as resume
 import gip_history as history
 
 HOME = BASE / ".google-ip-vps"
@@ -58,7 +59,9 @@ gip browser-uninstall                   单独清除浏览器，保留轻量功�
 bash vps.sh exits                       查看 IPv4、IPv6 和默认出口
 bash vps.sh regions                     查看地区列表
 bash vps.sh probe                       按 IP 出口定位并探测一次
-bash vps.sh start                       立即启动，重启系统后需手动再启动
+bash vps.sh start                       立即启动后台任务
+gip autostart                           查看开机自启状态（菜单 17）
+gip autostart on / off                  开启或关闭重启恢复，默认开启，延迟 1–3 分钟
 bash vps.sh start 7                     运行 7 天后自动停止
 bash vps.sh start --interval-minutes 30 --jitter-seconds 90
                                         每隔 30 分钟再随机延迟 0–90 秒
@@ -143,6 +146,10 @@ def clear_job(active, *, acknowledge=True):
     """Drop only ephemeral job data, keeping history and protective stops."""
     if not pending_job(active):
         return
+    if acknowledge or STOP.exists() or HALTED.exists():
+        resume.forget(HOME)
+    else:
+        resume.discard_inactive(HOME)
     vps_source.reject_mounts(STATE)
     if STATE.is_symlink():
         raise SystemExit("运行目录不能是符号链接")
@@ -520,7 +527,7 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
             time.sleep(min(1, remaining))
 
 
-def write_plan(text):
+def write_plan(text, *, restart=False):
     # Even a forced exit before publication must leave only managed scratch files.
     from contextlib import ExitStack
 
@@ -540,10 +547,15 @@ def write_plan(text):
         cleanup.callback(Path(name).unlink, missing_ok=True)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(text)
-        os.replace(name, PLAN.name, dst_dir_fd=home)
+            if restart:
+                stream.flush()
+                os.fsync(stream.fileno())
+        os.replace(name, resume.PLAN if restart else PLAN.name, dst_dir_fd=home)
+        if restart:
+            os.fsync(home)
 
 
-def launch(args, active, control, original=False):
+def launch(args, active, control, original=False, *, resume_until=None):
     days, options, interval, jitter = schedule(args, original)
     deadline = float("inf")
     end = "持续运行"
@@ -551,6 +563,16 @@ def launch(args, active, control, original=False):
         seconds = days * 86400
         deadline = time.monotonic() + seconds
         end = datetime.fromtimestamp(time.time() + seconds, timezone.utc).isoformat(timespec="seconds")
+    if resume_until is not None:
+        remaining = resume.remaining(resume_until)
+        if (remaining is None) != (days is None):
+            raise ValueError("计划期限不符")
+        if remaining is not None:
+            if remaining <= 0:
+                clear_job(active)
+                return
+            deadline = time.monotonic() + remaining
+            end = resume_until
     mode = "上游原版，脚本内部等待 0–180 秒" if original else f"增强版，额外随机等待 0–{jitter} 秒"
     dual = not original and "--dual-stack" in options
     if dual:
@@ -558,6 +580,12 @@ def launch(args, active, control, original=False):
     description = f"基础间隔 {interval} 分钟，{mode}"
     if os.fstat(active).st_size and not pending_job(active):
         raise SystemExit("运行锁内容异常，请核对安装目录。")
+    resume.forget(HOME)
+    try:
+        restart = resume.prepare(HOME, args, original, end)
+    except OSError:
+        restart = None
+        print("无法安全保存开机配置，本次任务只手动运行。")
     if os.pwrite(active, PENDING, 0) != len(PENDING):
         raise OSError("写入任务标记失败")
     os.fsync(active)
@@ -581,7 +609,14 @@ def launch(args, active, control, original=False):
                 os.dup2(errors.fileno(), 2)
 
                 def notify_start():
-                    os.write(writer, b"1")
+                    result = b"1"
+                    if restart is not None:
+                        try:
+                            write_plan(restart, restart=True)
+                        except OSError:
+                            resume.forget(HOME)
+                            result = b"2"
+                    os.write(writer, result)
                     os.close(writer)
 
                 try:
@@ -602,13 +637,20 @@ def launch(args, active, control, original=False):
             os._exit(0)
         os.close(writer)
         with os.fdopen(reader, "rb") as ready:
-            if ready.read(1) != b"1":
+            result = ready.read(1)
+            if result not in (b"1", b"2"):
                 os.waitpid(pid, 0)
                 raise SystemExit("未能启动后台任务，请用 logs 查看原因。")
+            if result == b"2":
+                print("保存开机配置失败，本次任务只手动运行。")
     print(f"已启动。{end if days is None else '计划结束时间 ' + end}。{description}。")
+    if resume.installation(HOME):
+        resume.describe(HOME)
 
 
 def stop(active):
+    # Withdraw permission before waiting for a worker, even if stop times out.
+    resume.forget(HOME)
     if lock(active):
         return
     STOP.touch()
@@ -625,6 +667,42 @@ def tail(path):
         with path.open(encoding="utf-8", errors="replace") as stream:
             for line in deque(stream, 20):
                 print(line.rstrip())
+
+
+def restore(active, control):
+    """With both locks held, consume a previous boot's plan at most once."""
+    if not pending_job(active):
+        return
+    plan = resume.candidate(HOME)
+    if not plan:
+        return
+    resume.forget(HOME)
+    try:
+        args, original, end = plan["args"], plan["original"], plan["until"]
+        remaining = resume.remaining(end)
+        if remaining is not None and remaining <= 0:
+            clear_job(active)
+            return
+        if resume.proxy_settings() or not (HOME / ".ready").is_file():
+            raise ValueError("运行环境变化")
+        browser = "--browser" in args
+        if browser and not BROWSER_READY.is_file():
+            raise ValueError("浏览器未就绪")
+        if original:
+            if (HOME / "upstream").is_symlink():
+                raise ValueError("上游目录异常")
+            os.environ["REANCHOR_HOME"] = str(HOME / "upstream")
+        runtime_environment(browser=browser)
+        check_env()
+        # argparse may echo a rejected IP or coordinate. Do not send it to journald.
+        from contextlib import redirect_stderr
+        with open(os.devnull, "w") as sink, redirect_stderr(sink):
+            launch(args, active, control, original, resume_until=end)
+    except (OSError, ValueError, OverflowError, SystemExit, subprocess.CalledProcessError):
+        if not HALTED.exists():
+            with vps_launcher.create_exclusive(HALTED) as stream:
+                stream.write("开机恢复失败，请检查环境与参数后手动启动".encode())
+        raise SystemExit("开机恢复失败，请查看 gip status。") from None
 
 
 def dispatch(action, args, control, original=False):
@@ -649,6 +727,7 @@ def dispatch(action, args, control, original=False):
     os.environ["REANCHOR_HOME"] = str(state)
     os.environ.pop("GIP_DUAL_FAMILY", None)
     for path in (STATE, state, HOME / "venv", HOME / "worker.log", STOP, UNTIL, HALTED, PLAN,
+                 HOME / resume.PLAN, HOME / resume.OFF,
                  BROWSER_READY, HOME / ".ready", state / "reanchor.log", state / "probe_history.jsonl"):
         if path.is_symlink():
             raise SystemExit("拒绝访问链接文件 " + path.name)
@@ -676,12 +755,23 @@ def dispatch(action, args, control, original=False):
         if action in ("stop", "uninstall"):
             stop(active)
             if action == "uninstall":
+                resume.unregister(HOME)
                 vps_source.uninstall(BASE, HOME, clear_runtime)
             else:
                 clear_job(active)
                 print("已停止，数据保留。")
             return
         idle = lock(active)
+        if action == "_resume":
+            if idle and os.geteuid() != 0:
+                return restore(active, control)
+            return
+        if action == "autostart":
+            if args:
+                resume.configure(HOME, args == ["on"], idle=idle)
+            if not idle and not (HOME / resume.PLAN).is_file() and resume.enabled(HOME):
+                print("当前任务没有可用的恢复配置，请停止后重新启动任务以应用自启。")
+            return resume.describe(HOME)
         if action == "status":
             if idle:
                 ready = (HOME / ".ready").is_file() and PYTHON.is_file()
@@ -694,6 +784,8 @@ def dispatch(action, args, control, original=False):
                         reason = HALTED.read_text(encoding="utf-8", errors="replace").strip()
                         if reason and reason.isprintable():
                             print("停止原因", reason)
+                elif interrupted and resume.candidate(HOME):
+                    print("后台未运行。已有上次开机的恢复计划，等待定时器检查。可用 gip stop 取消。")
                 elif interrupted:
                     print("后台未运行。上次任务异常中断（可能是系统重启），请核对后手动启动。")
                 else:
@@ -707,6 +799,7 @@ def dispatch(action, args, control, original=False):
                 if not STOP.exists() and PLAN.is_file():
                     print(PLAN.read_text(encoding="utf-8"))
             print("浏览器已安装。" if BROWSER_READY.is_file() else "浏览器未安装。")
+            resume.describe(HOME)
             history.show_health(STATE, idle=idle)
             if os.path.lexists(HOME / ".uninstalling"):
                 print("上次卸载未完成，请继续执行 gip uninstall。")
@@ -723,7 +816,11 @@ def dispatch(action, args, control, original=False):
             with child_guard():
                 if action == "browser-uninstall":
                     return uninstall_browser()
-                return install(browser=browser)
+                install(browser=browser)
+                if "--gip" in args and not os.path.lexists(HOME / resume.OFF):
+                    resume.timer(HOME, "install", interactive=sys.stdout.isatty())
+                    resume.describe(HOME)
+                return
         if not (HOME / ".ready").is_file():
             raise SystemExit("安装未完成，请重新执行 bash vps.sh install")
         check_env()
@@ -777,15 +874,22 @@ def main(argv):
     elif action == "keywords":
         if len(args) > 1 or (args and not (len(args[0]) == 2 and args[0].isascii() and args[0].isalpha())):
             raise SystemExit("用法：gip keywords [US]")
+    elif action == "autostart":
+        if args not in ([], ["on"], ["off"]):
+            raise SystemExit("用法：gip autostart [on|off]")
     elif action not in ("start", "regions", "probe", "exits", "fingerprint", "run"):
-        if args or action not in ("stop", "uninstall", "browser-uninstall", "status", "logs", "history",
+        if args or action not in ("stop", "uninstall", "browser-uninstall", "status", "_resume", "logs", "history",
                                   "report", "quality"):
             raise SystemExit(HELP)
     # A menu action spawns its own manager. Never keep this lock or its private HOME in the menu.
     previous = dict(os.environ)
     control = os.open(BASE, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        if not lock(control):
+        # A status/menu call during the one-shot boot window must not lose the job.
+        if action == "_resume":
+            import fcntl
+            fcntl.flock(control, fcntl.LOCK_EX)
+        elif not lock(control):
             raise SystemExit("有其他管理命令正在执行，请稍后重试。")
         dispatch(action, args, control, original)
     finally:

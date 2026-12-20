@@ -51,6 +51,7 @@ install_google_ip() (
         echo '已存在同名 gip，未覆盖。请先检查 command -v gip。' >&2
         exit 1
     fi
+    echo '开机自启默认开启，仅恢复未停止的后台任务。登记 systemd 需要管理员权限，可在菜单 17 切换。'
     echo '1/3 检查 Git、Python、venv 和系统环境'
     if ! command -v git >/dev/null; then missing+=(git); fi
     if ! command -v python3 >/dev/null; then
@@ -82,7 +83,7 @@ install_google_ip() (
     fi
     if (( EUID == 0 )); then
         echo '2/3 下载并校验 root 管理入口'
-        local digest=04989d4ec3b01c922db23b15aef81f7c60224671d65bb13c120bfe6e10dbe49e work
+        local digest=70d38a0ea28b5d6aaef6568cd051e02e5a5f012d2f824c43359e59eff4fb9525 work
         work=$(mktemp -d /tmp/gip-install.XXXXXXXX)
         trap 'rm -f -- "$work/gip_root.py"; rmdir -- "$work"' EXIT
         /usr/bin/curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 \
