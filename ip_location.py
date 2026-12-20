@@ -1,7 +1,79 @@
 """按已核实的出口查询 IP 的近似位置，不保存响应或地址。"""
 
+import filecmp
+from functools import lru_cache
 from ipaddress import ip_address
 import json
+import os
+from pathlib import Path
+import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+_ZONE_ROOT = Path("/usr/share/zoneinfo")
+_LOCALTIME = Path("/etc/localtime")
+
+
+def valid_timezone(value) -> str | None:
+    """只接受本机时区库可加载的时区名，不接受任意路径或 POSIX 规则。"""
+    if not (isinstance(value, str) and 0 < len(value) <= 128
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*", value)):
+        return None
+    if value.split("/", 1)[0] in {"localtime", "posix", "posixrules", "right"}:
+        return None
+    try:
+        ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return None
+    return value
+
+
+def system_timezone() -> str | None:
+    """读取当前进程的时区来源。未能验证名字时不根据当前 UTC 偏移猜测。"""
+    if "TZ" in os.environ:
+        value = os.environ["TZ"].removeprefix(":")
+        if value in ("", "UTC0", "GMT0"):
+            return valid_timezone("Etc/UTC")
+        if value != str(_LOCALTIME):
+            if os.environ.get("TZDIR", str(_ZONE_ROOT)) != str(_ZONE_ROOT):
+                return None
+            return valid_timezone(value.removeprefix(str(_ZONE_ROOT) + "/"))
+    try:
+        target = _LOCALTIME.resolve(strict=True)
+        if target.is_relative_to(_ZONE_ROOT):
+            return valid_timezone(target.relative_to(_ZONE_ROOT).as_posix())
+        if target != _LOCALTIME or not target.is_file():
+            return None
+        # 某些系统复制了时区文件。仅在文件内容相同时采用 /etc/timezone 的名称。
+        name = valid_timezone(Path("/etc/timezone").read_text(encoding="ascii").strip())
+        if name and filecmp.cmp(target, _ZONE_ROOT / name, shallow=False):
+            return name
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+@lru_cache(maxsize=1)
+def _aliases():
+    # 精简系统可能仅保留编译后的时区文件。
+    links = {"UTC": "Etc/UTC", "UCT": "Etc/UTC", "US/Pacific": "America/Los_Angeles"}
+    try:
+        with (_ZONE_ROOT / "tzdata.zi").open(encoding="utf-8") as stream:
+            for line in stream:
+                parts = line.split()
+                if len(parts) >= 3 and parts[0] in ("L", "Link"):
+                    links[parts[2]] = parts[1]
+    except (OSError, UnicodeError):
+        pass
+    return links
+
+
+def timezone_match(a, b) -> bool | None:
+    """比较 IANA 名称及其别名，两地当前偏移相同不足以证明时区相同。"""
+    if not valid_timezone(a) or not valid_timezone(b):
+        return None
+    links = _aliases()
+    return links.get(a, a) == links.get(b, b)
 
 
 class LocationError(RuntimeError):
@@ -47,8 +119,12 @@ def lookup(transport, expected_ip: str) -> dict:
     country = data.get("country_code")
     if not (isinstance(country, str) and len(country) == 2 and country.isascii() and country.isalpha()):
         raise LocationError("IP 定位服务返回的国家代码无效。")
-    return {
+    point = {
         "lat": _coordinate(data.get("latitude"), 90),
         "lon": _coordinate(data.get("longitude"), 180),
         "gl": country.upper(),
     }
+    zone = data.get("timezone")
+    if isinstance(zone, dict) and (name := valid_timezone(zone.get("id"))):
+        point["timezone"] = name
+    return point

@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 BASE = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(BASE), *sys.path]):
+    import identity_state
     import reanchor
     import vps
     import vps_source
@@ -46,7 +47,7 @@ class EnhancedTest(unittest.TestCase):
     def test_default_and_manual_location(self):
         la = {"lat": 34.0522, "lon": -118.2437, "gl": "US"}
         for source, flags in [("ip", []), ("ip", ["--auto-location"]),
-                              ("manual", ["--lat", "34.0522", "--lon", "-118.2437"]),
+                              ("manual", ["--lat", "34.0522", "--lon", "-118.2437", "--gl", "US"]),
                               ("city", ["--region", "US-Los_Angeles"])]:
             with self.subTest(source=source), patch.object(sys, "argv", ["cli", "probe", *flags]), \
                     patch.object(reanchor, "make_logger"), patch.object(reanchor, "run_probe") as probe, \
@@ -61,7 +62,8 @@ class EnhancedTest(unittest.TestCase):
 
     def test_failed_ip_lookup_or_ambiguous_flags_never_start_actions(self):
         for args in ([], ["--auto-location", "--region", "US-Los_Angeles"],
-                     ["--lat", "nan", "--lon", "0"], ["--lon", "1"], ["--dry-run"]):
+                     ["--lat", "nan", "--lon", "0", "--gl", "US"], ["--lon", "1"], ["--dry-run"],
+                     ["--lat", "49.28", "--lon", "-123.12"]):
             with patch.object(sys, "argv", ["cli", "run", *args]), redirect_stderr(StringIO()), \
                     redirect_stdout(StringIO()), patch.object(reanchor, "run_session") as run, \
                     patch.object(reanchor, "public_ip", return_value="192.0.2.1") as exit_ip, \
@@ -77,10 +79,13 @@ class EnhancedTest(unittest.TestCase):
         args = ["cli", "run", "--region", "US-Los_Angeles", "--no-probe", "--no-maintain"]
         with patch.object(sys, "argv", args), patch.dict(os.environ, {"REANCHOR_MANAGED": "1"}), \
                 patch.object(reanchor, "public_ip", return_value="192.0.2.1"), \
+                patch.object(identity_state, "publish") as publish, \
                 patch.object(reanchor, "make_logger"), patch.object(reanchor, "run_session") as run, \
                 patch.object(reanchor.time, "sleep") as delay, patch.object(sys.stdout, "isatty", return_value=False):
             reanchor.main()
             run.assert_called_once()
+            region, opts, *_ = run.call_args.args
+            publish.assert_called_once_with(reanchor.STATE_DIR, region, opts.exit_id, opts.ip_version)
             delay.assert_not_called()
 
     def test_malformed_history_allows_future_streaks(self):
@@ -110,7 +115,7 @@ class SourceTest(unittest.TestCase):
         self.project = self.home / "google-ip"
         self.project.mkdir(mode=0o700)
         self.state = self.project / ".google-ip-vps"
-        for name in ("vps.sh", "vps_source.py", "vps_children.py", "vps_launcher.py", "vps_libs.py", "vps.py"):
+        for name in ("vps.sh", "vps_source.py", "vps_children.py", "vps_launcher.py", "vps_libs.py", "vps.py", "identity_state.py"):
             (self.project / name).write_bytes((BASE / name).read_bytes())
         self.env = dict(os.environ, HOME=str(self.home))
 

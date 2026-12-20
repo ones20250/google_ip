@@ -65,7 +65,19 @@ jobs:
           sudo -n /bin/bash -s -- --no-menu < "$RUNNER_TEMP/root-bootstrap"
           manager=$(sudo -n /usr/bin/python3 -I -B -c 'import json; print(json.load(open("/var/lib/google-ip/owner.json"))["command"])')
           [[ "$manager" == /usr/local/bin/gip || "$manager" == /usr/local/sbin/gip ]]
-          sudo -n "$manager" identity
+          # Live lookup on the disposable runner only. Missing evidence is distinct
+          # from a failed check, and a network outage cannot certify agreement.
+          rc=0
+          sudo -n "$manager" identity > "$RUNNER_TEMP/identity-result" || rc=$?
+          cat "$RUNNER_TEMP/identity-result"
+          grep -F '浏览器请求与页面 UA    一致' "$RUNNER_TEMP/identity-result"
+          grep -F 'HTTP UA 与配置    一致' "$RUNNER_TEMP/identity-result"
+          case "$rc" in
+            0) grep -F '本次已核对的项目一致' "$RUNNER_TEMP/identity-result" ;;
+            3) grep -F '存在差异' "$RUNNER_TEMP/identity-result" ;;
+            4) grep -F '无法确定的项目' "$RUNNER_TEMP/identity-result" ;;
+            *) exit 1 ;;
+          esac
           printf '4\n0\n' | sudo -n "$manager" menu
           sudo -n "$manager" status
           sudo -n "$manager" uninstall

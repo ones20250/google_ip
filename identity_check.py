@@ -1,9 +1,14 @@
-"""Local, read-only observations of this tool's HTTP client and a fresh Chromium."""
+"""Compare current egress, task settings and native client observations without rewriting them."""
 
+import argparse
 from contextlib import closing, contextmanager
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
+import locale
 import os
 from pathlib import Path
+import re
 import secrets
 import socketserver
 import sys
@@ -11,6 +16,10 @@ from threading import Thread
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import reanchor
+import identity_state
+import ip_location
+
+_IP = "https://api64.ipify.org/"
 
 try:
     from playwright.sync_api import sync_playwright
@@ -24,7 +33,8 @@ _OBSERVE = """async () => {
         permission = (await navigator.permissions.query({name:'geolocation'})).state;
     } catch {}
     return {
-        ua: navigator.userAgent, language: navigator.language, platform: navigator.platform,
+        ua: navigator.userAgent, language: navigator.language, languages: navigator.languages,
+        platform: navigator.platform,
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         webdriver: navigator.webdriver, permission,
         viewport: [innerWidth, innerHeight], screen: [screen.width, screen.height],
@@ -80,77 +90,257 @@ def _probe_page():
 def _http_identity(language):
     with _probe_page() as (url, observed):
         status, *_ = reanchor.Transport(trust_env=False).get(
-            url, headers={"Accept-Language": language}, allow_redirects=False)
+            url, headers={"Accept-Language": language} if language else {}, allow_redirects=False)
         if status != 200 or not observed.get("ua"):
             raise RuntimeError("missing local HTTP request")
         return observed
 
 
-def _browser_identity():
+def _browser_exit(page, expected):
+    # A local document on the fixed origin permits a same-origin fetch with no
+    # redirects, credentials, referrer, or remote HTML executing in the page.
+    try:
+        page.goto(_IP + "gip-local", wait_until="domcontentloaded", timeout=5000)
+        body = page.evaluate("""async () => {
+            const r = await fetch('/', {redirect:'error', credentials:'omit', cache:'no-store',
+                referrerPolicy:'no-referrer', signal:AbortSignal.timeout(8000)});
+            return r.status === 200 ? (await r.text()).slice(0, 65) : '';
+        }""")
+        if not isinstance(body, str) or len(body) > 64 or "%" in body:
+            return None
+        return ip_address(body.strip()) == ip_address(expected)
+    except Exception:
+        return None
+
+
+def _browser_identity(expected_ip=None):
     # The browser needs its normal locale, home and runtime, never proxy credentials.
     fields = {"PATH", "HOME", "LANG", "LANGUAGE", "TZ", "TZDIR", "TMPDIR", "LD_LIBRARY_PATH"}
     env = {k: v for k, v in os.environ.items() if k in fields or k.startswith(("LC_", "XDG_"))}
-    with _probe_page() as (url, observed), sync_playwright() as pw, closing(
-        pw.chromium.launch(headless=True, chromium_sandbox=True, env=env, args=[
+    options = {}
+    if expected_ip is None:
+        options["args"] = [
             "--no-proxy-server", "--disable-background-networking",
             "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-        ])
+        ]
+    with _probe_page() as (url, observed), sync_playwright() as pw, closing(
+        pw.chromium.launch(headless=True, chromium_sandbox=True, env=env, **options)
     ) as browser, closing(browser.new_context(service_workers="block")) as context:
-        def local_only(route):
-            if route.request.url == url and route.request.method == "GET":
+        def allowed_request(route):
+            request = route.request
+            if request.method != "GET":
+                route.abort()
+            elif request.url == url:
+                route.continue_()
+            elif expected_ip and request.url == _IP + "gip-local":
+                route.fulfill(status=200, content_type="text/html", body="<!doctype html>")
+            elif expected_ip and request.url == _IP and request.resource_type == "fetch":
                 route.continue_()
             else:
                 route.abort()
 
-        context.route("**/*", local_only)
+        context.route("**/*", allowed_request)
         page = context.new_page()
         response = page.goto(url, wait_until="domcontentloaded", timeout=8000)
         if not response or response.status != 200 or page.url != url or not observed.get("ua"):
             raise RuntimeError("missing local browser request")
-        return browser.version, observed, page.evaluate(_OBSERVE)
+        readings = page.evaluate(_OBSERVE)
+        if expected_ip:
+            readings["same_exit"] = _browser_exit(page, expected_ip)
+        return browser.version, observed, readings
 
 
 def _flag(value):
     return {True: "是", False: "否"}.get(value, "未知")
 
 
-def main() -> int:
-    print("本机身份检查  ·  仅使用回环地址，不访问外部网站，不保存结果")
-    print("\n1  普通 HTTP 客户端（洛杉矶语言配置示例）")
-    http_ok = False
+def preferred_language(header):
+    """Return the unique highest-weight specific language, or unknown."""
+    choices = {}
+    for item in header.split(","):
+        match = re.fullmatch(
+            r"\s*(\*|[a-z]{1,8}(?:-[a-z0-9]{1,8})*)\s*"
+            r"(?:;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?\s*", item, re.I | re.ASCII)
+        if not match:
+            return None
+        tag, quality = match.groups()
+        tag = tag.lower()
+        weight = float(quality or "1")
+        if tag in choices and choices[tag] != weight:
+            return None
+        choices[tag] = weight
+    top = max(choices.values())
+    winners = [tag for tag, weight in choices.items() if weight == top]
+    if not top or len(winners) != 1 or winners[0] == "*":
+        return None
+    return winners[0]
+
+
+def _system_locale():
+    raw = locale.setlocale(locale.LC_CTYPE)
+    if not re.fullmatch(r"[a-zA-Z0-9_@.\-]{1,80}", raw):
+        return "未知", ""
+    tag = raw.split(".")[0].split("@")[0].replace("_", "-")
     try:
-        language = reanchor.accept_language(reanchor.load_regions()["US-Los_Angeles"])
-        print("配置 UA       ", reanchor.HTTP_USER_AGENT)
-        print("配置语言      ", language)
+        return raw, reanchor.validate_language(tag)
+    except ValueError:
+        return raw, ""
+
+
+def _exit_region(family):
+    address = reanchor.public_ip(ip_version=family)
+    if address == "unknown":
+        print("未测通当前出口，未执行 IP 定位。")
+        return None, None
+    version = str(ip_address(address).version)
+    print("HTTP 出口      IPv" + version + "（地址已隐藏）")
+    try:
+        point = ip_location.lookup(reanchor.Transport(ip_version=version), address)
+    except ip_location.LocationError as error:
+        print("出口位置      ", error)
+        return address, None
+    return address, reanchor.region_from_point(point, reanchor.load_regions())
+
+
+_SOURCES = {"country": "国家语言预设", "preset": "同国城市预设",
+            "manual": "手动指定", "fallback": "通用英语，缺少当地依据"}
+
+
+def _language_country(tag):
+    parts = tag.split("-") if tag else []
+    if len(parts) > 1 and len(parts[-1]) == 2 and parts[-1].isalpha():
+        return parts[-1].upper()
+    return None
+
+
+class Checks:
+    def __init__(self):
+        self.unknown = []
+        self.different = []
+
+    def compare(self, name, result):
+        if result is None:
+            self.unknown.append(name)
+        elif not result:
+            self.different.append(name)
+        print(f"{name}    " + ("无法确定" if result is None else "一致" if result else "有差异"))
+
+    def finish(self):
+        if self.unknown:
+            print("无法确定的项目    " + "、".join(self.unknown))
+        if self.different:
+            print("存在差异    " + "、".join(self.different))
+            print("语言属于内容偏好，服务器也可能使用 UTC。差异本身不能证明定位错误。")
+            return 3
+        if self.unknown:
+            print("核对未完成，缺少可比较的数据。")
+            return 4
+        print("本次已核对的项目一致。")
+        return 0
+
+
+def main(argv=()) -> int:
+    parser = argparse.ArgumentParser(prog="gip identity", allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--offline", action="store_true")
+    mode.add_argument("--ipv4", action="store_const", dest="family", const="4")
+    mode.add_argument("--ipv6", action="store_const", dest="family", const="6")
+    args = parser.parse_args(argv)
+    checks = Checks()
+    active = os.environ.get("GIP_ACTIVE") == "1"
+    task = identity_state.read(reanchor.STATE_DIR) if active else None
+    address = region = None
+    system_tz = ip_location.system_timezone()
+    system_locale, local_tag = _system_locale()
+    print("1  当前运行环境与出口")
+    print("运行时区域设置", system_locale, "  系统时区", system_tz or "未知")
+    if args.offline:
+        print("离线自检，仅访问本机回环地址，未核对公网出口或实际地区。")
+    else:
+        print("查询 ipify、ipwho.is，不访问 Google，不显示完整 IP 或坐标。")
+        address, region = _exit_region(args.family)
+        if region:
+            print("出口国家 / 时区", region["gl"], "/", region["timezone"] or "未知")
+            print("出口语言参考  ", reanchor.accept_language(region), "·", _SOURCES[region["language_source"]])
+            checks.compare("出口与运行环境时区", ip_location.timezone_match(region["timezone"], system_tz))
+        else:
+            checks.compare("出口地区", None)
+
+    print("\n2  当前后台任务与普通 HTTP 客户端")
+    if task:
+        mode_name = {"ip": "按 IP 定位", "manual": "手动坐标", "preset": "预设城市"}[task["mode"]]
+        print("最近解析时间  ", task["observed"], mode_name, "IPv" + task["family"])
+        print("任务目标国家  ", task["country"])
+        language = task["language"]
+        source = task["source"]
+        if not args.offline:
+            same = hashlib.sha256(address.encode()).hexdigest()[:16] == task["exit_id"] if address else None
+            checks.compare("任务与本次 HTTP 出口", same)
+            if same is False:
+                print("任务可能绑定了其他线路，当前出口的定位结果不可代表该任务。")
+            checks.compare("任务国家与当前出口国家", task["country"] == region["gl"] if region else None)
+    else:
+        if active:
+            print("后台任务尚无可用的增强版摘要，不推断任务配置。")
+            checks.compare("后台任务", None)
+        else:
+            print("无运行中的后台任务。")
+        language = reanchor.accept_language(region) if region else local_tag
+        source = region["language_source"] if region else "local"
+    print("内容语言来源  ", _SOURCES.get(source, "当前运行时设置（仅本机自检）"))
+    if source == "fallback":
+        checks.compare("内容语言的地区依据", None)
+    target = task["country"] if task else region["gl"] if region else None
+    content_tag = preferred_language(language)
+    tag_country = _language_country(content_tag)
+    if tag_country and target:
+        checks.compare("内容语言标签地区与目标国家", tag_country == target)
+    try:
         actual = _http_identity(language)
-        http_ok = actual["ua"] == reanchor.HTTP_USER_AGENT and actual["language"] == language
-        print("实测 UA       ", actual["ua"])
-        print("实测语言      ", actual["language"])
-        print("与配置一致    ", _flag(http_ok))
+        print("配置 UA       ", reanchor.HTTP_USER_AGENT)
+        print("配置语言      ", language or "未指定")
+        print("本机实测 UA   ", actual["ua"])
+        print("本机实测语言  ", actual["language"] or "未发送")
+        checks.compare("HTTP UA 与配置", actual["ua"] == reanchor.HTTP_USER_AGENT)
+        checks.compare("HTTP 语言与配置", actual["language"] == language)
     except Exception:
         print("HTTP 实测未完成，请检查本机回环访问和依赖。")
-    print("此客户端直接发送 HTTP 请求，没有浏览器页面或设备传感器。")
+        return 1
 
-    print("\n2  原生 Chromium（新建的独立会话）")
+    print("\n3  原生 Chromium（独立会话，系统路由）")
     if sync_playwright is None:
         print("未安装 Playwright，浏览器检查未完成。")
-        return 1
+        checks.compare("浏览器", None)
+        return checks.finish()
     try:
-        version, headers, page = _browser_identity()
+        version, headers, page = _browser_identity(address)
         match = bool(page["ua"]) and headers["ua"] == page["ua"]
         permission = {"granted": "已授权", "denied": "已拒绝", "prompt": "尚未授权"}
         print("浏览器版本    ", version)
         print("HTTP UA       ", headers["ua"])
         print("页面 UA       ", page["ua"])
-        print("两项 UA 一致  ", _flag(match))
+        checks.compare("浏览器请求与页面 UA", match)
+        if not args.offline:
+            checks.compare("浏览器与 HTTP 出口", page.get("same_exit"))
+        primary = preferred_language(headers["language"])
+        page_tag = page["language"].lower()
         print("请求语言      ", headers["language"] or "未发送")
         print("页面语言      ", page["language"])
-        if not headers["language"]:
-            print("语言核对       请求未带 Accept-Language，页面语言来自浏览器设置，无法对照。")
-        else:
-            first = headers["language"].split(",")[0].split(";")[0].strip()
-            print("首选语言一致  ", _flag(first.lower() == page["language"].lower()))
+        print("语言列表      ", ", ".join(page.get("languages") or []) or "未知")
+        checks.compare("浏览器首选语言与页面语言", primary == page_tag if primary and page_tag else None)
+        if page.get("languages"):
+            checks.compare("浏览器语言列表首项与页面语言", page["languages"][0].lower() == page_tag)
+        if content_tag and source != "fallback":
+            checks.compare("内容首选语言与页面语言", content_tag == page_tag if page_tag else None)
         print("时区 / 平台   ", page["timezone"], "/", page["platform"])
+        checks.compare("运行环境与浏览器时区", ip_location.timezone_match(system_tz, page["timezone"]))
+        if region:
+            comparable = page.get("same_exit") is True
+            checks.compare("出口与浏览器时区", ip_location.timezone_match(region["timezone"], page["timezone"])
+                           if comparable else None)
+            browser_country = _language_country(page_tag)
+            checks.compare("页面语言标签地区与出口国家", browser_country == region["gl"]
+                           if comparable and browser_country else None)
         print("视口 / 屏幕   ", "%d×%d" % tuple(page["viewport"]), "/", "%d×%d" % tuple(page["screen"]))
         print("最大触控点数  ", page["touch"])
         print("无头模式       是   UA 含 HeadlessChrome 标志", _flag("HeadlessChrome" in page["ua"]))
@@ -160,9 +350,9 @@ def main() -> int:
     except Exception:
         print("浏览器检查未完成，请检查 Chromium 安装、系统库和沙箱。")
         return 1
-    print("合成检查       是。浏览器由程序启动，设备参数来自临时会话，无法证明真人操作或实际设备位置。")
-    return 0 if http_ok and match else 1
+    print("合成检查不会修改时区、UA、语言或定位权限，不能证明设备位置或真人操作。")
+    return checks.finish()
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

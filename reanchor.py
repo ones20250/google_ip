@@ -14,7 +14,7 @@ fingerprint 是第三方预设测试，结果仅描述测试请求。
   python3 reanchor.py run     --region US-Los_Angeles --dry-run   # 只打印计划
   python3 reanchor.py fingerprint                 # 向第三方测试外部预设
 
-  也可以不用城市、直接给经纬度（语言/国家没给时自动借最近城市的）：
+  也可以直接给经纬度和国家代码，语言可选：
   python3 reanchor.py run --lat 34.0522 --lon -118.2437 --gl US --hl en-US
 
   --ipv4 / --ipv6 仅约束 curl_cffi。可选 Chromium 使用系统路由，先复核出口。
@@ -161,8 +161,27 @@ class Transport:
 # --------------------------------------------------------------------------
 # 区域与词库
 # --------------------------------------------------------------------------
+# 仅用于没有本国城市预设的内容语言偏好，不作为出口或系统语言的实测证据。
+COUNTRY_LANGUAGE = {
+    "AR": "es-AR", "AT": "de-AT", "AZ": "az-AZ", "BE": "nl-BE", "BR": "pt-BR",
+    "CH": "de-CH", "CL": "es-CL", "CN": "zh-CN", "CO": "es-CO", "CZ": "cs-CZ",
+    "DK": "da-DK", "EE": "et-EE", "EG": "ar-EG", "FI": "fi-FI", "GR": "el-GR",
+    "HR": "hr-HR", "HU": "hu-HU", "IE": "en-IE", "IL": "he-IL", "IS": "is-IS",
+    "IT": "it-IT", "KE": "en-KE", "LT": "lt-LT", "LV": "lv-LV", "MX": "es-MX",
+    "NO": "nb-NO", "NZ": "en-NZ", "PE": "es-PE", "PK": "ur-PK", "PL": "pl-PL",
+    "PT": "pt-PT", "RO": "ro-RO", "RS": "sr-RS", "RU": "ru-RU", "SE": "sv-SE",
+    "SI": "sl-SI", "SK": "sk-SK", "UA": "uk-UA", "UY": "es-UY", "ZA": "en-ZA",
+}
+
+
 def load_regions():
     data = json.loads((BASE_DIR / "regions.json").read_text(encoding="utf-8"))
+    for region in data["regions"]:
+        # 上游部分预设引用邻近地区的标签（例如澳门的 zh-HK）。只保留其语言和文字。
+        parts = validate_language(region["hl"]).split("-")
+        if len(parts) > 1 and len(parts[-1]) == 2 and parts[-1].upper() != geo_code(region):
+            region["hl"] = "-".join([*parts[:-1], geo_code(region)])
+        region["language_source"] = "preset"
     return {r["code"]: r for r in data["regions"]}
 
 
@@ -175,28 +194,40 @@ def validate_language(hl: str) -> str:
 
 
 def build_custom_region(lat, lon, gl, hl, regions):
-    """未指定语言时优先借用同一国家的就近预设。"""
+    """国家来自已核对的出口或用户明确输入。坐标只用于在同一国家内选择语言。"""
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         raise ValueError("经纬度超出范围")
-    same_country = [r for r in regions.values() if gl and geo_code(r) == gl.upper()]
-    nearest = min(same_country or regions.values(),
-                  key=lambda r: (r["lat"] - lat) ** 2 + (r["lon"] - lon) ** 2)
-    gl = (gl or nearest["gl"]).upper()
-    hl = validate_language(nearest["hl"] if hl is None else hl)
+    if not isinstance(gl, str) or not re.fullmatch("[a-zA-Z]{2}", gl):
+        raise ValueError("手动坐标须用 --gl 指定两位国家代码，例如 --gl US")
+    gl = "GB" if gl.upper() == "UK" else gl.upper()
+    if hl is not None:
+        source = "manual"
+    else:
+        nearest = min((r for r in regions.values() if geo_code(r) == gl),
+                      key=lambda r: (r["lat"] - lat) ** 2 + (r["lon"] - lon) ** 2,
+                      default=None)
+        if nearest is not None:
+            hl, source = nearest["hl"], "preset"
+        elif gl in COUNTRY_LANGUAGE:
+            hl, source = COUNTRY_LANGUAGE[gl], "country"
+        else:
+            hl, source = "en", "fallback"
+    hl = validate_language(hl)
     country = "UK" if gl == "GB" else gl
     # 保留原有四位小数分组精度，日志和历史记录使用不含明文坐标的标识。
     point_id = hashlib.sha256(f"{lat:.4f},{lon:.4f}".encode()).hexdigest()[:16]
     return {"code": f"CUSTOM-{point_id}", "country": country, "city": "Custom",
-            "name": "自定义位置", "lat": lat, "lon": lon, "hl": hl, "gl": gl}
+            "name": "自定义位置", "lat": lat, "lon": lon, "hl": hl, "gl": gl,
+            "language_source": source}
 
 
 def accept_language(region):
     hl = validate_language(region["hl"])
-    preferred = hl if "-" in hl else validate_language(f"{hl}-{geo_code(region)}")
+    if "-" not in hl and region.get("language_source") not in ("manual", "fallback"):
+        hl = validate_language(f"{hl}-{geo_code(region)}")
     seen = set()
     values = []
-    for tag, quality in ((preferred, ""), (hl.split("-")[0], ";q=0.9"),
-                         ("en-US", ";q=0.6"), ("en", ";q=0.5")):
+    for tag, quality in ((hl, ""), (hl.split("-")[0], ";q=0.9"), ("en", ";q=0.5")):
         if tag.lower() not in seen:
             seen.add(tag.lower())
             values.append(tag + quality)
@@ -646,15 +677,20 @@ def run_session(region, args, log, ip):
     return True
 
 
+def region_from_point(point, regions):
+    """将已核实的 IP 定位结果转换为运行和诊断共用的地区配置。"""
+    region = build_custom_region(point["lat"], point["lon"], point["gl"], None, regions)
+    region.update(code="AUTO-" + region["gl"], location_source="ip", timezone=point.get("timezone"))
+    return region
+
+
 def region_from_exit(args, ip, regions):
     try:
         point = ip_location.lookup(Transport(args.bind, args.ip_version), ip)
     except ip_location.LocationError as error:
         print(f"{error} 请核对出口，或手动选择城市、经纬度。", file=sys.stderr)
         sys.exit(3)
-    region = build_custom_region(point["lat"], point["lon"], point["gl"], None, regions)
-    region.update(code="AUTO-" + point["gl"], location_source="ip")
-    return region
+    return region_from_point(point, regions)
 
 
 def main():
@@ -682,8 +718,8 @@ def main():
         p.add_argument("--region", default=None, help="如 US-Los_Angeles，与 --lat/--lon 二选一")
         p.add_argument("--lat", type=float, default=None, help="自定义纬度，如 34.0522（须与 --lon 成对）")
         p.add_argument("--lon", type=float, default=None, help="自定义经度，如 -118.2437（须与 --lat 成对）")
-        p.add_argument("--gl", default=None, help="自定义坐标的目标国家码，如 US（默认借最近城市的）")
-        p.add_argument("--hl", default=None, help="自定义坐标的语言，如 en-US（默认借最近城市的）")
+        p.add_argument("--gl", default=None, help="手动坐标须指定两位国家代码，如 US")
+        p.add_argument("--hl", default=None, help="手动坐标的内容语言，如 en-US，留空按本国预设选择")
         p.add_argument("--bind", default=None, help="绑定出口 IP 或网卡名（多 IP 机器用）")
         if name == "run":
             p.add_argument("--actions", type=int, default=0, help="本轮动作数，默认随机 5-8")
@@ -767,6 +803,9 @@ def main():
     if ip is None:
         ip = confirm_exit(args)
     if args.cmd == "run":
+        if os.environ.get("REANCHOR_MANAGED") == "1":
+            from identity_state import publish
+            publish(STATE_DIR, region, args.exit_id, args.ip_version)
         mode = decide_maintain(region, args, log)
         if mode == "skip":
             return

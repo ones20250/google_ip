@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    import ip_location
     from ip_location import LocationError, lookup
 
 
@@ -30,6 +31,19 @@ class LocationTest(unittest.TestCase):
     def test_only_requests_exit_once_and_returns_coordinates_and_country(self):
         self.assertEqual(self.query(), {"lat": 34.0522, "lon": -118.2437, "gl": "US"})
         self.transport.get.assert_called_once_with("https://ipwho.is/", allow_redirects=False)
+
+    def test_timezone_is_optional_and_checked_only_after_address_match(self):
+        zone = "America/Los_Angeles"
+        with patch.object(ip_location, "ZoneInfo") as validate:
+            with self.assertRaises(LocationError):
+                self.query(ip="192.0.2.25", timezone={"id": zone})
+            validate.assert_not_called()
+            result = self.query(timezone={"id": zone, "extra": "private"})
+            validate.assert_called_once_with(zone)
+            self.assertEqual(result, {"lat": 34.0522, "lon": -118.2437, "gl": "US", "timezone": zone})
+        for value in (None, [], zone, {}, {"id": "../etc/passwd"}, {"id": "Not/AZone"}):
+            with self.subTest(value=value):
+                self.assertEqual(self.query(timezone=value), {"lat": 34.0522, "lon": -118.2437, "gl": "US"})
 
     def test_ipv6_and_country_normalization(self):
         result = self.query("2001:db8::1", ip="2001:0DB8:0000:0000:0:0:0:1",

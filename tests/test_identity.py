@@ -16,7 +16,7 @@ URL = "http://127.0.0.1:8080/local"
 HEADERS = {"ua": "HeadlessChrome/129.0", "language": "en-US"}
 PAGE = {**HEADERS, "platform": "Linux", "timezone": "UTC", "viewport": [1280, 720],
         "screen": [1280, 720], "touch": 0, "webdriver": True, "activated": False,
-        "permission": "prompt"}
+        "permission": "prompt", "same_exit": True}
 
 
 class IdentityTest(unittest.TestCase):
@@ -66,49 +66,140 @@ class IdentityTest(unittest.TestCase):
         context.close.assert_called_once()
         browser.close.assert_called_once()
 
-    def report(self, browser, http=None, installed=True):
+    def report(self, browser, *, http=None, installed=True, task=None, point=None, argv=(), active=False):
         out = StringIO()
+        address = "192.0.2.8"
+        if point is None:
+            point = {"gl": "US", "lat": 34.05, "lon": -118.24, "timezone": "UTC"}
         if http is None:
-            http = {"ua": "Diagnostic", "language": "en-US"}
-        with patch.object(identity.reanchor, "HTTP_USER_AGENT", "Diagnostic", create=True), \
-                patch.object(identity.reanchor, "accept_language", return_value="en-US"), \
-                patch.object(identity, "_http_identity", side_effect=[http]), \
+            http = lambda language: {"ua": identity.reanchor.HTTP_USER_AGENT, "language": language}
+        else:
+            http = [http]
+        with patch.object(identity.reanchor, "public_ip", return_value=address) as public, \
+                patch.object(identity.ip_location, "lookup", side_effect=[point]) as geo, \
+                patch.object(identity.ip_location, "ZoneInfo"), \
+                patch.object(identity.ip_location, "system_timezone", return_value="UTC"), \
+                patch.object(identity, "_system_locale", return_value=("C.UTF-8", "")), \
+                patch.object(identity.identity_state, "read", return_value=task), \
+                patch.dict(os.environ, GIP_ACTIVE="1" if task or active else "0"), \
+                patch.object(identity, "_http_identity", side_effect=http), \
                 patch.object(identity, "_browser_identity", side_effect=[browser]) as inspect, \
                 patch.object(identity, "sync_playwright", True if installed else None), redirect_stdout(out):
-            status = identity.main()
+            status = identity.main(argv)
         self.output = out.getvalue()
-        self.assertEqual(inspect.called, installed)
+        self.assertNotIn(address, self.output)
+        self.assertNotIn("118.24", self.output)
+        if "--offline" in argv:
+            public.assert_not_called()
+            geo.assert_not_called()
+        else:
+            public.assert_called_once_with(ip_version="4" if "--ipv4" in argv else None)
+            self.assertEqual(geo.call_args.args[1], address)
+        if installed:
+            inspect.assert_called_once_with(None if "--offline" in argv else address)
+        else:
+            inspect.assert_not_called()
         return status
 
     def test_reports_browser_signals_and_header_mismatch(self):
-        self.assertEqual(self.report(("129.0", HEADERS, PAGE)), 0)
+        self.assertEqual(self.report(("129.0", HEADERS, PAGE)), 0, self.output)
         for text in ("navigator.webdriver", "合成检查", "尚未授权", "UTC", "Linux", "1280×720"):
             self.assertIn(text, self.output)
-        self.assertEqual(self.report(("129.0", HEADERS, dict(PAGE, ua="different"))), 1)
-        self.assertIn("两项 UA 一致   否", self.output)
-        self.assertEqual(self.report(("129.0", HEADERS, PAGE), http=HEADERS), 1)
+        self.assertEqual(self.report(("129.0", HEADERS, dict(PAGE, ua="different"))), 3)
+        self.assertIn("浏览器请求与页面 UA    有差异", self.output)
+        self.assertEqual(self.report(("129.0", HEADERS, PAGE), http=HEADERS), 3)
 
     def test_incomplete_results_do_not_expose_errors(self):
-        self.assertEqual(self.report(None, installed=False), 1)
+        self.assertEqual(self.report(None, installed=False), 4)
         self.assertIn("浏览器检查未完成", self.output)
-        self.assertIn("Diagnostic", self.output)
-        self.assertEqual(self.report(RuntimeError("private browser"), OSError("private path")), 1)
+        self.assertEqual(self.report(RuntimeError("private browser")), 1)
+        self.assertEqual(self.report(None, http=OSError("private path"), installed=False), 1)
         self.assertNotIn("private", self.output)
         self.assertIn("HTTP 实测未完成", self.output)
 
-    def test_browser_language_is_checked_separately_from_ua(self):
-        for value, label in (("en-us,en;q=0.9", "首选语言一致   是"),
-                             ("fr", "首选语言一致   否"), ("", "无法对照")):
-            self.assertEqual(self.report(("129.0", dict(HEADERS, language=value), PAGE)), 0)
-            self.assertIn(label, self.output)
+    def test_quality_weight_and_ambiguous_values(self):
+        for header, status in (("fr;q=0.2,en-US;q=1.0", 0), ("en-US;q=0,fr;q=1.0", 3),
+                               ("en-us,en;q=0.9", 0), ("fr", 3), ("", 4),
+                               ("*;q=1,en;q=0.5", 4), ("en-US,fr", 4), ("en-US;q=0", 4),
+                               ("en-US;q=1.5", 4), ("en-US;q=1.0000", 4)):
+            with self.subTest(header=header):
+                self.assertEqual(self.report(("129.0", dict(HEADERS, language=header), PAGE)), status)
+        self.assertEqual(self.report(("129.0", HEADERS, dict(PAGE, languages=["fr", "en-US"]))), 3)
+
+    def test_online_uses_actual_country_and_timezone_never_sample(self):
+        rome = {"lat": 41.9028, "lon": 12.4964, "gl": "IT", "timezone": "Europe/Rome"}
+        self.assertEqual(self.report(("129.0", HEADERS, PAGE), point=rome, argv=["--ipv4"]), 3)
+        self.assertIn("it-IT", self.output)
+        self.assertIn("Europe/Rome", self.output)
+        self.assertIn("出口与运行环境时区    有差异", self.output)
+        self.assertNotIn("洛杉矶", self.output)
+        self.assertNotIn("41.9028", self.output)
+        self.assertEqual(self.report(("129.0", HEADERS, dict(PAGE, same_exit=False))), 3)
+        self.assertIn("出口与浏览器时区    无法确定", self.output)
+
+    def test_failed_lookup_never_falls_back_to_a_city(self):
+        error = identity.ip_location.LocationError("出口地址不符")
+        self.assertEqual(self.report(("129.0", HEADERS, PAGE), point=error), 4)
+        self.assertIn("出口地址不符", self.output)
+        self.assertIn("配置语言       未指定", self.output)
+        with patch.object(identity.reanchor, "public_ip", return_value="unknown"), \
+                patch.object(identity.ip_location, "lookup") as lookup, redirect_stdout(StringIO()):
+            self.assertEqual(identity._exit_region(None), (None, None))
+            lookup.assert_not_called()
+
+    def test_offline_uses_no_network_and_no_fixed_region(self):
+        self.assertEqual(self.report(("129.0", HEADERS, PAGE), argv=["--offline"]), 0)
+        self.assertIn("离线自检", self.output)
+        self.assertIn("配置语言       未指定", self.output)
+
+    def test_running_task_changes_and_missing_snapshot(self):
+        task = {"mode": "manual", "family": "4", "observed": "2026-12-20T08:00:00+00:00",
+                "country": "CA", "language": "fr-CA,fr;q=0.9", "source": "manual", "exit_id": "0"*16}
+        self.assertEqual(self.report(("129.0", HEADERS, PAGE), task=task), 3)
+        self.assertIn("任务与本次 HTTP 出口    有差异", self.output)
+        self.assertIn("任务国家与当前出口国家    有差异", self.output)
+        self.assertIn("fr-CA", self.output)
+        self.assertNotIn(task["exit_id"], self.output)
+        self.assertEqual(self.report(("129.0", HEADERS, PAGE), active=True), 4)
+
+    def test_browser_egress_is_checked_without_following_redirects(self):
+        page = MagicMock()
+        for body, expected in (("192.0.2.1", True), ("192.0.2.2", False), ("%scope", None),
+                               ("invalid", None), ("x" * 100, None)):
+            page.evaluate.return_value = body
+            self.assertIs(identity._browser_exit(page, "192.0.2.1"), expected)
+            self.assertIn("redirect:'error'", page.evaluate.call_args.args[0])
+        page.evaluate.side_effect = RuntimeError("private")
+        self.assertIsNone(identity._browser_exit(page, "192.0.2.1"))
 
     @unittest.skipUnless(os.environ.get("REANCHOR_BROWSER_TEST") == "1", "optional Chromium fixture")
     def test_actual_http_and_chromium_report_only_on_loopback(self):
         out = StringIO()
         with patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:1",
                                     "ALL_PROXY": "http://127.0.0.1:1", "NO_PROXY": ""}), \
+                patch.object(identity.reanchor, "public_ip", side_effect=AssertionError), \
                 redirect_stdout(out):
-            self.assertEqual(identity.main(), 0, out.getvalue())
+            self.assertIn(identity.main(["--offline"]), (0, 3, 4), out.getvalue())
         self.assertIn(identity.reanchor.HTTP_USER_AGENT, out.getvalue())
-        self.assertIn("浏览器版本", out.getvalue())
-        self.assertIn("合成检查", out.getvalue())
+        self.assertIn("浏览器请求与页面 UA    一致", out.getvalue())
+        self.assertIn("HTTP 语言与配置    一致", out.getvalue())
+
+    @unittest.skipUnless(os.environ.get("REANCHOR_BROWSER_TEST") == "1", "optional Chromium fixture")
+    def test_real_chromium_online_flow_with_an_intercepted_egress_endpoint(self):
+        from playwright.sync_api import BrowserContext
+        original = BrowserContext.route
+        hits = []
+
+        def install_guard(context, pattern, guard):
+            def intercept(route):
+                if route.request.url == identity._IP:
+                    hits.append(route.request.method)
+                    route.fulfill(status=200, content_type="text/plain", body="192.0.2.8")
+                else:
+                    guard(route)
+            return original(context, pattern, intercept)
+
+        with patch.object(BrowserContext, "route", install_guard):
+            _, _, page = identity._browser_identity("192.0.2.8")
+        self.assertIs(page["same_exit"], True)
+        self.assertEqual(hits, ["GET"])

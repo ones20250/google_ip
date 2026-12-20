@@ -19,6 +19,7 @@ from typing import NamedTuple
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 from vps_children import child_guard
+from identity_state import NAME as IDENTITY_NAME
 import vps_launcher
 import vps_libs
 import vps_source
@@ -37,7 +38,9 @@ DEFAULT_INTERVAL = 20
 DEFAULT_JITTER = 180
 
 HELP = """gip                                     打开中文菜单
-gip identity                            本机检查 HTTP 和 Chromium 的实际 UA、语言和时区
+gip identity                            核对当前出口、后台目标和本机环境（联网）
+gip identity --offline                  仅在本机检查，不查询出口
+gip identity --ipv4 或 --ipv6           指定 HTTP 协议族，浏览器沿用系统路由
 bash vps.sh setup                       首次安装专用副本，卸载时核对并清除未改源码
 bash vps.sh install                     默认安装独立 Chromium，不启动任务
 bash vps.sh install --light             只安装轻量环境
@@ -252,6 +255,8 @@ def schedule(args, original=False):
             parser.error("--lon、--gl、--hl 需要同时指定 --lat")
     elif (opts.lon is None or not -90 <= opts.lat <= 90 or not -180 <= opts.lon <= 180):
         parser.error("请指定有效的 --lat 和 --lon")
+    elif not original and not opts.gl:
+        parser.error("手动坐标须用 --gl 指定国家代码")
     if opts.gl is not None and not (len(opts.gl) == 2 and opts.gl.isascii() and opts.gl.isalpha()):
         parser.error("--gl 需要两位国家代码")
     if not original and opts.hl is not None:
@@ -343,6 +348,7 @@ def launch(args, active, control, original=False):
         end = datetime.fromtimestamp(time.time() + seconds, timezone.utc).isoformat(timespec="seconds")
     mode = "上游原版，脚本内部等待 0–180 秒" if original else f"增强版，额外随机等待 0–{jitter} 秒"
     description = f"基础间隔 {interval} 分钟，{mode}"
+    (STATE / IDENTITY_NAME).unlink(missing_ok=True)
     STOP.unlink(missing_ok=True)
     HALTED.unlink(missing_ok=True)
     UNTIL.write_text(end, encoding="utf-8")
@@ -362,9 +368,13 @@ def launch(args, active, control, original=False):
                     os.write(writer, b"1")
                     os.close(writer)
 
-                supervise(options, deadline, active, original, interval_minutes=interval,
-                          jitter_seconds=jitter, on_start=notify_start,
-                          publish=lambda state: write_plan(f"{description}。{state}"))
+                try:
+                    supervise(options, deadline, active, original, interval_minutes=interval,
+                              jitter_seconds=jitter, on_start=notify_start,
+                              publish=lambda state: write_plan(f"{description}。{state}"))
+                finally:
+                    if not STATE.is_symlink():
+                        (STATE / IDENTITY_NAME).unlink(missing_ok=True)
             except BaseException:
                 import traceback
                 traceback.print_exc(file=errors)
@@ -455,7 +465,7 @@ def dispatch(action, args, control, original=False):
                     print(PLAN.read_text(encoding="utf-8"))
             print("浏览器已安装。" if BROWSER_READY.is_file() else "浏览器未安装。")
             return
-        if not idle:
+        if not idle and action != "identity":
             raise SystemExit("已有后台任务，先用 stop 停止。")
         if action != "install" and "--browser" in args and not BROWSER_READY.is_file():
             raise SystemExit("请先执行 bash vps.sh install --browser")
@@ -472,8 +482,9 @@ def dispatch(action, args, control, original=False):
             return launch(args, active, control, original)
         with child_guard():
             if action == "identity":
-                raise SystemExit(subprocess.call([PYTHON, "-I", "-B", BASE / "identity_check.py"],
-                                                 pass_fds=(active,)))
+                raise SystemExit(subprocess.call(
+                    [PYTHON, "-I", "-B", BASE / "identity_check.py", *args],
+                    env=dict(os.environ, GIP_ACTIVE="0" if idle else "1"), pass_fds=(active,)))
             raise SystemExit(subprocess.call(command([action, *args], original), pass_fds=(active,)))
 
 
@@ -495,8 +506,11 @@ def main(argv):
         if (set(args) - {"--browser", "--light", "--gip"} or len(args) != len(set(args))
                 or ("--browser" in args and "--light" in args)):
             raise SystemExit(HELP)
+    elif action == "identity":
+        if args not in ([], ["--offline"], ["--ipv4"], ["--ipv6"]):
+            raise SystemExit("用法：gip identity [--offline | --ipv4 | --ipv6]")
     elif action not in ("start", "regions", "probe", "exits", "fingerprint", "run"):
-        if args or action not in ("stop", "uninstall", "status", "logs", "history", "identity"):
+        if args or action not in ("stop", "uninstall", "status", "logs", "history"):
             raise SystemExit(HELP)
     # A menu action spawns its own manager. Never keep this lock or its private HOME in the menu.
     previous = dict(os.environ)

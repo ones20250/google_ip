@@ -31,13 +31,14 @@ class MenuTest(unittest.TestCase):
 
     def interact(self, *answers, ready=False, status=0):
         output = StringIO()
-        with redirect_stdout(output), patch("builtins.input", side_effect=answers), \
+        with redirect_stdout(output), patch("builtins.input", side_effect=answers) as prompt, \
                 patch.object(Path, "read_text", return_value=REGIONS), \
                 patch.object(Path, "is_file", return_value=ready), \
                 patch.object(vps_menu.subprocess, "run") as run:
             run.return_value.returncode = status
             vps_menu.menu(BASE)
         self.output = output.getvalue()
+        self.prompts = [item.args[0] for item in prompt.call_args_list]
         return run.call_args_list
 
     def test_entering_and_leaving_runs_nothing(self):
@@ -51,6 +52,11 @@ class MenuTest(unittest.TestCase):
             command("stop"), command("install", "--browser"), command("identity"),
         ])
 
+    def test_identity_discloses_network_and_offline_option_before_selection(self):
+        self.assertEqual(self.interact("0"), [])
+        for label in ("核对当前出口与运行环境（联网）", "ipify", "ipwho.is", "gip identity --offline"):
+            self.assertIn(label, self.output)
+
     def test_probe_by_number_or_code_without_browser(self):
         self.assertEqual(self.interact("2", "3", "99", "1", "2", "3", "us-los_angeles", "0"), [
             command("probe", "--region", "US-Los_Angeles"),
@@ -63,13 +69,23 @@ class MenuTest(unittest.TestCase):
         for warning in ("ipify", "ipwho.is", "城市级估计"):
             self.assertIn(warning, self.output)
 
-    def test_coordinates_must_be_finite_in_range_and_country_optional(self):
+    def test_coordinates_must_be_finite_in_range_and_country_required(self):
         actions = self.interact("2", "2", "oops", "nan", "-91", "34.0522", "inf", "181",
-                                "-118.2437", "12", "USA", "us", "2", "2", "-90", "180", "", "0")
+                                "-118.2437", "12", "USA", "us", "2", "2", "-90", "180", "", "au", "0")
         self.assertEqual(actions, [
             command("probe", "--lat", "34.0522", "--lon", "-118.2437", "--gl", "US"),
-            command("probe", "--lat", "-90.0", "--lon", "180.0"),
+            command("probe", "--lat", "-90.0", "--lon", "180.0", "--gl", "AU"),
         ])
+
+    def test_manual_country_does_not_default_across_borders_or_echo_coordinates(self):
+        coords = ("49.28", "-123.12")
+        self.assertEqual(self.interact("2", "2", *coords, "", "0", "0"), [])
+        self.assertEqual(self.interact("2", "2", *coords, "", "ＣＡ", "ca", "2", "1", "0", ready=True), [
+            command("probe", "--lat", coords[0], "--lon", coords[1], "--gl", "CA", "--browser"),
+        ])
+        self.assertIn("手动坐标（CA）", self.prompts[-2])
+        for coord in coords:
+            self.assertNotIn(coord, self.output + "".join(self.prompts))
 
     def test_start_defaults_to_continuous_lightweight_even_if_browser_ready(self):
         self.assertEqual(self.interact("3", "", "", "", "", "1", "0", ready=True), [

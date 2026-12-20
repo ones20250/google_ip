@@ -33,7 +33,7 @@ class VpsLinuxTest(unittest.TestCase):
         self.project = self.home / "project"
         self.project.mkdir()
         for filename in ("vps.sh", "vps.py", "vps_children.py", "vps_source.py", "vps_menu.py",
-                         "vps_launcher.py", "vps_libs.py"):
+                         "vps_launcher.py", "vps_libs.py", "identity_state.py"):
             shutil.copyfile(ROOT / filename, self.project / filename)
         (self.project / "regions.json").write_text('{"regions":[{"code":"JP-Tokyo"}]}')
         (self.project / "reanchor.py").write_text(WORKER)
@@ -62,6 +62,10 @@ class VpsLinuxTest(unittest.TestCase):
 
     def test_start_once_and_stop_worker(self):
         import fcntl
+        snapshot = self.data / "state/active-identity.json"
+        snapshot.write_text("stale")
+        (self.project / "identity_check.py").write_text(
+            'import os, sys\nprint(os.environ["GIP_ACTIVE"], sys.argv[1])\n')
 
         start = ("start", "7", "--region", "JP-Tokyo", "--ipv4")
         calls = self.project / "calls.jsonl"
@@ -74,11 +78,17 @@ class VpsLinuxTest(unittest.TestCase):
                 time.sleep(0.05)
             end = (self.data / "until").read_text()
             self.assertIn(end, self.cli("status"))
+            self.assertFalse(snapshot.exists())
+            snapshot.write_text("temporary")
+            self.assertEqual(self.cli("identity", "--offline").strip(), "1 --offline")
             self.cli(*start, success=False)
             self.assertIn("offline worker ready", self.cli("logs"))
         finally:
             self.cli("stop")
         self.assertNotIn(end, self.cli("status"))
+        self.assertFalse(snapshot.exists())
+        self.assertEqual(self.cli("identity", "--ipv6").strip(), "0 --ipv6")
+        self.cli("identity", "--offline", "--ipv4", success=False)
         # The worker holds a shared lock until it exits. An orphan would block this.
         with calls.open() as stream:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)

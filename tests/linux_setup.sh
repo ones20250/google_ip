@@ -18,7 +18,13 @@ bash --noprofile --norc -c 'gip status'
 printf '4\n0\n' | script -qec gip /dev/null | tee "$work/menu"
 grep -F 'Google IP 地区检查' "$work/menu"
 grep -F '已安装，后台未运行' "$work/menu"
-gip identity
+rc=0
+gip identity --offline > "$work/offline" || rc=$?
+cat "$work/offline"
+[[ "$rc" == 0 || "$rc" == 3 || "$rc" == 4 ]]
+grep -F '离线自检' "$work/offline"
+grep -F '浏览器请求与页面 UA    一致' "$work/offline"
+grep -F 'HTTP UA 与配置    一致' "$work/offline"
 gip upstream regions > "$work/regions"
 cd "$HOME/google-ip"
 grep -F 'US-Los_Angeles' "$work/regions"

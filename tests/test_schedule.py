@@ -16,7 +16,7 @@ spec.loader.exec_module(vps)
 class ScheduleTest(unittest.TestCase):
     def test_scheduler_settings_never_reach_the_worker(self):
         for options in (["--region", "US-Los_Angeles", "--ipv4"],
-                        ["--lat", "34.0522", "--lon", "-118.2437", "--ip-version", "6"]):
+                        ["--lat", "34.0522", "--lon", "-118.2437", "--gl", "US", "--ip-version", "6"]):
             self.assertEqual(vps.schedule(["7", *options]), (7, options, 20, 180))
             self.assertEqual(vps.schedule([*options, "--interval-minutes=28", "--jitter-seconds", "0"]),
                              (None, options, 28, 0))
@@ -28,6 +28,7 @@ class ScheduleTest(unittest.TestCase):
     def test_invalid_settings_are_rejected_before_start(self):
         for args in (["0"], ["7", "--region", "not-a-region"], ["--interval-minutes", "0"],
                      ["2", "--lat", "35"], ["3", "--lat", "95", "--lon", "11"],
+                     ["--lat", "49.28", "--lon", "-123.12"],
                      ["--ipv4", "--ipv6"], ["--interval-minutes", "1441"], ["--jitter-seconds", "-1"],
                      ["--jitter-seconds", "3601"], ["--jitter-seconds", "2.3"], ["9" * 99]):
             with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):

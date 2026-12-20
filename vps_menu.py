@@ -14,8 +14,10 @@ Google IP 地区检查
   1  查询公网出口（联网）    2  单次探测       3  启动后台运行
   4  查看运行状态            5  运行日志       6  探测历史
   7  停止运行并保留数据      8  安装或修复 Chromium
-  9  卸载                   10  本机检查 UA 和客户端信息
-  0  退出菜单（后台继续运行）"""
+  9  卸载                   10  核对当前出口与运行环境（联网）
+  0  退出菜单（后台继续运行）
+
+选项 10 会查询 ipify 和 ipwho.is。仅检查本机请在终端输入 gip identity --offline。"""
 
 _COMMANDS = {
     "1": ["exits"], "4": ["status"], "5": ["logs"], "6": ["history"],
@@ -78,14 +80,13 @@ def _target(base: Path) -> tuple[str, list[str]] | None:
     if lon is None:
         return None
     while True:
-        gl = input("两位国家代码（如 US，回车按最近城市）> ").strip()
-        if not gl or (len(gl) == 2 and gl.isascii() and gl.isalpha()):
-            break
-        print("请输入两个英文字母或留空。")
-    args = ["--lat", lat, "--lon", lon]
-    if gl:
-        args.extend(["--gl", gl.upper()])
-    return f"坐标 {lat}, {lon}", args
+        gl = input("目标国家或地区代码（必填，如 US，0 返回）> ").strip()
+        if gl == "0":
+            return None
+        if len(gl) == 2 and gl.isascii() and gl.isalpha():
+            gl = gl.upper()
+            return f"手动坐标（{gl}）", ["--lat", lat, "--lon", lon, "--gl", gl]
+        print("请明确填写两位英文字母，不能根据附近城市推断国家或地区。")
 
 
 def _number(prompt: str, low: int, high: int, default: int | None) -> int | None:
@@ -193,7 +194,9 @@ def menu(base: Path) -> None:
                 print("请输入菜单中的数字。")
                 continue
             result = subprocess.run(["bash", str(base / "vps.sh"), *args], check=False)
-            if result.returncode:
+            if choice == "10" and result.returncode in (3, 4):
+                print("请参考上方核对结果，检查不会更改系统或后台任务。")
+            elif result.returncode:
                 print(f"命令退出码 {result.returncode}，请查看上方提示。")
             elif choice == "9":
                 if os.environ.get("GIP_ROOT_MENU") == "1":
