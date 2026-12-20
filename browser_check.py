@@ -79,6 +79,9 @@ class _Check:
         if (page.locator('form[action*="consent.google."], iframe[src*="consent.google."]').count()
                 or page.get_by_text(_CONSENT).first.is_visible()):
             raise _Stop("consent")
+        # A response callback can run while Playwright is reading the page.
+        if self.limited:
+            raise _Stop("blocked")
         path = urlsplit(target).path
         if (url.scheme != "https" or url.netloc != "www.google.com"
                 or not (url.path == path or url.path.startswith(path + "/"))):
@@ -114,11 +117,14 @@ class _Check:
     def locate(self, context, result, position):
         self.visit(_MAPS)
         button = self.page.get_by_role("button", name=_LOCATION)
-        if not self.visible(button.first, _MAPS) or button.count() != 1 or not button.is_enabled():
+        ready = self.visible(button.first, _MAPS) and button.count() == 1 and button.is_enabled()
+        self.guard(_MAPS)
+        if not ready:
             result["location"] = "unavailable"
             return
         # Set only the selected city point and only after recording Search evidence.
         context.set_geolocation({"latitude": position[0], "longitude": position[1], "accuracy": 5000})
+        self.guard(_MAPS)
         context.grant_permissions(["geolocation"], origin=_GOOGLE)
         result["permission"] = "granted"
         self.guard(_MAPS)

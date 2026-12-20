@@ -1,5 +1,6 @@
 """Interactive front end. Each action acquires its own lock through vps.sh."""
 
+from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import math
@@ -9,9 +10,9 @@ import subprocess
 
 _MENU = """
 Google IP 地区检查
-  1  查询公网出口（联网）    2  单次探测       3  限时试跑
+  1  查询公网出口（联网）    2  单次探测       3  启动后台运行
   4  查看运行状态            5  运行日志       6  探测历史
-  7  停止试跑并保留数据      8  下载并安装浏览器
+  7  停止运行并保留数据      8  下载并安装浏览器
   9  卸载                    0  退出菜单（后台继续运行）"""
 
 _COMMANDS = {
@@ -85,23 +86,58 @@ def _target(base: Path) -> tuple[str, list[str]] | None:
     return f"坐标 {lat}, {lon}", args
 
 
-def _check_args(base: Path, trial: bool) -> list[str] | None:
+def _number(prompt: str, low: int, high: int, default: int | None) -> int | None:
+    while True:
+        raw = input(prompt).strip()
+        if not raw:
+            return default
+        if len(raw) <= len(str(high)) and raw.isascii() and raw.isdecimal():
+            value = int(raw)
+            if low <= value <= high and (value or raw == "0"):
+                return value
+        print(f"请输入 {low} 到 {high} 之间的整数。")
+
+
+def _start_args() -> tuple[str, list[str]] | None:
+    limit = (datetime.max.date() - datetime.now(timezone.utc).date()).days
+    days = _number("运行天数（回车持续运行，0 返回）> ", 0, limit, None)
+    if days == 0:
+        return None
+    args = ["start"]
+    action = "后台持续运行"
+    if days is not None:
+        args.append(str(days))
+        action = f"后台运行 {days} 天"
+    print("1 推荐（每 20 分钟再随机延迟 0–180 秒）   2 自定义   0 返回")
+    while True:
+        choice = input("运行间隔（回车使用推荐值）> ").strip() or "1"
+        if choice == "0":
+            return None
+        if choice == "1":
+            return action, args
+        if choice == "2":
+            break
+        print("请输入 0、1 或 2。")
+    interval = _number("基础间隔（1–1440 分钟，默认 20）> ", 1, 1440, 20)
+    jitter = _number("额外随机延迟上限（0–3600 秒，默认 180，0 关闭）> ", 0, 3600, 180)
+    args.extend(["--interval-minutes", str(interval), "--jitter-seconds", str(jitter)])
+    delay = f"再随机延迟 0–{jitter} 秒" if jitter else "关闭随机延迟"
+    print(f"每轮从开始计时，基础间隔 {interval} 分钟，{delay}。")
+    return action, args
+
+
+def _check_args(base: Path, background: bool) -> list[str] | None:
     target = _target(base)
     if not target:
         return None
     region, options = target
     args = ["probe"]
     action = "单次探测"
-    if trial:
-        while True:
-            days = input("试跑天数，回车默认 7 天，0 返回 > ").strip() or "7"
-            if days == "0":
-                return None
-            if days.isascii() and days.isdecimal() and days.strip("0"):
-                break
-            print("请填写正整数天数。")
-        args = ["start", days]
-        action = f"后台试跑 {days} 天"
+    if background:
+        schedule = _start_args()
+        if not schedule:
+            return None
+        action, args = schedule
     args.extend(options)
 
     mode = "1"
@@ -121,9 +157,9 @@ def _check_args(base: Path, trial: bool) -> list[str] | None:
     if mode == "3":
         args.append("--allow-location")
         print("浏览器会模拟选定坐标并将其提供给 Google 地图，不读取设备实际位置。请勿使用家庭住址。")
-    if trial or mode != "1":
-        if trial:
-            print("试跑中的地图请求可能向 Google 发送目标区域坐标。")
+    if background or mode != "1":
+        if background:
+            print("运行期间地图请求可能向 Google 发送目标区域坐标。")
         print("自动搜索可能触发验证码或限流，也可能影响同一出口的其他用户。")
         if input(f"{region} {action}，确认有权运行请输入 1，其他键取消 > ").strip() != "1":
             return None
@@ -138,15 +174,13 @@ def menu(base: Path) -> None:
             if choice == "0":
                 return
             if choice in ("2", "3"):
-                args = _check_args(base, trial=choice == "3")
+                args = _check_args(base, background=choice == "3")
                 if not args:
                     continue
             elif choice == "9":
-                print("卸载将停止试跑并删除环境、Cookie、日志和历史。请先备份所需数据。")
+                print("卸载将停止运行并删除环境、Cookie、日志和历史。请先备份所需数据。")
                 print("一键安装且未改动的源码也将清理，手动安装的源码保留。")
-                if input("确认卸载请输入 1，其他键取消 > ").strip() != "1":
-                    continue
-                if input("此操作无法撤销。再次确认请输入 9 > ").strip() != "9":
+                if input("此操作无法撤销。确认卸载请输入 9，其他键取消 > ").strip() != "9":
                     continue
                 args = ["uninstall"]
             elif choice in _COMMANDS:

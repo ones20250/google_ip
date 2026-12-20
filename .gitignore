@@ -2,3 +2,17 @@
 state*/
 __pycache__/
 /.google-ip-vps/
+.ip-reanchor/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+cookies*.json
+probe_history*.jsonl
+maintain_state.json
+ip-reanchor-export*.json
+*.tar.gz

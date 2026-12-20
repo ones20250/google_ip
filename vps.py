@@ -1,17 +1,20 @@
-"""Manage a bounded Linux VPS trial without installing a service or editing cron."""
+"""Manage Linux background jobs without installing a service or editing cron."""
 
 import argparse
 import ipaddress
 import json
 import os
+import random
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
@@ -27,7 +30,9 @@ STOP = HOME / "stop"
 UNTIL = HOME / "until"
 HALTED = HOME / "halted"
 BROWSER_READY = HOME / ".browser-ready"
-INTERVAL = 20 * 60
+PLAN = HOME / "schedule.txt"
+DEFAULT_INTERVAL = 20
+DEFAULT_JITTER = 180
 
 HELP = """~/google-ip/vps.sh                      打开中文菜单
 bash vps.sh setup                       首次安装专用副本，卸载时核对并清除未改源码
@@ -36,7 +41,10 @@ bash vps.sh install --browser           加装独立 Chromium 及离线启动检
 bash vps.sh exits                       查看 IPv4、IPv6 和默认出口
 bash vps.sh regions                     查看地区列表
 bash vps.sh probe                       按 IP 出口定位并探测一次
-bash vps.sh start 7                     按出口定位，后台试跑 7 天
+bash vps.sh start                       立即启动，持续运行至停止
+bash vps.sh start 7                     运行 7 天后自动停止
+bash vps.sh start --interval-minutes 30 --jitter-seconds 90
+                                        每隔 30 分钟再随机延迟 0–90 秒
 bash vps.sh probe --region US-Los_Angeles  按洛杉矶预设探测
 bash vps.sh probe --lat 34.0522 --lon -118.2437 --gl US  手动设置经纬度
 bash vps.sh upstream regions            调用上游原脚本，使用独立数据目录
@@ -44,7 +52,8 @@ bash vps.sh status                      查看状态与计划结束时间
 bash vps.sh logs                        查看运行日志和错误
 bash vps.sh history                     查看最近的探测记录
 bash vps.sh stop                        停止后台任务，保留数据
-bash vps.sh uninstall                   停止并删除本副本的环境和全部试跑数据
+bash vps.sh uninstall                   停止并清除运行环境和数据
+默认从每轮开始计时，间隔 20 分钟并额外等待 0–180 秒。设 --jitter-seconds 0 关闭随机等待。
 probe、run、start 可加 --expect-ip 地址、--browser 和 --allow-location。
 浏览器仅用系统路由，不能配合 --bind。定位需显式开启，每次临时授权。
 """
@@ -104,20 +113,27 @@ def clear_runtime():
     if not os.access(BASE, os.W_OK):
         raise SystemExit("源码目录不可写，无法卸载。请检查权限后重试。")
     identity = HOME.stat()
-    # If cleanup fails, retain the ownership marker so the user can retry.
+    # Keep ownership and checkout verification data until all other removal succeeds.
+    checkout = HOME / "checkout.json"
+    manifest = checkout.read_bytes() if checkout.is_file() and not checkout.is_symlink() else None
     for item in HOME.iterdir():
-        if item != OWNER:
+        if item not in (OWNER, checkout):
             if not item.is_symlink() and item.is_dir():
                 shutil.rmtree(item)
             else:
                 item.unlink()
-    OWNER.unlink()
     try:
+        checkout.unlink(missing_ok=True)
+        OWNER.unlink()
         HOME.rmdir()
     except OSError:
         if not HOME.is_symlink() and HOME.exists() and os.path.samestat(identity, HOME.stat()):
-            with OWNER.open("x", encoding="ascii") as marker:
-                marker.write(MARKER)
+            if not os.path.lexists(OWNER):
+                with OWNER.open("x", encoding="ascii") as marker:
+                    marker.write(MARKER)
+            if manifest is not None and not os.path.lexists(checkout):
+                with checkout.open("xb") as saved:
+                    saved.write(manifest)
         raise
     if os.path.lexists(HOME):
         raise SystemExit("卸载检查失败，运行目录仍存在。")
@@ -163,9 +179,24 @@ def install(browser=False):
     print("安装完成，尚未启动。执行 bash vps.sh regions 查看地区。")
 
 
+class Schedule(NamedTuple):
+    days: int | None
+    options: list[str]
+    interval_minutes: int
+    jitter_seconds: int
+
+
 def schedule(args, original=False):
-    parser = argparse.ArgumentParser(prog="bash vps.sh start", allow_abbrev=False)
-    parser.add_argument("days", type=int, help="试跑天数")
+    # Only worker arguments may be forwarded, including the original spelling of addresses.
+    timing = argparse.ArgumentParser(prog="bash vps.sh start", add_help=False, allow_abbrev=False)
+    timing.add_argument("--interval-minutes", type=int, default=DEFAULT_INTERVAL,
+                        help="基础间隔，1–1440 分钟，默认 20")
+    if not original:
+        timing.add_argument("--jitter-seconds", type=int, default=DEFAULT_JITTER,
+                            help="每轮额外随机等待上限，0–3600 秒，默认 180")
+    clock, args = timing.parse_known_args(args)
+    parser = argparse.ArgumentParser(prog="bash vps.sh start", parents=[timing], allow_abbrev=False)
+    parser.add_argument("days", nargs="?", type=int, help="运行天数，省略则持续运行")
     target = parser.add_mutually_exclusive_group(required=original)
     target.add_argument("--region")
     target.add_argument("--lat", type=float)
@@ -192,8 +223,16 @@ def schedule(args, original=False):
     family = "4" if opts.ipv4 else "6" if opts.ipv6 else opts.ip_version
     if opts.expect_ip and family and str(opts.expect_ip.version) != family:
         parser.error("--expect-ip 与指定协议族不一致")
-    if opts.days <= 0:
-        parser.error("天数须为正整数")
+    if not 1 <= clock.interval_minutes <= 1440:
+        parser.error("基础间隔须为 1–1440 分钟")
+    jitter = 0 if original else clock.jitter_seconds
+    if not 0 <= jitter <= 3600:
+        parser.error("随机延迟上限须为 0–3600 秒")
+    if opts.days is not None:
+        limit = (datetime.max.date() - datetime.now(timezone.utc).date()).days
+        if not 1 <= opts.days <= limit or not args[0].isascii() or not args[0].isdecimal():
+            parser.error("运行天数须为有效正整数，并且放在定位参数前。省略天数可持续运行。")
+        args = args[1:]
     if opts.region is not None:
         regions = json.loads((BASE / "regions.json").read_text(encoding="utf-8"))
         if opts.region not in {r["code"] for r in regions["regions"]}:
@@ -207,9 +246,7 @@ def schedule(args, original=False):
         parser.error("请指定有效的 --lat 和 --lon")
     if opts.gl is not None and not (len(opts.gl) == 2 and opts.gl.isascii() and opts.gl.isalpha()):
         parser.error("--gl 需要两位国家代码")
-    if not args[0].isdecimal():
-        parser.error("请将试跑天数放在 start 之后、地区选项之前")
-    return opts.days, args[1:]
+    return Schedule(opts.days, args, clock.interval_minutes, jitter)
 
 
 def command(args, original=False):
@@ -217,12 +254,29 @@ def command(args, original=False):
     return [PYTHON, "-I", "-B", BASE / script, *args]
 
 
-def supervise(args, deadline, active, original=False):
+def next_slot(started, finished, interval_minutes, jitter_seconds):
+    """Use one nonnegative offset per round. A slow job never triggers catch-up jobs."""
+    extra = random.randint(0, jitter_seconds) if jitter_seconds else 0
+    interval = interval_minutes * 60 + extra
+    slot = started + interval
+    if slot <= finished:
+        slot += (1 + int((finished - slot) // interval)) * interval
+    return slot, extra
+
+
+def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAULT_INTERVAL,
+              jitter_seconds=DEFAULT_JITTER, publish=None, on_start=None):
     # Only the supervisor signals its own child. Never kill a PID read from disk.
+    env = dict(os.environ, REANCHOR_MANAGED="1")
     while time.monotonic() < deadline and not STOP.exists():
+        if publish:
+            publish("本轮执行中")
         started = time.monotonic()
         with child_guard(), subprocess.Popen(command(["run", *args], original), pass_fds=(active,),
-                                             stdout=subprocess.DEVNULL) as job:
+                                             stdout=subprocess.DEVNULL, env=env) as job:
+            if on_start:
+                on_start()
+                on_start = None
             while job.poll() is None:
                 if STOP.exists() or time.monotonic() >= deadline:
                     job.terminate()
@@ -234,44 +288,82 @@ def supervise(args, deadline, active, original=False):
                     return
                 time.sleep(1)
             if job.returncode:
-                print(f"{datetime.now(timezone.utc).isoformat()} 运行退出码 {job.returncode}",
+                print(f"{datetime.now(timezone.utc).isoformat()} 运行退出码 {job.returncode}，已停止",
                       file=sys.stderr, flush=True)
-                if job.returncode == 3:
-                    HALTED.touch()
-                    return
-        # Keep the upstream cron cadence. Missed slots never accumulate.
-        next_run = started + INTERVAL
-        while next_run <= time.monotonic():
-            next_run += INTERVAL
-        while time.monotonic() < min(next_run, deadline) and not STOP.exists():
-            time.sleep(1)
+                HALTED.touch()
+                return
+        finished = time.monotonic()
+        next_run, extra = next_slot(started, finished, interval_minutes, jitter_seconds)
+        if publish:
+            if next_run >= deadline:
+                publish("已完成最后一轮，等待计划结束")
+            else:
+                next_utc = datetime.fromtimestamp(time.time() + next_run - finished, timezone.utc)
+                publish(f"下次启动 {next_utc.isoformat(timespec='seconds')}，本次额外等待 {extra} 秒")
+        wake_at = min(next_run, deadline)
+        while not STOP.exists():
+            remaining = wake_at - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(1, remaining))
+
+
+def write_plan(text):
+    # Readers see the complete previous status or the complete new status.
+    fd, name = tempfile.mkstemp(dir=HOME)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(name, PLAN)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def launch(args, active, control, original=False):
-    days, options = schedule(args, original)
-    seconds = days * 86400
-    deadline = time.monotonic() + seconds
-    end = datetime.fromtimestamp(time.time() + seconds, timezone.utc).isoformat(timespec="seconds")
+    days, options, interval, jitter = schedule(args, original)
+    deadline = float("inf")
+    end = "持续运行"
+    if days is not None:
+        seconds = days * 86400
+        deadline = time.monotonic() + seconds
+        end = datetime.fromtimestamp(time.time() + seconds, timezone.utc).isoformat(timespec="seconds")
+    mode = "上游原版，脚本内部等待 0–180 秒" if original else f"增强版，额外随机等待 0–{jitter} 秒"
+    description = f"基础间隔 {interval} 分钟，{mode}"
     STOP.unlink(missing_ok=True)
     HALTED.unlink(missing_ok=True)
-    UNTIL.write_text(end, encoding="ascii")
+    UNTIL.write_text(end, encoding="utf-8")
     with open(os.devnull, "r+") as null, (HOME / "worker.log").open("a") as errors:
+        reader, writer = os.pipe()
         pid = os.fork()
         if pid == 0:
             try:
+                os.close(reader)
                 os.close(control)
                 os.setsid()
                 os.dup2(null.fileno(), 0)
                 os.dup2(null.fileno(), 1)
                 os.dup2(errors.fileno(), 2)
-                supervise(options, deadline, active, original)
+
+                def notify_start():
+                    os.write(writer, b"1")
+                    os.close(writer)
+
+                supervise(options, deadline, active, original, interval_minutes=interval,
+                          jitter_seconds=jitter, on_start=notify_start,
+                          publish=lambda state: write_plan(f"{description}。{state}"))
             except BaseException:
                 import traceback
                 traceback.print_exc(file=errors)
                 errors.flush()
+                HALTED.touch()
                 os._exit(1)
             os._exit(0)
-    print(f"已启动后台试跑，计划结束时间 {end}。用 bash vps.sh status 查看。")
+        os.close(writer)
+        with os.fdopen(reader, "rb") as ready:
+            if ready.read(1) != b"1":
+                os.waitpid(pid, 0)
+                raise SystemExit("未能启动后台任务，请用 logs 查看原因。")
+    print(f"已启动。{end if days is None else '计划结束时间 ' + end}。{description}。")
 
 
 def stop(active):
@@ -306,7 +398,7 @@ def dispatch(action, args, control, original=False):
         (HOME / "checkout.json").write_text(json.dumps(checkout), encoding="utf-8")
     state = HOME / "upstream" if original else STATE
     os.environ["REANCHOR_HOME"] = str(state)
-    for path in (STATE, state, HOME / "venv", HOME / "worker.log", STOP, UNTIL, HALTED,
+    for path in (STATE, state, HOME / "venv", HOME / "worker.log", STOP, UNTIL, HALTED, PLAN,
                  BROWSER_READY, HOME / ".ready", state / "reanchor.log", state / "probe_history.jsonl"):
         if path.is_symlink():
             raise SystemExit("拒绝访问链接文件 " + path.name)
@@ -338,7 +430,10 @@ def dispatch(action, args, control, original=False):
                 else:
                     print("已安装，后台未运行。" if ready else "安装未完成。")
             else:
-                print("后台运行中，计划结束时间", UNTIL.read_text(encoding="ascii"))
+                end = UNTIL.read_text(encoding="utf-8") if UNTIL.is_file() else ""
+                print("后台运行中。", end if end == "持续运行" else "计划结束时间 " + end)
+                if PLAN.is_file():
+                    print(PLAN.read_text(encoding="utf-8"))
             print("浏览器已安装。" if BROWSER_READY.is_file() else "浏览器未安装。")
             return
         if not idle:

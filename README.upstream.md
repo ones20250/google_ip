@@ -1,6 +1,6 @@
 # ip-reanchor — Google「送中」拉回工具
 
-> 本页为[上游说明](https://github.com/alexliyu7352/google_ip/tree/afd275bea1f83f8bef09a9659aa3478c8a04be62)的对照版。命令示例统一改用美国洛杉矶，作者原有案例保留。以下命令仅适用于上游独立仓库。私有版请按[一键安装与卸载](README.md)操作，无需配置 cron。
+> 本页为[上游说明](https://github.com/alexliyu7352/google_ip/tree/afd275bea1f83f8bef09a9659aa3478c8a04be62)的对照版。命令示例统一改用美国洛杉矶，作者原有案例保留。以下命令仅适用于上游独立仓库。本仓库请按[一键安装与卸载](README.md)操作，无需配置 cron。
 
 从 [hotyue/IP-Sentinel](https://github.com/hotyue/IP-Sentinel) 的 Google 模块拆出、重写的独立版。
 只做一件事：把被 Google 判到中国的 VPS IP，用目标地区的本土流量长期喂回来。

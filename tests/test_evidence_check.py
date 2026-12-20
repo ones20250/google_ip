@@ -37,6 +37,17 @@ class FooterTest(unittest.TestCase):
                 self.assertEqual(check.parse_footer(text),
                                  {"country": code, "source": "ip", "place": place})
 
+    def test_regional_names_allow_missing_spaces_after_commas(self):
+        for place, expected in (("Hong Kong,China", "HK"), ("Hong Kong SAR ,China", "HK"),
+                                ("Macao SAR,China", "MO"), ("Macau,China", "MO"),
+                                ("Taipei, Taiwan,China", "TW"), ("Taiwan,Province of China", "TW"),
+                                ("香港，中國", "HK"), ("台灣，中國", "TW"), ("澳门，中国", "MO"),
+                                ("Beijing,China", "CN")):
+            with self.subTest(place=place):
+                text = f"{place} - From your IP address"
+                self.assertEqual(check.parse_footer(text)["country"], expected)
+                self.assertEqual(check.google_signal(f"<footer>{text}</footer>")["country"], expected)
+
     def test_non_ip_source(self):
         for text, source in (("From your device", "device"), ("来自您的设备", "device"),
                              ("根據你的裝置位置", "device"), ("From your past activity", "activity"),

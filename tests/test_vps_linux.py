@@ -90,6 +90,40 @@ class VpsLinuxTest(unittest.TestCase):
         (self.data / "state/probe_history.jsonl").write_text('{"region":"JP-Tokyo"}\n')
         self.assertEqual(self.cli("history").strip(), '{"region":"JP-Tokyo"}')
 
+    def test_continuous_schedule_reports_wait_and_stops_immediately(self):
+        (self.project / "reanchor.py").write_text(
+            "import os,sys\n"
+            "assert os.environ['REANCHOR_MANAGED']=='1'\n"
+            "assert sys.argv[1:]==['run', '--auto-location']\n")
+        try:
+            message = self.cli("start", "--interval-minutes", "25",
+                               "--auto-location", "--jitter-seconds", "15")
+            self.assertIn("持续运行", message)
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                status = self.cli("status")
+                if "下次启动" in status:
+                    break
+                time.sleep(0.1)
+            self.assertIn("25 分钟", status)
+            self.assertIn("0–15 秒", status)
+            self.assertIn("下次启动", status)
+        finally:
+            self.cli("stop")
+        self.assertIn("后台未运行", self.cli("status"))
+
+    def test_worker_failure_does_not_loop_forever(self):
+        (self.project / "reanchor.py").write_text("raise SystemExit(2)\n")
+        try:
+            self.cli("start")
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline and not (self.data / "halted").exists():
+                time.sleep(0.1)
+            self.assertIn("已保护停止", self.cli("status"))
+            self.assertIn("退出码 2", self.cli("logs"))
+        finally:
+            self.cli("stop")
+
     def test_uninstall_preserves_other_data(self):
         unrelated = self.project / "state-backup"
         unrelated.mkdir()

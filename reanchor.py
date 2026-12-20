@@ -206,8 +206,8 @@ def fetch_trending(region, ip_version=None, interface=None):
     url = f"https://trends.google.com/trending/rss?geo={geo_code(region)}"
     try:
         t = Transport("chrome142", interface, ip_version)
-        status, _, text, _ = t.get(url, headers={"User-Agent": PERSONAS[0][3]})
-        if is_blocked(status, t.final_url, text):
+        status, headers, text, _ = t.get(url, headers={"User-Agent": PERSONAS[0][3]})
+        if is_blocked(status, t.final_url, text, headers):
             print("热搜请求受限，已停止。", file=sys.stderr)
             sys.exit(3)
         if status != 200:
@@ -336,17 +336,25 @@ PROBES = (
 )
 
 
-def is_blocked(status, url, text):
-    return (status in (401, 403, 429) or urllib.parse.urlsplit(url).path.startswith("/sorry")
-            or "unusual traffic from your computer network" in text.lower()
-            or "检测到您的计算机网络发出了不寻常的流量" in text)
+def is_blocked(status, url, text, headers=None):
+    if status in (401, 403, 429) or urllib.parse.urlsplit(url).path.startswith("/sorry"):
+        return True
+    if 300 <= status < 400 and headers:
+        for key, value in headers.items():
+            if key.lower() == "location":
+                target = urllib.parse.urljoin(url, value)
+                if urllib.parse.urlsplit(target).path.startswith("/sorry"):
+                    return True
+    return ("unusual traffic from your computer network" in text.lower()
+            or "检测到您的计算机网络发出了不寻常的流量" in text
+            or evidence_check.has_captcha(text))
 
 
 def read_signal(transport, url, parser):
     try:
-        status, _, text, _ = transport.get(url)
+        status, headers, text, _ = transport.get(url)
         final_url = getattr(transport, "final_url", url)
-        if is_blocked(status, final_url, text):
+        if is_blocked(status, final_url, text, headers):
             source = "blocked"
         elif urllib.parse.urlsplit(final_url).hostname != urllib.parse.urlsplit(url).hostname:
             source = "redirect"
@@ -359,7 +367,7 @@ def read_signal(transport, url, parser):
         return {"country": "", "source": "error", "error": type(exc).__name__}
 
 
-def browser_evidence(args, ip, region, log):
+def browser_evidence(args, ip, region):
     from browser_check import verify
 
     # User-initiated checks always run. Scheduled checks share a daily limit per exit.
@@ -374,11 +382,15 @@ def browser_evidence(args, ip, region, log):
     footer = result.get("footer") or {}
     # No need to retain a neighbourhood name, even when the source is an IP.
     footer.pop("place", None)
+    return result
+
+
+def _log_browser(log, result):
+    footer = result.get("footer") or {}
     log("BROWSER", f"浏览器={result['status']} 页脚来源={footer.get('source', 'unknown')} "
         f"地区={footer.get('country') or '未知'} 定位操作={result.get('location', 'off')} "
         f"权限={result.get('permission', 'off')} 读数={result.get('reading', 'not_requested')} "
         f"{result.get('error', '')}".strip())
-    return result
 
 
 def run_probe(region, args, ip, log, *, blocked=False):
@@ -395,7 +407,7 @@ def run_probe(region, args, ip, log, *, blocked=False):
     browser = {}
     conflict = any(s["source"] == "conflict" for s in signals.values())
     if args.browser and not blocked:
-        browser = browser_evidence(args, ip, region, log)
+        browser = browser_evidence(args, ip, region)
         footer = browser.get("footer") or {}
         if browser["status"] == "ok" and footer.get("source") == "ip" and footer.get("country"):
             original = signals["google"]["country"]
@@ -420,14 +432,21 @@ def run_probe(region, args, ip, log, *, blocked=False):
            "jump": google, "yt_premium": prem, "yt_music": music, "verdict": result,
            "location_source": region.get("location_source", "city"),
            "signals": signals, "browser": browser}
-    with open(STATE_DIR / "probe_history.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    detail = " ".join(f"{name}={item['country'] or '-'}({item['source']})"
-                      for name, item in signals.items())
-    log("PROBE", f"{result} 目标={target} 出口={args.exit_id} {detail}")
-    if blocked or browser_failed:
-        log("WARN", "检测受限、浏览器出错或出口无法核实，已停止。请人工检查。")
-        sys.exit(3)
+    stop = blocked or browser_failed
+    try:
+        with open(STATE_DIR / "probe_history.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if browser and browser["status"] != "not_due":
+            _log_browser(log, browser)
+        detail = " ".join(f"{name}={item['country'] or '-'}({item['source']})"
+                          for name, item in signals.items())
+        log("PROBE", f"{result} 目标={target} 出口={args.exit_id} {detail}")
+        if stop:
+            log("WARN", "检测受限、浏览器出错或出口无法核实，已停止。请人工检查。")
+    finally:
+        # The supervisor must receive the protective exit code even if logging failed.
+        if stop:
+            sys.exit(3)
     return rec
 
 
@@ -436,7 +455,7 @@ def run_probe(region, args, ip, log, *, blocked=False):
 #   - 每 6 小时一轮轻动作（2 个动作 + 探针），每天一轮全量动作压舱
 #   - 其他轮次核对出口后跳过
 #   - 探针一旦不再 OK，连续 OK 中断，自动回到每轮全量，直到重新连续 OK 满 3 天
-# cron 不用改，还是每 20 分钟唤醒；降频决策全在脚本内。手动跑（终端）和
+# 唤醒间隔由外层调度器决定。降频决策在脚本内。手动跑（终端）和
 # 显式 --actions 的运行不降频；--no-maintain 可整体关掉。
 # --------------------------------------------------------------------------
 MAINTAIN_OK_DAYS = 3          # 连续 OK 满几天进入保养
@@ -661,12 +680,13 @@ def run_session(region, args, log, ip):
             cookies = by_host.setdefault(host, {})
             code, response_headers, text, new_cookies = t.get(
                 url, headers=headers, cookies=cookies, allow_redirects=False)
-            if is_blocked(code, t.final_url, text) or "/sorry/" in (
-                    response_headers.get("location") or response_headers.get("Location") or ""):
-                log("WARN", f"动作请求返回限制或验证码 (HTTP {code})，停止试跑")
-                if not args.no_probe:
-                    run_probe(region, args, ip, log, blocked=True)
-                sys.exit(3)
+            if is_blocked(code, t.final_url, text, response_headers):
+                try:
+                    log("WARN", f"动作请求返回限制或验证码 (HTTP {code})，停止运行")
+                    if not args.no_probe:
+                        run_probe(region, args, ip, log, blocked=True)
+                finally:
+                    sys.exit(3)
             cookies.update({k: v for k, v in new_cookies.items() if v})
             if 200 <= code < 400:
                 referers[kind] = url
@@ -726,7 +746,7 @@ def main():
         if name == "run":
             p.add_argument("--actions", type=int, default=0, help="本轮动作数，默认随机 5-8")
             p.add_argument("--dry-run", action="store_true")
-            p.add_argument("--fast", action="store_true", help="测试用：停留缩到 1-3 秒")
+            p.add_argument("--fast", action="store_true", help="仅调试，停留缩到 1-3 秒")
             p.add_argument("--no-probe", action="store_true", help="跑完不做三核自检")
             p.add_argument("--no-maintain", action="store_true",
                            help="关掉保养模式自动降频，每轮都全量跑")
@@ -809,8 +829,9 @@ def main():
             return
         if mode == "light":
             args.actions = MAINTAIN_LIGHT_ACTIONS
-    # 后台由 cron 唤醒时先随机错峰（原版的 jitter 防惊群），终端手动跑不睡
-    if args.cmd == "run" and not sys.stdout.isatty() and not args.fast and not args.dry_run:
+    # Direct cron calls still use the old offset. Managed runs are scheduled only by vps.py.
+    if (args.cmd == "run" and os.environ.get("REANCHOR_MANAGED") != "1"
+            and not sys.stdout.isatty() and not args.fast and not args.dry_run):
         jitter = random.randint(0, 180)
         log("INFO", f"后台唤醒，随机错峰休眠 {jitter}s")
         time.sleep(jitter)

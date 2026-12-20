@@ -23,7 +23,7 @@ def _prctl(option, arg):
 
 def _children():
     # procfs can omit children while others are exiting. Only waitpid can prove
-    # that there are none left. Never take a PID from the trial's state files.
+    # that there are none left. Never trust a PID from a state file.
     try:
         return [int(pid) for pid in Path("/proc/thread-self/children").read_text().split()]
     except (OSError, ValueError):

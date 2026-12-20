@@ -163,6 +163,26 @@ class BrowserCheckTest(unittest.TestCase):
         self.footer.inner_text.assert_not_called()
         self.parse.assert_not_called()
 
+    def test_rate_limit_during_button_check_stops_before_location(self):
+        for enabled in (True, False):
+            def limit():
+                self.page.on.call_args.args[1](SimpleNamespace(status=429))
+                return enabled
+            self.button.is_enabled.side_effect = limit
+            with self.subTest(enabled=enabled):
+                self.assertEqual(self.verify(allow_location=True)["status"], "blocked")
+        self.context.set_geolocation.assert_not_called()
+        self.context.grant_permissions.assert_not_called()
+        self.button.click.assert_not_called()
+
+    def test_rate_limit_while_setting_position_prevents_permission(self):
+        def limit(position):
+            self.page.on.call_args.args[1](SimpleNamespace(status=429))
+        self.context.set_geolocation.side_effect = limit
+        self.assertEqual(self.verify(allow_location=True)["status"], "blocked")
+        self.context.grant_permissions.assert_not_called()
+        self.button.click.assert_not_called()
+
     def test_no_permission_on_maps_consent_or_ambiguous_location_control(self):
         self.redirect[check._MAPS] = "https://consent.google.com/"
         self.assertEqual(self.verify(allow_location=True)["status"], "consent")

@@ -62,19 +62,38 @@ class MenuTest(unittest.TestCase):
             command("probe", "--lat", "-90.0", "--lon", "180.0"),
         ])
 
-    def test_trial_defaults_to_seven_days_lightweight_even_if_browser_ready(self):
-        self.assertEqual(self.interact("3", "", "", "", "1", "0", ready=True), [
-            command("start", "7", "--auto-location"),
+    def test_start_defaults_to_continuous_lightweight_even_if_browser_ready(self):
+        self.assertEqual(self.interact("3", "", "", "", "", "1", "0", ready=True), [
+            command("start", "--auto-location"),
         ])
         self.assertIn("自动搜索", self.output)
+        self.assertIn("0–180 秒", self.output)
+
+    def test_custom_schedule_defaults_and_bounds(self):
+        for days, interval, jitter, expected in [
+                ("", "", "", ["--interval-minutes", "20", "--jitter-seconds", "180"]),
+                ("7", "1", "0", ["7", "--interval-minutes", "1", "--jitter-seconds", "0"]),
+                ("", "1440", "3600", ["--interval-minutes", "1440", "--jitter-seconds", "3600"])]:
+            with self.subTest(expected=expected):
+                self.assertEqual(self.interact("3", "", days, "2", interval, jitter, "1", "0"), [
+                    command("start", *expected, "--auto-location"),
+                ])
+
+    def test_oversized_or_invalid_numbers_prompt_again(self):
+        huge = "9" * 5000
+        actions = self.interact("3", "", huge, "2", "bad", "2", "0", "1441", huge, "30",
+                                "-1", "3601", huge, "90", "1", "0")
+        self.assertEqual(actions, [
+            command("start", "2", "--interval-minutes", "30", "--jitter-seconds", "90", "--auto-location")
+        ])
 
     def test_rejects_unlisted_regions_invalid_days_and_non_numeric_modes(self):
-        actions = self.interact("3", "3", "--browser", "1", "-1", "00", "5", "--allow-location",
+        actions = self.interact("3", "3", "--browser", "1", "-1", "00", "5", "", "--allow-location",
                                 "2", "1", "0", ready=True)
         self.assertEqual(actions, [command("start", "5", "--region", "US-Los_Angeles", "--browser")])
 
     def test_location_explicit_and_does_not_persist_across_probes(self):
-        actions = self.interact("3", "2", "34.0522", "-118.2437", "US", "7", "3", "1",
+        actions = self.interact("3", "2", "34.0522", "-118.2437", "US", "7", "", "3", "1",
                                 "2", "1", "", "0", ready=True)
         self.assertEqual(actions, [
             command("start", "7", "--lat", "34.0522", "--lon", "-118.2437", "--gl", "US",
@@ -87,17 +106,18 @@ class MenuTest(unittest.TestCase):
     def test_cancel_or_interrupt_before_confirmation_runs_nothing(self):
         for replies in (("2", "0"), ("2", "3", "0"), ("2", "2", ""), ("2", "2", "34", ""),
                         ("3", "1", "0"), ("3", "1", "", "0"),
-                        ("3", "1", "", "", ""), ("2", "1", "2", ""),
-                        ("3", "1", "7", "3", KeyboardInterrupt), ("2", "1", "3", EOFError)):
+                        ("3", "1", "", "", "", ""), ("2", "1", "2", ""),
+                        ("3", "", "", "2", EOFError), ("3", "", "", "2", "30", KeyboardInterrupt),
+                        ("3", "1", "7", "", "3", KeyboardInterrupt), ("2", "1", "3", EOFError)):
             with self.subTest(replies=replies):
                 self.assertEqual(self.interact(*replies, "0", ready=True), [])
 
-    def test_uninstall_needs_both_confirmations_then_exits(self):
-        self.assertEqual(self.interact("9", "", "9", "1", "", "0"), [])
-        self.assertEqual(self.interact("9", "1", "9"), [command("uninstall")])
+    def test_uninstall_needs_one_explicit_confirmation_then_exits(self):
+        self.assertEqual(self.interact("9", "", "9", "1", "0"), [])
+        self.assertEqual(self.interact("9", "9"), [command("uninstall")])
         self.assertIn("备份", self.output)
 
     def test_failed_command_returns_to_menu(self):
-        self.assertEqual(self.interact("9", "1", "9", "4", "0", status=1),
+        self.assertEqual(self.interact("9", "9", "4", "0", status=1),
                          [command("uninstall"), command("status")])
         self.assertIn("退出码 1", self.output)

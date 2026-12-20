@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run only on a fresh runner with the checked-out private source as the local Git remote.
+# Run only on a fresh runner with the checked-out source as the local Git remote.
 set -euo pipefail
 src="$PWD"
 work="$(mktemp -d "$RUNNER_TEMP/google-ip-check.XXXXXXXX")"
@@ -8,7 +8,7 @@ mkdir -m 700 "$HOME"
 unset XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME
 export RECORD_PIDS="$work/processes"
 git clone -q --no-local --no-tags --depth 1 "$src" "$HOME/google-ip"
-git -C "$HOME/google-ip" remote set-url origin https://ones20250@github.com/ones20250/google_ip.git
+git -C "$HOME/google-ip" remote set-url origin https://github.com/ones20250/google_ip.git
 cd "$HOME/google-ip"
 ./vps.sh setup </dev/null
 printf '4\n0\n' | ./vps.sh menu
@@ -54,7 +54,8 @@ with sync_playwright() as pw:
     Path(os.environ["RECORD_PIDS"]).write_text(" ".join(map(str, processes)))
     time.sleep(60)
 PY
-./vps.sh start 1 --region US-Los_Angeles --browser
+./vps.sh start --region US-Los_Angeles --browser --interval-minutes 25 --jitter-seconds 90
+./vps.sh status | grep -F "持续运行"
 for n in {1..150}; do
   if test -s "$RECORD_PIDS"; then break; fi
   sleep 0.1

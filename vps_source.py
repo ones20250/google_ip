@@ -35,7 +35,7 @@ def _owned(base):
 def _inventory(base, runtime):
     """Hash the checkout including Git metadata. Never follow links or trust path lists on disk."""
     reject_mounts(base)
-    entries = {}
+    entries = {".": f"directory:{stat.S_IMODE(base.stat().st_mode)}"}
     def visit(directory):
         for path in directory.iterdir():
             if path == runtime:
@@ -90,6 +90,7 @@ def cleanup_plan(base, runtime):
         if _owned(base) and not marker.is_symlink() and marker.is_file():
             current = _inventory(base, runtime)
             if current == json.loads(marker.read_text(encoding="utf-8")):
+                check_writable(base, current)
                 return current
     except (ValueError, OSError, RecursionError):
         pass
@@ -97,11 +98,18 @@ def cleanup_plan(base, runtime):
     return None
 
 
+def check_writable(base, plan):
+    folders = [base.parent, *(base / k for k, v in plan.items() if v.startswith("directory:"))]
+    if not all(os.access(path, os.W_OK | os.X_OK) for path in folders):
+        raise SystemExit("无法写入安装目录或其父目录。未删除源码，请检查权限后重试。")
+
+
 def remove_checkout(base, runtime, plan):
     if not _owned(base) or _inventory(base, runtime) != plan:
         raise SystemExit("目录发生变化，已保留源码。")
+    check_writable(base, plan)
     # Only unlink files observed on disk twice. A new user file keeps its directory alive.
-    for key in sorted(plan, key=lambda k: k.count("/"), reverse=True):
+    for key in sorted(plan.keys() - {"."}, key=lambda k: k.count("/"), reverse=True):
         path = base / key
         if plan[key].startswith("directory:"):
             path.rmdir()

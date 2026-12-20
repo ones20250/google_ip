@@ -29,11 +29,11 @@ class EnhancedTest(unittest.TestCase):
                          "2cad3dc50ca4a9813a82b7f3192ecc0b66bd02a0bdeea72a2dac32f0eb9171f5")
         self.assertEqual(vps.command(["regions"], original=True)[3], original)
         options = ["--region", "US-Los_Angeles", "--ipv6"]
-        self.assertEqual(vps.schedule(["7", *options], original=True), (7, options))
+        self.assertEqual(vps.schedule(["7", *options], original=True)[:2], (7, options))
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             vps.schedule(["7"], original=True)
-        self.assertEqual(vps.schedule(["7"]), (7, []))
-        self.assertEqual(vps.schedule(["7", "--auto-location"]), (7, ["--auto-location"]))
+        self.assertEqual(vps.schedule(["7"])[:2], (7, []))
+        self.assertEqual(vps.schedule(["7", "--auto-location"])[:2], (7, ["--auto-location"]))
 
     def test_default_and_manual_location(self):
         la = {"lat": 34.0522, "lon": -118.2437, "gl": "US"}
@@ -64,6 +64,16 @@ class EnhancedTest(unittest.TestCase):
                 self.assertEqual(failure.exception.code, 2 if args else 3)
                 self.assertEqual(exit_ip.called, not args)
                 run.assert_not_called()
+
+    def test_supervised_worker_does_not_add_a_second_random_delay(self):
+        args = ["cli", "run", "--region", "US-Los_Angeles", "--no-probe", "--no-maintain"]
+        with patch.object(sys, "argv", args), patch.dict(os.environ, {"REANCHOR_MANAGED": "1"}), \
+                patch.object(reanchor, "public_ip", return_value="192.0.2.1"), \
+                patch.object(reanchor, "make_logger"), patch.object(reanchor, "run_session") as run, \
+                patch.object(reanchor.time, "sleep") as delay, patch.object(sys.stdout, "isatty", return_value=False):
+            reanchor.main()
+            run.assert_called_once()
+            delay.assert_not_called()
 
     def test_malformed_history_allows_future_streaks(self):
         region = reanchor.load_regions()["US-Los_Angeles"]
@@ -131,6 +141,22 @@ class SourceTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_root_mode_change_preserves_source(self):
+        self.provision()
+        self.project.chmod(0o750)
+        self.assertEqual(self.call("uninstall").returncode, 0)
+        self.assertTrue((self.project / "vps.sh").is_file())
+        self.assertFalse(self.state.exists())
+
+    def test_nonwritable_parent_rejects_before_removal(self):
+        self.provision()
+        with patch.dict(os.environ, {"HOME": str(self.home)}), \
+                patch.object(vps_source.os, "access", side_effect=lambda p, *_: p != self.home), \
+                self.assertRaises(SystemExit):
+            vps_source.cleanup_plan(self.project, self.state)
+        self.assertTrue((self.project / "vps.sh").is_file())
+        self.assertTrue(self.state.exists())
+
     def test_failed_delete_retains_owner_and_allows_retry(self):
         self.provision()
         marker = self.state / ".owner"
@@ -138,5 +164,7 @@ class SourceTest(unittest.TestCase):
                 patch.object(Path, "rmdir", side_effect=PermissionError), self.assertRaises(PermissionError):
             vps.clear_runtime()
         self.assertEqual(marker.read_text(), vps.MARKER)
+        self.assertTrue((self.state / "checkout.json").is_file())
         self.assertEqual(self.call("uninstall").returncode, 0)
         self.assertFalse(self.state.exists())
+        self.assertFalse(self.project.exists())

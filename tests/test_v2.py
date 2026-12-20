@@ -1,4 +1,4 @@
-"""End-to-end offline checks for the trial, browser evidence and exit selection."""
+"""End-to-end offline checks for scheduling, browser evidence and exit selection."""
 
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -150,7 +150,7 @@ class WorkerTest(unittest.TestCase):
     def test_schedule_checks_browser_and_protective_stop(self):
         base = ["7", "--region", "JP-Tokyo"]
         opts = ["--browser", "--allow-location", "--expect-ip", IP]
-        self.assertEqual(vps.schedule(base + opts), (7, base[1:] + opts))
+        self.assertEqual(vps.schedule(base + opts)[:2], (7, base[1:] + opts))
         for invalid in (["--allow-location"], ["--browser", "--bind", "eth0"],
                         ["--ipv6", "--expect-ip", IP]):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):

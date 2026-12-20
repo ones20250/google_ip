@@ -39,8 +39,9 @@ _SOURCE = re.compile(
 
 def _location_code(place: str) -> str:
     # Hong Kong SAR, China 等复合名称不能被末尾的 China 覆盖。
-    place = re.sub(r"\b(Hong Kong(?: SAR)?|Macao|Macau|Taiwan),? (?:Province of )?China$",
+    place = re.sub(r"\b(Hong Kong|Macao|Macau|Taiwan)(?: SAR)?(?: *, *| +)(?:Province of )?China$",
                    r"\1", place, flags=re.I)
+    place = re.sub(r"(香港|澳[门門]|[台臺][湾灣]) *, *中[国國]$", r"\1", place)
     # 「China, Maine」的首段是地名，不能当国家。
     _, comma, last = place.rpartition(",")
     last = last.strip()
@@ -98,6 +99,7 @@ class _Page(HTMLParser):
         self.scripts = []
         self.text = []
         self.footers = []
+        self.captcha = False
         self._stack = []
         self._hidden = False
         self._footer = None
@@ -115,6 +117,9 @@ class _Page(HTMLParser):
             return
         self._stack.append((tag, self._hidden, self._footer))
         attrs = dict(attrs)
+        if (attrs.get("id") == "captcha-form" or "g-recaptcha" in (attrs.get("class") or "").split()
+                or (tag == "iframe" and "/recaptcha/" in (attrs.get("src") or ""))):
+            self.captcha = True
         self._hidden = (self._hidden or tag in ("script", "style", "template", "noscript")
                         or "hidden" in attrs or attrs.get("aria-hidden") == "true"
                         or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden",
@@ -146,6 +151,11 @@ _UNSUPPORTED = re.compile(
     r"\b(?:not available|isn['’]t available|unavailable|not supported) in your (?:country|area|region)\b"
     r"|所在(?:的)?(?:国|國)家(?:/地[区區])?(?:暂|暫)?不(?:支持|支援|提供)"
     r"|所在地[区區](?:暂|暫)?不(?:支持|支援|提供)", re.I)
+
+
+def has_captcha(html: str) -> bool:
+    """仅采信实际标签，避免把脚本中的字符串当作验证码。"""
+    return ("captcha" in html and _Page(html).captcha)
 
 
 def _fields(page: _Page, names: tuple[str, ...]) -> list[tuple[str, str]]:

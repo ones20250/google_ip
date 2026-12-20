@@ -19,7 +19,7 @@ jobs:
           bins=("$RUNNER_TOOL_CACHE"/Python/3.12.*/x64/bin)
           test -x "${bins[0]}/python3"
           echo "${bins[0]}" >> "$GITHUB_PATH"
-      - name: Check CLI, lockfile, trial expiry and mock worker lifecycle
+      - name: Check CLI, dependency pins, continuous and timed scheduling
         run: |
           bash -n vps.sh
           bash -n tests/linux_setup.sh

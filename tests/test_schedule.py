@@ -14,18 +14,33 @@ spec.loader.exec_module(vps)
 
 
 class ScheduleTest(unittest.TestCase):
-    def test_keeps_original_options(self):
-        for options in (["--region", "JP-Tokyo", "--ipv4"],
-                        ["--lat", "47", "--lon", "-122", "--ip-version", "6"]):
-            self.assertEqual(vps.schedule(["7", *options]), (7, options))
+    def test_scheduler_settings_never_reach_the_worker(self):
+        for options in (["--region", "US-Los_Angeles", "--ipv4"],
+                        ["--lat", "34.0522", "--lon", "-118.2437", "--ip-version", "6"]):
+            self.assertEqual(vps.schedule(["7", *options]), (7, options, 20, 180))
+            self.assertEqual(vps.schedule([*options, "--interval-minutes=28", "--jitter-seconds", "0"]),
+                             (None, options, 28, 0))
+        self.assertEqual(vps.schedule([]), (None, [], 20, 180))
+        self.assertEqual(vps.schedule(["1", "--interval-minutes", "30", "--jitter-seconds", "90"]),
+                         (1, [], 30, 90))
+        self.assertEqual(vps.schedule(["--region", "US-Los_Angeles"], original=True).jitter_seconds, 0)
 
-    def test_invalid_trials_are_rejected_before_start(self):
-        for args in (["0", "--region", "JP-Tokyo"], ["7", "--region", "not-a-region"],
+    def test_invalid_settings_are_rejected_before_start(self):
+        for args in (["0"], ["7", "--region", "not-a-region"], ["--interval-minutes", "0"],
                      ["2", "--lat", "35"], ["3", "--lat", "95", "--lon", "11"],
-                     ["7", "--region", "JP-Tokyo", "--ipv4", "--ipv6"]):
+                     ["--ipv4", "--ipv6"], ["--interval-minutes", "1441"], ["--jitter-seconds", "-1"],
+                     ["--jitter-seconds", "3601"], ["--jitter-seconds", "2.3"], ["9" * 99]):
             with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     vps.schedule(args)
+
+    def test_slow_round_skips_elapsed_slots_and_zero_disables_randomness(self):
+        with patch.object(vps.random, "randint") as draw:
+            self.assertEqual(vps.next_slot(100, 2500, 20, 0), (3700, 0))
+            draw.assert_not_called()
+            draw.return_value = 180
+            self.assertEqual(vps.next_slot(5, 6, 20, 180), (1385, 180))
+            draw.assert_called_once_with(0, 180)
 
     def test_deadline_stops_only_own_child(self):
         job = MagicMock()
@@ -40,13 +55,38 @@ class ScheduleTest(unittest.TestCase):
             job.terminate.assert_called_once()
             job.kill.assert_called_once()
 
-    def test_completed_round_waits_for_next_slot_and_expires(self):
-        with patch.object(vps, "STOP") as stop, patch.object(vps.time, "monotonic",
-             side_effect=[0, 0, 3, 1200, 1200, 1200, 1203, 1300, 1300]), \
-                patch.object(vps.subprocess, "Popen") as spawn:
+    def test_random_delay_is_per_round_and_deadline_wins(self):
+        starts, states = [], []
+        now = [0]
+        def advance(seconds):
+            now[0] += seconds
+        def worker(*args, **kwargs):
+            starts.append(now[0])
+            self.assertEqual(kwargs["env"]["REANCHOR_MANAGED"], "1")
+            handle = MagicMock()
+            job = handle.__enter__.return_value
+            job.poll.return_value = job.returncode = 0
+            advance(15)
+            return handle
+
+        with patch.object(vps, "STOP") as stop, patch.object(vps.time, "monotonic", lambda: now[0]), \
+                patch.object(vps.time, "sleep", advance), patch.object(vps.subprocess, "Popen", worker), \
+                patch.object(vps.random, "randint", side_effect=[35, 0, 180]) as draw:
             stop.exists.return_value = False
+            vps.supervise([], 2600, 42, publish=states.append)
+        self.assertEqual(starts, [0, 1235, 2435])
+        self.assertEqual(draw.call_count, 3)
+        self.assertEqual(now[0], 2600)
+        self.assertIn("35 秒", states[1])
+        self.assertIn("最后一轮", states[-1])
+
+    def test_ongoing_job_stops_while_waiting(self):
+        with patch.object(vps, "STOP") as stop, patch.object(vps.subprocess, "Popen") as spawn, \
+                patch.object(vps.time, "sleep") as sleep:
+            stop.exists.return_value = False
+            sleep.side_effect = lambda *_: setattr(stop.exists, "return_value", True)
             job = spawn.return_value.__enter__.return_value
             job.poll.return_value = job.returncode = 0
-            vps.supervise([], 1300, 42)
-            self.assertEqual(spawn.call_count, 2)
-            job.terminate.assert_not_called()
+            vps.supervise([], float("inf"), 42)
+            spawn.assert_called_once()
+            sleep.assert_called_once()
