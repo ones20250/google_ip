@@ -54,8 +54,13 @@ def system_command(action, *identity):
     if not os.access(sudo, os.X_OK):
         raise SystemExit("无法管理 /usr/local/bin/gip。请先将 ~/.local/bin 加入 PATH 再安装。")
     helper = _SYSTEM_HELPER.replace("CONTENT", repr(launcher(os.getuid())))
-    subprocess.run([sudo, "/usr/bin/python3", "-I", "-B", "-c", helper, action,
-                    *map(str, identity)], check=True)
+    try:
+        subprocess.run([sudo, "/usr/bin/python3", "-I", "-B", "-c", helper, action,
+                        *map(str, identity)], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        if action == "add":
+            raise SystemExit('系统目录注册失败。请执行 export PATH="$HOME/.local/bin:$PATH" 后重新安装。') from None
+        raise SystemExit("系统命令清理失败。已保留运行目录，请检查 sudo 权限再卸载。") from None
 
 
 def choices(home):

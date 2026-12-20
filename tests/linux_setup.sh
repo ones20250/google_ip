@@ -15,7 +15,9 @@ test "$(command -v gip)" = "$HOME/.local/bin/gip"
 test "$(git --no-optional-locks -C "$HOME/google-ip" rev-parse HEAD)" = "$GITHUB_SHA"
 gip status
 bash --noprofile --norc -c 'gip status'
-printf '4\n0\n' | gip menu
+printf '4\n0\n' | script -qec gip /dev/null | tee "$work/menu"
+grep -F 'Google IP 地区检查' "$work/menu"
+grep -F '已安装，后台未运行' "$work/menu"
 gip identity
 gip upstream regions > "$work/regions"
 cd "$HOME/google-ip"

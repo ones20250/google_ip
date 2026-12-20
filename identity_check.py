@@ -145,6 +145,11 @@ def main() -> int:
         print("两项 UA 一致  ", _flag(match))
         print("请求语言      ", headers["language"] or "未发送")
         print("页面语言      ", page["language"])
+        if not headers["language"]:
+            print("语言核对       请求未带 Accept-Language，页面语言来自浏览器设置，无法对照。")
+        else:
+            first = headers["language"].split(",")[0].split(";")[0].strip()
+            print("首选语言一致  ", _flag(first.lower() == page["language"].lower()))
         print("时区 / 平台   ", page["timezone"], "/", page["platform"])
         print("视口 / 屏幕   ", "%d×%d" % tuple(page["viewport"]), "/", "%d×%d" % tuple(page["screen"]))
         print("最大触控点数  ", page["touch"])

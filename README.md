@@ -1,33 +1,44 @@
 # Google IP 地区核对 · Linux VPS
 
-查看 Google 和 YouTube 如何识别公网出口。支持 IPv4、IPv6、按出口自动定位、手填坐标和可选的 Chromium 页脚检查。以下以美国洛杉矶为例。
+查看 Google 和 YouTube 如何识别公网出口。支持 IPv4、IPv6，默认按出口自动定位，也可以手填经纬度。下文以美国洛杉矶 VPS 为例。
 
-## 一键安装
+## 一行安装
 
-用普通用户登录 Linux VPS，复制整行执行。公开仓库无需 GitHub 账号、密码、令牌或 SSH 密钥。安装完成自动打开中文菜单，**只有选择启动才会在后台运行**。
+用**普通用户**登录 Linux VPS，复制下面一行执行。请勿用 root 或 `sudo bash` 运行整个脚本。
 
 ```bash
-(umask 077 && git clone --depth 1 --no-tags https://github.com/ones20250/google_ip.git ~/google-ip && ~/google-ip/vps.sh setup)
+curl -fsSL https://raw.githubusercontent.com/ones20250/google_ip/main/install.sh | bash
 ```
 
-需要 Git、Bash、CPython 3.10+ 和 venv。建议使用 Ubuntu 22.04 / 24.04 或 Debian 12。可选浏览器需要可用的 Chromium 沙箱。
+安装器从[公开仓库](https://github.com/ones20250/google_ip)下载到 `~/google-ip`，自动检查依赖，默认安装独立的无头 Chromium 并验证沙箱。无需 GitHub 账号或令牌。交互式终端装完会打开菜单，**选 3 并确认后才启动后台任务**。
+
+以后用同一用户登录，直接输入
+
+```bash
+gip
+```
+
+| 常用操作 | 命令 |
+| --- | --- |
+| 打开管理菜单 | `gip` |
+| 本机核对 UA、语言和浏览器信息 | `gip identity` |
+| 查看运行状态 | `gip status` |
+| 停止并保留数据 | `gip stop` |
+| 停止并删除本项目及运行数据 | `gip uninstall` |
 
 <details>
-<summary>安装遇到问题或已经用过旧版</summary>
+<summary>安装条件、旧版迁移和问题排查</summary>
 
-- **缺少 Git 或 venv**　Ubuntu / Debian 管理员可执行 `sudo apt update && sudo apt install -y git python3 python3-venv`。这些是系统软件，不会随本工具卸载。
-- **已有旧副本**　在原目录执行 `bash vps.sh stop`，需要日志先备份，再按需执行 `bash vps.sh uninstall`。如果旧版保留了源码或你改过文件，请另行备份，确保安装前 `~/google-ip` 路径空闲。请勿将同一套任务同时挂到多个目录或 cron。
-- **提示目标目录已存在**　先确认 `~/google-ip` 的内容。已成功安装的版本直接打开菜单。下载成功但 Python 依赖安装中断时，在修好网络或依赖后执行 `~/google-ip/vps.sh install` 继续。不要直接删除已有目录。
-- **浏览器安装失败**　用普通用户操作，检查 [Playwright 的 Linux 系统依赖](https://playwright.dev/python/docs/browsers)。脚本不修改内核设置，不关闭沙箱。轻量安装通过后即可单独使用。
-- **在已有开发仓库使用**　进入源码目录，执行 `bash vps.sh install`，再执行 `bash vps.sh menu`。这种方式卸载只清理运行环境。
+- **系统**　建议使用 Ubuntu 22.04 / 24.04 或 Debian 12。执行上面命令前需有 Bash、curl 和可用的 HTTPS 证书。可先[查看安装脚本](install.sh)。安装器检查 Git、CPython 3.10+、venv 和证书。Debian / Ubuntu 缺少基础软件时会列出包名并调用 sudo 和 apt-get，可能要求输入当前用户的 sudo 密码。
+- **命令位置**　优先使用已在 PATH 中的 `~/.local/bin` 或 `~/bin`。若 PATH 只有系统命令目录，可能通过 sudo 注册 `/usr/local/bin/gip`，仅安装用户能运行，卸载也需要 sudo。不会改写 Shell 配置或覆盖已有同名命令。若没有 sudo，先确保基础软件齐全，再执行 `export PATH="$HOME/.local/bin:$PATH"` 并重新安装。该设置只在当前终端生效，后续登录也需要 PATH 包含该目录。
+- **已有旧版**　在原目录执行 `bash vps.sh stop`，先备份需要的日志和历史，再执行 `bash vps.sh uninstall`。如保留了源码，请先自行备份并移走，确认 `~/google-ip` 空闲后再运行上面的安装命令。重复执行一键安装只修复当前副本的环境，不自动拉取更新。
+- **浏览器安装失败**　检查网络、APT 软件源索引和 [Chromium 沙箱环境](https://playwright.dev/python/docs/docker)。安装器尽可能把缺少的浏览器动态库解压到项目内。遇到无法补齐的库或沙箱无法启动，会报告失败。解决后重新执行安装命令即可。若已有 `gip`，也可选菜单 `8` 修复。
+- **只安装轻量环境**　将上面安装命令末尾的 `| bash` 换成 `| bash -s -- --light`。在非交互脚本中可以使用 `| bash -s -- --no-menu` 跳过菜单。
+- **手动管理的源码**　在开发仓库中执行 `bash vps.sh install` 和 `bash vps.sh menu`。手动安装不注册 `gip`，卸载保留开发仓库。
 
 </details>
 
-## 以后打开菜单
-
-```bash
-~/google-ip/vps.sh
-```
+## 管理菜单
 
 | 想做什么 | 菜单操作 |
 | --- | --- |
@@ -36,8 +47,9 @@
 | 启动 | 按 `3`，选择定位来源。天数留空持续运行，输入正整数可设定运行天数 |
 | 看状态、日志和探测记录 | 分别按 `4`、`5`、`6` |
 | 停止 | 按 `7`，保留数据。再次启动会重新计时 |
-| 加装独立 Chromium | 按 `8`。以后探测或运行时可选浏览器模式 |
+| 安装或修复独立 Chromium | 按 `8`，标准安装已包含 |
 | 卸载 | 按 `9`，按提示确认 |
+| 核对 UA 和客户端信息 | 按 `10`，仅访问本机回环地址 |
 | 退出菜单 | 按 `0`，不会停止后台任务 |
 
 ### 运行间隔怎么设
@@ -46,7 +58,7 @@
 
 菜单选 `3` 后可直接使用默认间隔，或选自定义。基础间隔可填 1–1440 分钟，随机延迟上限可填 0–3600 秒。填 0 即固定间隔。选 `4` 查看是否正在执行、下次启动时间和该轮抽到的延迟。修改配置请先停止再启动。
 
-默认持续运行至手动停止、系统重启、服务受限或任务出错。脚本不会写入 cron 或 systemd。部分系统会在退出登录时清理后台进程，重新登录可用 `status` 确认状态。
+默认持续运行至手动停止、系统重启、服务受限或任务出错。脚本不会写入 cron 或 systemd。部分系统会在退出登录时清理后台进程，重新登录可用 `gip status` 确认状态。
 
 ### 定位怎么选
 
@@ -54,11 +66,11 @@
 | --- | --- | --- |
 | `1` 自动定位，默认 | 直接按回车 | 先查 ipify，再用 [ipwho.is](https://ipwhois.io/documentation) 返回的出口经纬度和国家。两次看到的完整公网地址必须相同 |
 | `2` 手动输入 | 纬度 `34.0522`，经度 `-118.2437`，国家 `US` | 当 IP 数据库中的位置有误时，改用已确认的城市坐标。西经带负号 |
-| `3` 选择城市 | 输入 `US-Los_Angeles` 或对应编号 | 使用内置城市配置与语言，保留原版城市模式的地图坐标偏移 |
+| `3` 选择城市 | 输入 `US-Los_Angeles` 或对应编号 | 使用预设城市坐标与语言，增强版固定使用该坐标 |
 
 自动定位属于城市级估算，可能指向机房或运营商。每轮会重新查询，查不到、限流或出口不一致会停止并提示人工核实。手动坐标和城市预设跳过 ipwho.is，仍会用 ipify 核对出口。希望始终只用一个公网地址，可在命令后加 `--expect-ip` 和完整 IPv4 或 IPv6 地址。IP 服务只能看到访问自身的线路。
 
-加装浏览器后另有三种运行模式。轻量模式只做 HTTP 请求。浏览器模式会核对出口后打开搜索页并滚动到页脚。选择**浏览器并临时授权定位**时，先完成页脚检查，再在地图页面模拟选定坐标，向 `https://www.google.com` 临时授予定位权限并点击一次“我的位置”。不会点击搜索结果或广告。模拟坐标会提供给 Google，日志也可能包含坐标，请勿填写家庭住址。搜索页脚标明来自 IP 时才参与 IP 判定，设备或历史活动位置不会算作成功。[Google 位置来源说明](https://support.google.com/websearch/answer/179386?hl=zh-Hans)
+安装好 Chromium 后可选三种运行模式。默认的轻量模式只做 HTTP 请求。浏览器模式会核对出口后打开搜索页并滚动到页脚。选择**浏览器并临时授权定位**时，先完成页脚检查，再在地图页面模拟选定坐标，向 `https://www.google.com` 临时授予定位权限并点击一次“我的位置”。不会点击搜索结果或广告。模拟坐标会提供给 Google，请勿填写家庭住址。搜索页脚标明来自 IP 时才参与 IP 判定，设备或历史活动位置不会算作成功。[Google 位置来源说明](https://support.google.com/websearch/answer/179386?hl=zh-Hans)
 
 ### 如何看结果
 
@@ -66,24 +78,38 @@
 
 `permission=granted`、`location=clicked` 和 `reading=available` 分别表示已授权、点击过按钮、浏览器获得了模拟位置。**上述读数无法证明 Google 已更改 IP 归属。** 自动搜索可能影响同一出口的正常使用。Google 将未经明确许可的自动查询列为[违规机器流量](https://developers.google.com/search/docs/essentials/spam-policies?hl=zh-cn#machine-generated-traffic)。确认有权限再运行。如 IP 归属有误，建议先[向 Google 报告错误](https://support.google.com/websearch/workflow/9308722?hl=zh-Hans)。
 
+## 本机身份检查
+
+执行 `gip identity` 或选择菜单 `10`。检查只使用本机回环地址，不访问 Google，不保存检查结果。请在后台任务停止后运行。
+
+- **轻量 HTTP 请求**　用洛杉矶配置对照实际发出的 UA 与语言头。增强版使用 `Google-IP-Checker/1.0` 客户端标识，语言取自配置，重复项已合并。Cookie 仅在本轮同源请求中按有效期使用。
+- **独立 Chromium**　启动新的沙箱会话，对照实际请求头和页面读取到的 UA，并显示浏览器版本、语言、时区、平台、视口、触控、自动化标志与定位权限。浏览器使用自身的 UA。无头浏览器可以显示 `HeadlessChrome` 和 `navigator.webdriver`，这些是正常的自动化标志。若请求未发送 `Accept-Language`，工具会单独标明语言无法对照，即使页面显示了 `en-US`。
+- **结果含义**　两项 UA 一致仅表示本次请求与页面读数吻合。系统时区可能与出口城市不同。页面激活、滚动、点击及临时授权都不能证明真人操作或实际设备位置。命令 `fingerprint` 检查的是第三方预设，与本机检查不同。
+
 ## 隐私与数据
 
 运行时数据存放在本机 `~/google-ip/.google-ip-vps/` 下。脚本不会把历史、位置或 Cookie 上传到 GitHub。开源代码包含[上游作者已公开的示例截图](README.upstream.md)，这些图片不代表当前用户的运行结果。默认已忽略运行目录、日志、常见密钥文件和导出的历史。请勿在公开提交、截图或问题报告里粘贴令牌、真实地址、坐标、Cookie 或完整日志。
 
 ## 一键卸载
 
-如果需要历史，先按 `7` 停止，将 `~/google-ip/.google-ip-vps/state/probe_history.jsonl` 复制到项目以外。以下命令会直接停止任务并删除本副本的运行数据。
+如果需要历史，先按 `7` 停止，将 `~/google-ip/.google-ip-vps/state/probe_history.jsonl` 复制到项目以外。在菜单中选 `9` 并确认，或执行下面的命令直接卸载。命令行不会再次确认。
 
 ```bash
-~/google-ip/vps.sh uninstall
+gip uninstall
 ```
 
-- 一键安装会记录初始文件清单。卸载等待受管进程退出，删除虚拟环境、浏览器、临时目录、缓存、Cookie、日志、探测记录和原版兼容模式数据。源码和 Git 目录与安装清单一致才一起清除。清理完成后会检查目录是否仍存在。
-- 若新增文件、修改源码、改变权限或 Git 元数据变化，会保留源码并给出提示。发现挂载点、异常链接或进程仍在运行时，可能拒绝清理。按提示排查后重试。手动安装、旧压缩包、系统软件、其他副本、个人 SSH 密钥、原版的 `~/.ip-reanchor` 和自行添加的 cron 都不属于清理范围。
-- 卸载后一键版可以再检查一次。输出“专用目录已清除”即表示该路径已不存在。
+- 一键安装会记录初始文件清单。卸载会等受管任务退出，清理本工具创建且未被替换的 `gip`、虚拟环境、独立 Chromium、项目内的动态库、临时目录、缓存、Cookie、日志、探测记录和原版兼容模式数据。源码和 Git 目录与安装清单一致才一起清除。清理完成后会检查目录是否仍存在。
+- 为避免影响其他应用，系统共用的 Git、Python、venv、证书等软件包会保留，包括安装时通过 apt 补装的包。不会删除系统浏览器。安装中断或 `gip` 无法使用时，若专用目录仍在，可运行 `bash ~/google-ip/vps.sh uninstall`。
+- 若新增文件、修改源码、改变权限或 Git 元数据变化，会保留源码并给出提示。发现挂载点、异常链接或进程仍在运行时，可能拒绝清理。按提示排查后重试。手动安装、旧压缩包、其他副本、个人 SSH 密钥、原版的 `~/.ip-reanchor` 和自行添加的 cron 都不属于清理范围。
+- 卸载后一键版可以再检查一次。如果两项均已清除，下面的命令会显示“命令和目录已清除”。
 
 ```bash
-if [ -e ~/google-ip ] || [ -L ~/google-ip ]; then echo '目录仍在，请查看卸载提示'; else echo '专用目录已清除'; fi
+hash -r
+if command -v gip || [ -e ~/google-ip ] || [ -L ~/google-ip ]; then
+  echo '仍有命令或目录，请查看卸载提示'
+else
+  echo '命令和目录已清除'
+fi
 ```
 
 ## 进阶用法
@@ -94,20 +120,19 @@ if [ -e ~/google-ip ] || [ -L ~/google-ip ]; then echo '目录仍在，请查看
 每行都是独立操作。后台运行时先停止再更改设置或手动探测。
 
 ```bash
-~/google-ip/vps.sh exits
-~/google-ip/vps.sh probe
-~/google-ip/vps.sh probe --region US-Los_Angeles --ipv4
-~/google-ip/vps.sh probe --lat 34.0522 --lon -118.2437 --gl US
-~/google-ip/vps.sh run --region US-Los_Angeles --dry-run --actions 1
-~/google-ip/vps.sh install --browser
-~/google-ip/vps.sh probe --region US-Los_Angeles --browser --allow-location
-~/google-ip/vps.sh start
-~/google-ip/vps.sh start --region US-Los_Angeles --interval-minutes 30 --jitter-seconds 90
-~/google-ip/vps.sh start 7 --auto-location
-~/google-ip/vps.sh status
-~/google-ip/vps.sh logs
-~/google-ip/vps.sh history
-~/google-ip/vps.sh stop
+gip exits
+gip probe
+gip probe --region US-Los_Angeles --ipv4
+gip probe --lat 34.0522 --lon -118.2437 --gl US
+gip run --region US-Los_Angeles --dry-run --actions 1
+gip probe --region US-Los_Angeles --browser --allow-location
+gip start
+gip start --region US-Los_Angeles --interval-minutes 30 --jitter-seconds 90
+gip start 7 --auto-location
+gip status
+gip logs
+gip history
+gip stop
 ```
 
 增强版 `--dry-run` 完全离线，需指定城市或坐标。浏览器使用系统路由，不能使用 `--bind`。可用轻量模式单独指定 `--ipv4`、`--ipv6` 或 `--bind`。每个出口和目标国家每 24 小时最多完成一次自动浏览器检查，手动浏览器探测立即执行。连续 3 天符合目标后可自动降频，降频时仍会核对出口。重启 VPS 或系统清理登录进程后不会自动重启任务。
@@ -120,9 +145,9 @@ if [ -e ~/google-ip ] || [ -L ~/google-ip ]; then echo '目录仍在，请查看
 [原版脚本](reanchor_upstream.py)与[上游 afd275b](https://github.com/alexliyu7352/google_ip/blob/afd275bea1f83f8bef09a9659aa3478c8a04be62/reanchor.py)逐字节相同。地区表、种子词和依赖锁保持原样。通过 `upstream` 使用原有 `regions`、`fingerprint`、`probe`、`run` 和原版命令行选项，也可用 `upstream start` 启动。上游脚本保留内部 0–180 秒的错峰等待，外层允许更改基础间隔，不再额外添加随机等待。注意原版 `--dry-run` 仍可能联网。
 
 ```bash
-~/google-ip/vps.sh upstream regions
-~/google-ip/vps.sh upstream probe --region US-Los_Angeles --ipv4
-~/google-ip/vps.sh upstream history
+gip upstream regions
+gip upstream probe --region US-Los_Angeles --ipv4
+gip upstream history
 ```
 
 默认增强版改了探针判据、出口检查、跳转和 Cookie 隔离方式。原版依赖 HTTP 跳转，没跳转可能默认记 US，Cookie 也可能跨主机复用。两版记录分别存入 `.google-ip-vps/state/` 和 `.google-ip-vps/upstream/`，不混用旧 Cookie 或连续达标记录。共用启停锁和卸载入口。见[上游对照说明与数据许可](README.upstream.md)。
@@ -132,6 +157,6 @@ if [ -e ~/google-ip ] || [ -L ~/google-ip ]; then echo '目录仍在，请查看
 <details>
 <summary>如何复核安装和清理</summary>
 
-运行 `python3 -I -B -m unittest discover -s tests -v` 进行本地离线单测。手动触发的 [Linux 验收](.github/workflows/vps-smoke.yml)还会从检出的仓库建立隔离浅克隆，在临时家目录真实安装依赖并启动沙箱浏览器，使用拦截的本地页面验证定位，保持浏览器运行时卸载并复查进程和目录。验收不向 Google 发起真实搜索。
+运行 `python3 -I -B -m unittest discover -s tests -v` 进行本地离线单测。手动触发的 [Linux 验收](.github/workflows/vps-smoke.yml)还会用 curl 下载并核对同一提交的公开安装脚本，在临时家目录中安装，验证当前终端与子 Shell 能找到 `gip`，核对本机 UA，用本地模拟页面验证定位，在沙箱浏览器运行时卸载并复查命令、进程和目录。验收不向 Google 发起真实搜索。
 
 </details>

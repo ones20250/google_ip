@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# The container has no host mounts, Docker socket, GitHub credentials or extra capabilities.
+set -euo pipefail
+test "$GITHUB_ACTIONS" = true
+test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
+docker run --rm -i -e "REV=$GITHUB_SHA" -e "DIGEST=$(sha256sum install.sh | cut -d' ' -f1)" \
+    ubuntu:22.04 bash -se <<'CONTAINER'
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get -qq update
+apt-get -qq -y --no-install-recommends install sudo curl ca-certificates >/dev/null
+# Bootstrap a disposable sudo user only inside this container.
+mkdir /tmp/skel
+useradd -m -k /tmp/skel -s /bin/bash tester
+echo 'tester ALL=(root) NOPASSWD: /usr/bin/apt-get update, /usr/bin/apt-get -y --no-remove --no-install-recommends install *, /usr/bin/python3 -I -B -c *' > /etc/sudoers.d/gip-test
+chmod 0440 /etc/sudoers.d/gip-test
+visudo -cf /etc/sudoers.d/gip-test
+runuser -u tester -- env HOME=/home/tester PATH=/usr/local/bin:/usr/bin:/bin bash -se <<'TEST'
+set -euo pipefail
+cd "$HOME"
+test -z "$(ls -A)"
+if command -v git; then echo 'Expected a minimal image without git'; exit 1; fi
+curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$REV/install.sh" > /tmp/bootstrap
+echo "$DIGEST  /tmp/bootstrap" | sha256sum -c -
+cat /tmp/bootstrap | bash -s -- --light --no-menu
+test "$(command -v gip)" = /usr/local/bin/gip
+test "$(stat -c %u /usr/local/bin/gip)" = 0
+test "$(git --no-optional-locks -C google-ip rev-parse HEAD)" = "$REV"
+gip status
+# Exercise real apt download, architecture verification and private extraction.
+python3 -I -B - <<'PY'
+import os
+from pathlib import Path
+import platform
+import sys
+base = Path.home() / "google-ip"
+sys.path.insert(0, str(base))
+import vps_libs
+runtime = base / ".google-ip-vps"
+arch = vps_libs._ARCHES[platform.machine()]
+vps_libs._extract(runtime, vps_libs._candidate("libatomic.so.1", arch[0]), arch)
+vps_libs.configure(runtime)
+assert (Path(os.environ["LD_LIBRARY_PATH"]) / "libatomic.so.1").is_file()
+PY
+gip uninstall
+hash -r
+test ! -e /usr/local/bin/gip
+test -z "$(ls -A)"
+git --version
+python3 -I -B -c 'import venv, ensurepip'
+echo "Verified apt bootstrap, private native library, system gip removal and preserved shared packages."
+TEST
+CONTAINER

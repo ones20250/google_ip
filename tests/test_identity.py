@@ -96,6 +96,12 @@ class IdentityTest(unittest.TestCase):
         self.assertNotIn("private", self.output)
         self.assertIn("HTTP 实测未完成", self.output)
 
+    def test_browser_language_is_checked_separately_from_ua(self):
+        for value, label in (("en-us,en;q=0.9", "首选语言一致   是"),
+                             ("fr", "首选语言一致   否"), ("", "无法对照")):
+            self.assertEqual(self.report(("129.0", dict(HEADERS, language=value), PAGE)), 0)
+            self.assertIn(label, self.output)
+
     @unittest.skipUnless(os.environ.get("REANCHOR_BROWSER_TEST") == "1", "optional Chromium fixture")
     def test_actual_http_and_chromium_report_only_on_loopback(self):
         out = StringIO()
