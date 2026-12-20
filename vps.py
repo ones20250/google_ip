@@ -498,14 +498,26 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
 
 
 def write_plan(text):
-    # Readers see the complete previous status or the complete new status.
-    fd, name = tempfile.mkstemp(dir=HOME)
-    try:
+    # Even a forced exit before publication must leave only managed scratch files.
+    from contextlib import ExitStack
+
+    vps_source.reject_mounts(HOME / "tmp")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as cleanup:
+        home = os.open(HOME, flags)
+        cleanup.callback(os.close, home)
+        scratch = os.open("tmp", flags, dir_fd=home)
+        cleanup.callback(os.close, scratch)
+        for directory in (home, scratch):
+            info = os.fstat(directory)
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise SystemExit("计划目录权限或归属异常，拒绝写入。")
+        # Pin both directories across the atomic replace, including cleanup on failure.
+        fd, name = tempfile.mkstemp(dir=f"/proc/self/fd/{scratch}", prefix="plan-")
+        cleanup.callback(Path(name).unlink, missing_ok=True)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(text)
-        os.replace(name, PLAN)
-    finally:
-        Path(name).unlink(missing_ok=True)
+        os.replace(name, PLAN.name, dst_dir_fd=home)
 
 
 def launch(args, active, control, original=False):

@@ -37,6 +37,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.message import Message
+from html.parser import HTMLParser
 from http.cookiejar import CookieJar
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,6 +52,8 @@ import gip_history as history
 import gip_keywords
 STATE_DIR = Path(os.environ.get("REANCHOR_HOME", Path.home() / ".ip-reanchor"))
 TIMEOUT = 15
+PAGE_BYTES = 8 * 1024 * 1024
+LOCATION_BYTES = 128 * 1024
 HTTP_USER_AGENT = "Google-IP-Checker/1.0 (+https://github.com/ones20250/google_ip)"
 
 # --------------------------------------------------------------------------
@@ -84,6 +87,10 @@ def _origin(url):
     if parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username is not None:
         raise ValueError("无效 HTTP 地址")
     return parsed.scheme, parsed.hostname, parsed.port
+
+
+class ResponseTooLarge(Exception):
+    """The truncated body must not be used as a successful response or as evidence."""
 
 
 class Transport:
@@ -137,7 +144,7 @@ class Transport:
                 opts[CurlOpt.PROXY] = b""
             if opts:
                 kw["curl_options"] = opts
-            # For RSS, bound the decompressed body while receiving it. Keep the
+            # Bound the decompressed body while receiving it. Keep the
             # response code and headers so even an oversized 429 stops the job.
             if self.body_limit is not None:
                 data = bytearray()
@@ -167,7 +174,12 @@ class Transport:
                 status, fields = response.code, response.headers
                 size = -1 if self.body_limit is None else self.body_limit + 1
                 # A timeout reading a refusal body must not hide its status code.
-                text = "" if status in (401, 403, 429) else response.read(size).decode("utf-8", "replace")
+                raw_body = b"" if status in (401, 403, 429) else response.read(size)
+                text = raw_body.decode("utf-8", "replace")
+        if self.body_limit is not None and 200 <= status < 300:
+            received = len(data) if HAVE_CFFI else len(raw_body)
+            if received > self.body_limit and not is_blocked(status, url, text):
+                raise ResponseTooLarge
         if jar is not None:
             jar.extract_cookies(SimpleNamespace(info=lambda: fields), req)
         public = {k.lower(): v for k, v in fields.items() if k.lower() not in ("set-cookie", "set-cookie2")}
@@ -259,11 +271,10 @@ def fetch_trending(region, ip_version=None, interface=None):
     url = f"https://trends.google.com/trending/rss?geo={geo_code(region)}"
     t = Transport(interface, ip_version, body_limit=gip_keywords.MAX_RSS_BYTES)
     try:
-        status, headers, text, _ = t.get(url)
-    except Exception as error:
-        if getattr(getattr(error, "response", None), "status_code", None) in (401, 403, 429):
-            print("热搜请求受限，已停止。", file=sys.stderr)
-            sys.exit(3)
+        status, headers, text, _ = _checked_get(t, url)
+    except ResponseTooLarge:
+        raise gip_keywords.RefreshError("oversize") from None
+    except Exception:
         raise gip_keywords.RefreshError("network") from None
     if is_blocked(status, t.final_url, text, headers):
         print("热搜请求受限，已停止。", file=sys.stderr)
@@ -330,7 +341,7 @@ def public_ip(interface=None, ip_version=None, *, initial_dual=False):
     if not HAVE_CFFI and (interface or ip_version):
         return "unknown"
     try:
-        status, _, body, _ = Transport(interface, ip_version).get(
+        status, _, body, _ = Transport(interface, ip_version, body_limit=1024).get(
             url, allow_redirects=False)
     except Exception as error:
         if initial_dual and _connection_failure(error):
@@ -342,7 +353,11 @@ def public_ip(interface=None, ip_version=None, *, initial_dual=False):
         ip = ipaddress.ip_address(body.strip())
     except ValueError:
         return "unknown"
-    if ip.is_unspecified or ip.is_multicast or (ip_version and not _matches_family(ip, ip_version)):
+    # An egress service must report global unicast, even for the default route.
+    # Local interface bindings are independent and may still use private addresses.
+    if (not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_link_local
+            or getattr(ip, "is_site_local", False) or getattr(ip, "ipv4_mapped", None) is not None
+            or (ip_version and not _matches_family(ip, ip_version))):
         return "unknown"
     return str(ip)
 
@@ -392,12 +407,46 @@ PROBES = (
 )
 
 
+_REFUSALS = (401, 403, 429)
+_CONSENT_HOSTS = ("consent.google.com", "consent.youtube.com")
+
+
+def _checked_get(transport, url, **kwargs):
+    """Keep a known refusal even if the client failed while reading the body."""
+    try:
+        return transport.get(url, **kwargs)
+    except Exception as error:
+        # A bare curl error code is not an HTTP status.
+        status = (error.code if isinstance(error, urllib.error.HTTPError)
+                  else getattr(getattr(error, "response", None), "status_code", None))
+        if status in _REFUSALS:
+            return status, {}, "", {}
+        raise
+
+
+class _ConsentPage(HTMLParser):
+    """Match actual consent forms or frames, not JS bundles or ordinary links."""
+    found = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in ("form", "iframe"):
+            return
+        target = dict(attrs).get("action" if tag == "form" else "src")
+        if target:
+            try:
+                parsed = urllib.parse.urlsplit(target)
+            except ValueError:
+                return
+            if parsed.scheme in ("", "http", "https") and parsed.hostname in _CONSENT_HOSTS:
+                self.found = True
+
+
 def is_blocked(status, url, text, headers=None):
     def restricted(target):
         parts = urllib.parse.urlsplit(target)
-        return parts.path.startswith("/sorry") or parts.hostname in ("consent.google.com", "consent.youtube.com")
+        return parts.path.startswith("/sorry") or parts.hostname in _CONSENT_HOSTS
 
-    if status in (401, 403, 429) or restricted(url):
+    if status in _REFUSALS or restricted(url):
         return True
     if 300 <= status < 400 and headers:
         for key, value in headers.items():
@@ -405,14 +454,21 @@ def is_blocked(status, url, text, headers=None):
                 target = urllib.parse.urljoin(url, value)
                 if restricted(target):
                     return True
-    return ("unusual traffic from your computer network" in text.lower()
+    folded = text.lower()
+    if "consent." in folded and ("<form" in folded or "<iframe" in folded):
+        page = _ConsentPage()
+        page.feed(text)
+        page.close()
+        if page.found:
+            return True
+    return ("unusual traffic from your computer network" in folded
             or "检测到您的计算机网络发出了不寻常的流量" in text
             or evidence_check.has_captcha(text))
 
 
 def read_signal(transport, url, parser):
     try:
-        status, headers, text, _ = transport.get(url)
+        status, headers, text, _ = _checked_get(transport, url)
         final_url = getattr(transport, "final_url", url)
         if is_blocked(status, final_url, text, headers):
             source = "blocked"
@@ -464,7 +520,7 @@ def expected_country(region):
 
 
 def run_probe(region, args, ip, log, *, blocked=False):
-    t = Transport(args.bind, args.ip_version)
+    t = Transport(args.bind, args.ip_version, body_limit=PAGE_BYTES)
     target = expected_country(region)
     signals = {}
     for name, url, parser in PROBES:
@@ -512,6 +568,7 @@ def run_probe(region, args, ip, log, *, blocked=False):
            "ip_country": geo_code(region) if region.get("location_source") == "ip" else None,
            "session": getattr(args, "session_status", "probe"),
            "target": target, "ip_version": args.ip_version or "any", "exit_id": args.exit_id,
+           "route": getattr(args, "route", "unknown"),
            "jump": google, "yt_premium": prem, "yt_music": music, "verdict": result,
            "location_source": region.get("location_source", "city"),
            "signals": signals, "browser": browser}
@@ -723,7 +780,7 @@ def run_session(region, args, log, ip):
     total = args.actions if args.actions else random.randint(5, 8)
     summary["planned"] = total
     headers = {"Accept-Language": accept_language(region)}
-    t = Transport(args.bind, ipv)
+    t = Transport(args.bind, ipv, body_limit=PAGE_BYTES)
 
     for i in range(1, total + 1):
         kind = pick_kind()
@@ -740,8 +797,8 @@ def run_session(region, args, log, ip):
         counts = summary["kinds"].setdefault(kind, {"attempted": 0, "succeeded": 0})
         counts["attempted"] += 1
         try:
-            code, response_headers, text, _ = t.get(
-                url, headers=headers, cookies=True, allow_redirects=False)
+            code, response_headers, text, _ = _checked_get(
+                t, url, headers=headers, cookies=True, allow_redirects=False)
             if is_blocked(code, t.final_url, text, response_headers):
                 args.session_status = "blocked"
                 try:
@@ -773,7 +830,7 @@ def region_from_point(point, regions):
 
 def region_from_exit(args, ip, regions):
     try:
-        point = ip_location.lookup(Transport(args.bind, args.ip_version), ip)
+        point = ip_location.lookup(Transport(args.bind, args.ip_version, body_limit=LOCATION_BYTES), ip)
     except ip_location.LocationError as error:
         print(f"{error} 请核对出口，或手动选择城市、经纬度。", file=sys.stderr)
         sys.exit(3)
@@ -893,6 +950,9 @@ def main():
 def execute(args, ap, regions):
     dual = (args.cmd == "run" and not args.dry_run and os.environ.get("REANCHOR_MANAGED") == "1"
             and "GIP_DUAL_FAMILY" in os.environ)
+    # confirm_exit pins the observed family for this round. Save the original
+    # selection separately, without retaining a bound interface or address.
+    args.route = "dual" if dual else "fixed" if args.ip_version or args.bind or args.expect_ip else "default"
     if dual:
         if (not HAVE_CFFI or args.ip_version not in ("4", "6")
                 or args.ip_version != os.environ["GIP_DUAL_FAMILY"]

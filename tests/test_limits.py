@@ -39,6 +39,60 @@ class LimitTest(unittest.TestCase):
         self.assertFalse(worker.is_blocked(200, self.transport.final_url,
                                           '<script>let name = "captcha-form"</script>'))
 
+    def test_all_http_paths_stop_on_consent_and_refusal_body_failure(self):
+        cases = []
+        for status in (401, 403, 429):
+            error = TimeoutError("private details")
+            error.response = SimpleNamespace(status_code=status)
+            cases.append(error)
+        for tag in ('<form action="https://consent.google.com/save"></form>',
+                    '<IFRAME SRC="//Consent.YouTube.com/"></IFRAME>'):
+            cases.append((200, {}, '<script>{"userLocationCountryCode":"US"}</script>' + tag, {}))
+        self.args.browser = True
+        for case in cases:
+            for path in ("action", "probe", "rss"):
+                with (self.subTest(case=type(case).__name__, path=path),
+                      patch("builtins.open", MagicMock()), patch.object(sys, "stderr", MagicMock()),
+                      patch.object(worker, "browser_evidence") as browser):
+                    self.transport.get.reset_mock()
+                    self.transport.get.side_effect = [case, (200, {}, "unexpected", {})]
+                    with self.assertRaises(SystemExit) as stopped:
+                        if path == "action":
+                            worker.run_session(self.region, self.args, self.log, "192.0.2.1")
+                        elif path == "probe":
+                            worker.run_probe(self.region, self.args, "192.0.2.1", self.log)
+                        else:
+                            worker.fetch_trending(self.region)
+                    self.assertEqual(stopped.exception.code, 3)
+                    self.transport.get.assert_called_once()
+                    worker.time.sleep.assert_not_called()
+                    browser.assert_not_called()
+                    self.assertNotIn("private details", str(self.log.call_args_list))
+
+    def test_consent_references_are_not_interstitials(self):
+        for text in (
+            """<script>let sample = '<form action="https://consent.google.com/save">';</script>""",
+            '<!-- <iframe src="//consent.youtube.com/"></iframe> -->',
+            '<a href="https://consent.google.com/save">Privacy</a>',
+            '<form action="https://consent.google.com.example.org/save"></form>',
+            '<form action="/save?ref=https://consent.google.com"></form>',
+            '<form action="https://[bad/"></form>consent.google.com',
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(worker.is_blocked(200, self.transport.final_url, text))
+
+    def test_ordinary_timeout_keeps_each_existing_fallback(self):
+        error = TimeoutError("private details")
+        error.code = 429  # No actual response.
+        self.transport.get.side_effect = [error, (204, {}, "", {}), error, error]
+        self.assertTrue(worker.run_session(self.region, self.args, self.log, "192.0.2.1"))
+        self.assertEqual(self.args.request_summary["succeeded"], 1)
+        signal = worker.read_signal(self.transport, *worker.PROBES[0][1:])
+        self.assertEqual(signal["source"], "error")
+        with self.assertRaisesRegex(worker.gip_keywords.RefreshError, "network"):
+            worker.fetch_trending(self.region)
+        self.assertNotIn("private details", str(self.log.call_args_list))
+
     def test_redirect_to_challenge_stops_even_without_probe(self):
         self.args.no_probe = True
         for url in ("/sorry?continue=example", "https://www.google.com/sorry", "/sorry/index"):

@@ -105,11 +105,11 @@ class WorkerTest(unittest.TestCase):
             self.get.return_value = (200, {}, bad, {})
             self.assertEqual(worker.public_ip("eth0", "4"), "unknown")
         self.args.ip_version = None
-        self.args.expect_ip = ipaddress.ip_address("2001:db8::15")
-        self.get.return_value = (200, {}, "2001:0db8:0::15\n", {})
-        self.assertEqual(worker.confirm_exit(self.args), "2001:db8::15")
+        self.args.expect_ip = ipaddress.ip_address("2001:4860:4860::8888")
+        self.get.return_value = (200, {}, "2001:4860:4860:0::8888\n", {})
+        self.assertEqual(worker.confirm_exit(self.args), "2001:4860:4860::8888")
         self.assertEqual(self.args.ip_version, "6")
-        self.get.return_value = (200, {}, "2001:db8::16", {})
+        self.get.return_value = (200, {}, "2001:4860:4860::8844", {})
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as failed:
             worker.confirm_exit(self.args)
         self.assertEqual(failed.exception.code, 3)
@@ -122,6 +122,17 @@ class WorkerTest(unittest.TestCase):
         with patch.object(worker, "public_ip", side_effect=address), redirect_stdout(out):
             worker.show_exits("eth0")
         self.assertEqual(out.getvalue().splitlines(), ["IPv4  " + IP, "IPv6  未测通", "默认  " + IP])
+
+    def test_egress_must_be_public_unicast_even_if_family_was_not_specified(self):
+        for bad in ("127.0.0.1", "10.11.0.1", "192.168.1.1", "100.64.0.1", "169.254.0.1",
+                    "192.0.2.1", "224.0.0.1", "255.255.255.255", "::1", "::", "::ffff:8.8.8.8",
+                    "fe80::1", "fd00::1", "fec0::1", "ff02::1", "2001:db8::1"):
+            self.get.return_value = (200, {}, bad, {})
+            for family in (None, str(ipaddress.ip_address(bad).version)):
+                with self.subTest(ip=bad, family=family):
+                    self.assertEqual(worker.public_ip(ip_version=family), "unknown")
+        self.get.return_value = (200, {}, "8.8.8.8", {})
+        self.assertEqual(worker.public_ip(interface="10.0.0.1"), "8.8.8.8")
 
     def test_offline_preview_does_not_probe_or_launch_browser(self):
         argv = ["reanchor.py", "run", "--region", "JP-Tokyo", "--actions", "1",

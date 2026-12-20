@@ -46,8 +46,12 @@ def loopback(family):
         thread.start()
         literal = host if family == "4" else "[::1]"
         url = f"http://{literal}:{server.server_port}/"
-        status, _, body, _ = worker.Transport(ip_version=family, trust_env=False, body_limit=3).get(url)
-        assert (status, body) == (200, "loca")  # Retain only limit + 1 to detect an oversized RSS body.
+        try:
+            worker.Transport(ip_version=family, trust_env=False, body_limit=3).get(url)
+        except worker.ResponseTooLarge:
+            pass
+        else:
+            raise AssertionError("truncated body accepted as evidence")
         thread.join(timeout=10)
         assert not thread.is_alive()
         print("Verified local curl IPv" + family + " and bounded response callback")
@@ -63,7 +67,7 @@ def main():
     print("Available before worker (MiB)", available)
     with TemporaryDirectory() as root:
         state = Path(root)
-        for family, ip in (("4", "192.0.2.4"), ("6", "2001:db8::6")):
+        for family, ip in (("4", "8.8.8.8"), ("6", "2001:4860:4860::8888")):
             loopback(family)
             responses = [ip, "ok", ip, '{"userLocationCountryCode":"US"}',
                          '{"INNERTUBE_CONTEXT_GL":"US"}', '{"INNERTUBE_CONTEXT_GL":"US"}', ip]

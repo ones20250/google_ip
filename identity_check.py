@@ -190,7 +190,7 @@ def _exit_region(family, checks=None):
     version = str(ip_address(address).version)
     print("HTTP 出口      IPv" + version + "（地址已隐藏）")
     try:
-        point = ip_location.lookup(reanchor.Transport(ip_version=version), address)
+        point = ip_location.lookup(reanchor.Transport(ip_version=version, body_limit=reanchor.LOCATION_BYTES), address)
     except ip_location.LocationError as error:
         print("出口位置      ", error)
         if isinstance(error, ip_location.ExitMismatch) and checks is not None:

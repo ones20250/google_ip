@@ -321,6 +321,48 @@ time.sleep(30)
         for directory in (self.legacy, unrelated):
             self.assertEqual((directory / "keep").read_text(), "untouched")
 
+    def plan_writer(self, before_write=""):
+        script = ("import os, sys\nsys.path.insert(0, sys.argv[1])\nimport vps\n"
+                  + before_write + "\nvps.write_plan('next')\n")
+        return subprocess.run([sys.executable, "-I", "-B", "-c", script, str(self.project)],
+                              cwd=self.home, env=self.env, capture_output=True, text=True, timeout=15)
+
+    def test_interrupted_plan_stays_in_managed_tmp_and_uninstalls(self):
+        scratch = self.data / "tmp"
+        scratch.mkdir(mode=0o700)
+        plan = self.data / "schedule.txt"
+        plan.write_text("previous")
+        # Exit without finally blocks after writing the new plan but before publishing it.
+        result = self.plan_writer("os.replace = lambda *a, **kw: os._exit(73)")
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertEqual(plan.read_text(), "previous")
+        pending, = scratch.iterdir()
+        self.assertEqual(pending.read_text(), "next")
+        foreign = self.data / "tmp-personal"
+        foreign.write_text("keep")
+        self.cli("uninstall", success=False)
+        self.assertEqual(foreign.read_text(), "keep")
+        self.assertTrue(pending.is_file())
+        foreign.unlink()
+        self.cli("uninstall")
+        self.assertFalse(self.data.exists())
+
+    def test_plan_writer_rejects_replaced_or_shared_scratch(self):
+        scratch = self.data / "tmp"
+        scratch.symlink_to(self.legacy, target_is_directory=True)
+        self.assertNotEqual(self.plan_writer().returncode, 0)
+        self.assertEqual(list(self.legacy.iterdir()), [])
+        scratch.unlink()
+        scratch.mkdir()
+        scratch.chmod(0o777)
+        self.assertNotEqual(self.plan_writer().returncode, 0)
+        self.assertFalse((self.data / "schedule.txt").exists())
+        scratch.chmod(0o700)
+        result = self.plan_writer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.data / "schedule.txt").read_text(), "next")
+        self.assertEqual(list(scratch.iterdir()), [])
+
     def test_uninstall_rejects_symlink_even_with_owner_marker(self):
         target = self.home / "other"
         self.data.rename(target)

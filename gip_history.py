@@ -253,6 +253,19 @@ def _show_requests(row):
             print("  ".join(detail))
 
 
+def _route(row):
+    # Before route was recorded, ip_version could be either requested or inferred.
+    route = row.get("route")
+    return route if route in ("default", "fixed", "dual") else "unknown"
+
+
+def _route_label(route, family):
+    if family == "any":
+        return "默认出口"
+    label = {"default": "默认出口", "fixed": "指定线路", "dual": "双栈轮换", "unknown": "历史未区分线路"}
+    return f"{label[route]} IPv{family}"
+
+
 def quality(state):
     """Keep the last run and the last manual observation separate on each route."""
     print("运行质量（本机离线，时间为 UTC）")
@@ -261,19 +274,22 @@ def quality(state):
     for row, stamp in records(state):
         family = row.get("ip_version")
         if stamp and family in ("4", "6", "any"):
-            samples[family, row.get("session") == "probe"] = (stamp, row)
+            samples[_route(row), family, row.get("session") == "probe"] = (stamp, row)
     if not samples:
         print("暂无地区采样记录。")
         return
     print("以下为各线路最近写入历史的样本，失败或跳过的轮次请看上方状态。")
-    for (family, manual), (stamp, row) in sorted(samples.items()):
-        route = "默认出口" if family == "any" else "IPv" + family
-        print("\n" + route, "单次探测" if manual else "运行", stamp.isoformat(timespec="seconds"))
+    for (route, family, manual), (stamp, row) in sorted(samples.items()):
+        print("\n" + _route_label(route, family), "单次探测" if manual else "运行", stamp.isoformat(timespec="seconds"))
         _show_requests(row)
         codes = [_country(v) for v in reading(row)[:3]]
         print(f"地区读数 {3 - codes.count('-')}/3  Google / YouTube Premium / YouTube Music",
               "/".join(codes))
-        print("地区判定", _text(row.get("verdict")), "  固定期望", _target_result(row))
+        print("IP 库估计", _country(row.get("ip_country")), " 页面判定", _text(row.get("verdict")),
+              " 页面固定期望", _target_result(row))
+        country = _country(row.get("ip_country"))
+        if country != "-" and codes == [codes[0]] * 3 and codes[0] not in ("-", country):
+            print("IP 库估计与三路页面读数不同，请分别核对。")
         browser = row.get("browser")
         if isinstance(browser, dict) and browser:
             footer = browser.get("footer")
@@ -298,7 +314,7 @@ def summary(state):
         legacy = "expected_country" not in rec
         target = rec.get("target") if legacy else rec.get("expected_country")
         key = (rec.get("exit_id"), rec.get("ip_version"), target or "", rec.get("location_source", ""),
-               source or "unknown", legacy)
+               _route(rec), source or "unknown", legacy)
         if not all(isinstance(field, str) for field in key[:-1]) or not key[0]:
             invalid += 1
             recent.clear()
@@ -306,11 +322,11 @@ def summary(state):
         group = groups.setdefault(key, dict(first=rec, start=stamp, count=0, last=rec, end=stamp))
         gap = stamp - group["end"]
         last = group["last"]
-        if (recent.get(key[:4]) != key or not timedelta(0) <= gap <= timedelta(hours=12)
+        if (recent.get(key[:5]) != key or not timedelta(0) <= gap <= timedelta(hours=12)
                 or rec.get("verdict") not in ("OK", "ALIGNED")
                 or any(rec.get(k) != last.get(k) for k in ("jump", "yt_premium", "yt_music", "verdict"))):
             group["start"] = stamp
-        recent[key[:4]] = key
+        recent[key[:5]] = key
         group.update(last=rec, end=stamp, count=group["count"] + 1)
     return groups, invalid
 
@@ -323,11 +339,11 @@ def report(state):
     if not groups:
         print("暂无可比较的增强版记录。")
         return
-    print("本地记录按出口、协议族、期望、定位方式和 Google 来源分组，显示最近 10 组。")
+    print("本地记录按出口、线路选择、协议族、期望、定位方式和 Google 来源分组，显示最近 10 组。")
     print("读数顺序为 Google / YouTube Premium / YouTube Music。时间为 UTC。")
     for key, item in sorted(groups.items(), key=lambda pair: pair[1]["end"], reverse=True)[:10]:
-        exit_id, family, target, mode, source, legacy = key
-        print("\n出口", _text(exit_id), "IPv" + _text(family), "定位方式", _text(mode),
+        exit_id, family, target, mode, route, source, legacy = key
+        print("\n出口", _text(exit_id), _route_label(route, _text(family)), "定位方式", _text(mode),
               "旧版当时目标" if legacy else "固定期望", _text(target) if target else "未设置",
               "Google 来源", _text(source), "共", item["count"], "条")
         for name, row in (("最早", item["first"]), ("最近", item["last"])):

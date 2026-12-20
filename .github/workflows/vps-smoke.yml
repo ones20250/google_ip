@@ -9,7 +9,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-22.04
-    timeout-minutes: 14
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -55,7 +55,7 @@ jobs:
           PY
       - name: Test curl install, gip, client identity, Chromium shutdown and empty HOME
         run: bash tests/linux_setup.sh
-      - name: Check missing packages and system launcher inside disposable Ubuntu
+      - name: Check 1 CPU 1 GiB dual-stack cycle, missing packages and system launcher
         run: bash tests/linux_minimal.sh
       - name: Check root login without sudo in a disposable Ubuntu container
         run: bash tests/linux_root.sh
@@ -107,6 +107,14 @@ jobs:
           test ! -e /var/lib/google-ip
           if getent passwd gip-runner || getent group gip-runner; then exit 1; fi
           echo "Verified root entry, unprivileged sandboxed Chromium and account removal."
+      - name: Audit the frozen dependency lock with a pinned uv wheel
+        run: |
+          audit_dir=$(mktemp -d "$RUNNER_TEMP/gip-audit.XXXXXXXX")
+          printf '%s\n' 'uv==0.14.0 --hash=sha256:db600d1278ae358b79cad74f956e1e147a9d234303dbf67c2749bb9f0446bb66' > "$audit_dir/requirements.txt"
+          python3 -I -B -m pip --isolated --disable-pip-version-check install \
+            --no-deps --only-binary=:all: --require-hashes --target "$audit_dir/cli" -r "$audit_dir/requirements.txt"
+          "$audit_dir/cli/bin/uv" audit --no-config --no-build --frozen
+          git diff --exit-code -- uv.lock
       - name: Check cleanup
         if: always()
         run: |

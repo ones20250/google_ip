@@ -1,0 +1,136 @@
+"""Offline, real-time dual-stack lifecycle in a disposable copy of the Linux install."""
+import ctypes
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+from unittest.mock import patch
+from urllib.parse import urlsplit
+
+
+def fixture_worker():
+    """The copied entry point uses the installed worker with a single action per round."""
+    started = time.monotonic()
+    project = Path(__file__).resolve().parent
+    sys.path.insert(0, str(project))
+    import cycle_engine as worker
+    sys.modules["reanchor"] = worker  # identity_state imports this name when publishing.
+
+    family = os.environ["GIP_DUAL_FAMILY"]
+    assert family in ("4", "6") and sys.argv[1:] == ["run", "--expect-country", "US", "--ipv" + family]
+    assert os.environ["REANCHOR_MANAGED"] == "1" and worker.HAVE_CFFI
+    # These are return values only. No address is ever used as a connection target.
+    address = "8.8.8.8" if family == "4" else "2001:4860:4860::8888"
+
+    def reply(transport, url, headers, jar):
+        assert transport.ip_version == family
+        host = urlsplit(url).hostname
+        if host in ("api.ipify.org", "api6.ipify.org"):
+            assert host == ("api.ipify.org" if family == "4" else "api6.ipify.org")
+            body = address
+        elif host == "ipwho.is":
+            body = json.dumps(dict(success=True, ip=address, country_code="US", latitude=34, longitude=-118))
+        elif host == "trends.google.com":
+            assert family == "4"  # The second worker must use the same country's cache.
+            body = "<rss><channel><item><title>cycle fixture</title></item></channel></rss>"
+        elif url == "https://www.google.com/":
+            body = '{"userLocationCountryCode":"US"}'
+        elif host in ("www.youtube.com", "music.youtube.com"):
+            body = '{"INNERTUBE_CONTEXT_GL":"US"}'
+        else:
+            body = "ok"
+        return 200, {}, body
+
+    sys.argv.extend(["--actions", "1"])
+    with (patch.object(worker.Transport, "_request", reply),
+          patch.object(worker.cffi_requests, "get", side_effect=AssertionError("unexpected curl request")),
+          patch("urllib.request.build_opener", side_effect=AssertionError("unexpected urllib request")),
+          patch("socket.socket", side_effect=AssertionError("unexpected socket"))):
+        worker.main()
+    assert "playwright" not in sys.modules
+    marker = project / ("cycle-" + family)
+    marker.write_text(json.dumps([os.getpid(), os.getppid(), started]), encoding="ascii")
+
+
+def exercise(home, original):
+    from vps_launcher import launcher
+    command = Path("/usr/local/bin/gip")
+    assert command.read_bytes() == launcher(os.getuid())
+    project = home / "google-ip"
+    runtime = project / ".google-ip-vps"
+    runtime.mkdir(parents=True, mode=0o700)
+    (runtime / "state").mkdir(mode=0o700)
+    # Copy the venv, never the installed launcher's or checkout's ownership records.
+    source = original / runtime.name
+    for name in (".owner", ".ready"):
+        shutil.copy2(source / name, runtime / name)
+    shutil.copytree(source / "venv", runtime / "venv", symlinks=True)
+    for path in [*original.glob("*.py"), original / "regions.json", original / "vps.sh"]:
+        name = "cycle_engine.py" if path.name == "reanchor.py" else path.name
+        shutil.copy2(path, project / name)
+    shutil.copytree(original / "seed_keywords", project / "seed_keywords")
+    shutil.copy2(__file__, project / "reanchor.py")
+    env = dict(HOME=str(home), PATH="/usr/local/bin:/usr/bin:/bin", LANG="C.UTF-8")
+
+    def gip(*args, reject=False):
+        result = subprocess.run([command, *args], cwd=home, env=env, timeout=18, text=True,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert (result.returncode != 0) == reject, f"unexpected {args[0]} exit {result.returncode}"
+        return result.stdout
+
+    def await_slot(current, following, timeout):
+        deadline = time.monotonic() + timeout
+        marker = project / ("cycle-" + current)
+        label = "下次启动 IPv" + following
+        while time.monotonic() < deadline:
+            assert not (runtime / "halted").exists(), "offline cycle halted"
+            if marker.exists() and label in (runtime / "schedule.txt").read_text(encoding="utf-8"):
+                status = gip("status")
+                assert "后台运行中" in status and label in status
+                return json.loads(marker.read_text())
+            time.sleep(0.25)
+        raise AssertionError("missing completed IPv" + current + " cycle")
+
+    # Adopt the detached supervisor so the test can reap it even under a shell as PID 1.
+    assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
+    started = time.monotonic()
+    try:
+        gip("start", "--dual-stack", "--interval-minutes", "1", "--jitter-seconds", "0", "--expect-country", "US")
+        first, supervisor, t4 = await_slot("4", "6", 20)
+        assert "已有后台任务" in gip("start", "--dual-stack", reject=True)
+        second, parent, t6 = await_slot("6", "4", 85)
+        elapsed = time.monotonic() - started
+        assert first != second and parent == supervisor and elapsed >= 60 and t6 - t4 >= 55
+        rows = [json.loads(line) for line in (runtime / "state/probe_history.jsonl").read_text().splitlines()]
+        assert [(r["route"], r["ip_version"]) for r in rows] == [("dual", "4"), ("dual", "6")]
+        assert all(r["verdict"] == "OK" and r["session"] == "done" for r in rows)
+        assert [r["requests"]["source"] for r in rows] == ["trends+seed", "cache"]
+        quality = gip("quality")
+        assert quality.count("常规请求成功 1/1") == 2 and quality.count("US 达标") == 2
+        assert "IPv4" in quality and "IPv6" in quality and "cycle fixture" not in quality
+        assert not (runtime / "browsers").exists()
+    finally:
+        gip("stop")
+    assert "后台未运行" in gip("status")
+    assert os.waitpid(supervisor, 0) == (supervisor, 0)
+    assert all(not Path(f"/proc/{pid}").exists() for pid in (first, second, supervisor))
+    assert not list((runtime / "state").glob("active-identity*.json"))
+    gip("uninstall")
+    assert not runtime.exists() and (project / "vps.sh").is_file()
+    print(f"Verified real dual-stack supervisor and two workers in {elapsed:.1f}s: IPv4 then IPv6, "
+          "offline responses, cache reuse, active lock, quality, stop and runtime removal.")
+
+
+if __name__ == "__main__":
+    assert Path("/.dockerenv").exists() and os.getuid() != 0
+    if Path(__file__).name == "reanchor.py":
+        fixture_worker()
+    else:
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root))
+        with TemporaryDirectory(prefix="gip-cycle-") as directory:
+            exercise(Path(directory), root)

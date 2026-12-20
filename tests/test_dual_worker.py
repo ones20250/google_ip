@@ -16,7 +16,8 @@ with patch.object(sys, "path", [str(ROOT), *sys.path]):
     import vps_memory
 
 
-IP4, IP6 = "192.0.2.11", "2001:db8::11"
+# Public unicast fixtures returned by the mock. No packets go to these addresses.
+IP4, IP6 = "8.8.8.8", "2001:4860:4860::8888"
 CITY = ("--region", "US-Los_Angeles", "--actions", "1")
 PRIVATE = "sensitive exception details"
 
@@ -143,3 +144,4 @@ class DualWorkerTest(unittest.TestCase):
                     self.assertEqual(calls[index].args[0], f"https://{host}.ipify.org/")
                 row = json.loads((worker.STATE_DIR / worker.history.HISTORY).read_text(encoding="utf-8"))
                 self.assertEqual((row["ip_version"], row["verdict"]), (family, "ALIGNED"))
+                self.assertEqual(row["route"], "dual")

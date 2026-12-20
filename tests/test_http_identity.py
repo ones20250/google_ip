@@ -60,10 +60,10 @@ class HttpIdentityTest(unittest.TestCase):
         self.curl.get.assert_not_called()
 
     def test_egress_lookup_trends_and_probe_use_the_same_ua(self):
-        ip = "192.0.2.1"
+        ip = "8.8.8.8"
         self.curl.get.side_effect = [
             response(text=ip),
-            response(text='{"ip":"192.0.2.1","success":true,"country_code":"US","latitude":34,"longitude":-118}'),
+            response(text='{"ip":"8.8.8.8","success":true,"country_code":"US","latitude":34,"longitude":-118}'),
             response(text="<rss><channel><item><title>test</title></item></channel></rss>"),
             response(text='{"userLocationCountryCode":"US"}'),
         ]
@@ -85,6 +85,15 @@ class HttpIdentityTest(unittest.TestCase):
         self.curl.get.side_effect = chunks
         url = "https://example.org/"
         self.assertEqual(worker.Transport(body_limit=3).get(url), (429, {}, "abcd", {}))
+        def oversized(url, **kwargs):
+            kwargs["content_callback"](b"long response")
+            return response()
+        self.curl.get.side_effect = oversized
+        with self.assertRaises(worker.ResponseTooLarge):
+            worker.Transport(body_limit=3).get(url)
+        with patch.object(worker.gip_keywords, "MAX_RSS_BYTES", 3), self.assertRaisesRegex(
+                worker.gip_keywords.RefreshError, "oversize"):
+            worker.fetch_trending(self.regions["US-Los_Angeles"])
         self.curl.get.side_effect = None
         self.curl.get.return_value = response(text="abcdef")
         self.assertEqual(worker.Transport().get(url)[2], "abcdef")
@@ -93,7 +102,8 @@ class HttpIdentityTest(unittest.TestCase):
         data.code, data.headers = 200, Message()
         with patch.object(worker, "HAVE_CFFI", False), patch.object(worker.urllib.request, "build_opener") as factory:
             factory.return_value.open.return_value = data
-            self.assertEqual(worker.Transport(body_limit=3).get(url)[2], "abcd")
+            with self.assertRaises(worker.ResponseTooLarge):
+                worker.Transport(body_limit=3).get(url)
 
     def test_urllib_refusal_keeps_protective_stop_even_when_body_would_time_out(self):
         data = BytesIO(b"")

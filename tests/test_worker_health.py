@@ -83,6 +83,33 @@ class WorkerHealthTest(unittest.TestCase):
         self.assertEqual(actual, [("US", "US", "CN_LOCKED"), ("CN", "US", "CN_LOCKED"),
                                   ("CN", None, "ALIGNED")])
 
+    def test_route_selection_is_preserved_across_family_pinning_and_legacy_history(self):
+        self.request.side_effect = [location("CA"), *pages("US")] * 2
+        self.cli("probe", "--expect-country", "US")
+        self.cli("probe", "--expect-country", "US", "--ipv4")
+        rows = self.records()
+        self.assertEqual([(r["route"], r["ip_version"]) for r in rows], [("default", "4"), ("fixed", "4")])
+        for route in ("dual", None):
+            row = rows[1].copy()
+            if route:
+                row["route"] = route
+            else:
+                del row["route"]
+            with self.history.open("a", encoding="utf-8") as out:
+                print(json.dumps(row), file=out)
+        for report in (worker.history.quality, worker.history.report):
+            out = StringIO()
+            with redirect_stdout(out):
+                report(self.state)
+            for label in ("默认出口 IPv4", "指定线路 IPv4", "双栈轮换 IPv4", "历史未区分线路 IPv4"):
+                self.assertEqual(out.getvalue().count(label), 1)
+        out = StringIO()
+        with redirect_stdout(out):
+            worker.history.quality(self.state)
+        self.assertIn("IP 库估计 CA", out.getvalue())
+        self.assertIn("页面固定期望 US 达标", out.getvalue())
+        self.assertIn("IP 库估计与三路页面读数不同", out.getvalue())
+
     def test_only_connectivity_success_is_partial_even_with_three_matching_pages(self):
         with (patch.object(worker, "_ok_streak", return_value=(14, datetime.now(timezone.utc) - timedelta(days=4))),
               patch.object(worker, "pick_kind", side_effect=["search", "news", "maps", "eco", "netprobe"])):
