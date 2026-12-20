@@ -186,6 +186,9 @@ def _show_one(label, info):
     print("最近取得地区读数", _text(info.get("evidence")), "连续失败", count if type(count) is int else "-")
 
 
+MAX_GAP = timedelta(hours=12)
+
+
 def reading(row):
     signals = row.get("signals")
     google = signals.get("google") if isinstance(signals, dict) else None
@@ -195,6 +198,20 @@ def reading(row):
 
 def _country(value):
     return value if isinstance(value, str) and len(value) == 2 and value.isascii() and value.isalpha() else "-"
+
+
+def consistent(row, target):
+    """A success label alone does not establish three matching country readings."""
+    if target == "":
+        target = None  # report group keys represent an unset expectation with an empty string
+    google, premium, music, _ = reading(row)
+    if _country(google) == "-" or not google == premium == music:
+        return False
+    if row.get("expected_country", target) != target:
+        return False
+    if not target:
+        return row.get("verdict") == "ALIGNED"
+    return google == target and row.get("verdict") == "OK"
 
 
 def _target_result(row):
@@ -322,8 +339,8 @@ def summary(state):
         group = groups.setdefault(key, dict(first=rec, start=stamp, count=0, last=rec, end=stamp))
         gap = stamp - group["end"]
         last = group["last"]
-        if (recent.get(key[:5]) != key or not timedelta(0) <= gap <= timedelta(hours=12)
-                or rec.get("verdict") not in ("OK", "ALIGNED")
+        if (recent.get(key[:5]) != key or not timedelta(0) <= gap <= MAX_GAP
+                or not consistent(rec, target) or not consistent(last, target)
                 or any(rec.get(k) != last.get(k) for k in ("jump", "yt_premium", "yt_music", "verdict"))):
             group["start"] = stamp
         recent[key[:5]] = key
@@ -353,7 +370,7 @@ def report(state):
         row = item["last"]
         if not legacy:
             print("最近样本的固定期望", _target_result(row))
-        if row.get("verdict") in ("OK", "ALIGNED"):
+        if consistent(row, target):
             minutes = int((item["end"] - item["start"]).total_seconds() // 60)
             print("该组相同读数截至最近样本持续", minutes, "分钟（相邻不超过 12 小时）")
         browser = row.get("browser")

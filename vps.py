@@ -563,12 +563,15 @@ def launch(args, active, control, original=False):
                 finally:
                     if not STATE.is_symlink():
                         identity_state.clear(STATE)
-            except BaseException:
-                import traceback
-                traceback.print_exc(file=errors)
-                errors.flush()
-                HALTED.touch()
-                os._exit(1)
+            except BaseException as error:
+                # Never persist arbitrary exception text, command arguments or a stack trace.
+                reason = ("后台文件或进程操作失败，请检查权限和剩余空间" if isinstance(error, OSError)
+                          else "后台任务异常中止，请核对运行环境和配置")
+                try:
+                    HALTED.write_text(reason, encoding="utf-8")
+                    print(reason, file=errors, flush=True)
+                finally:
+                    os._exit(1)
             os._exit(0)
         os.close(writer)
         with os.fdopen(reader, "rb") as ready:
@@ -586,7 +589,8 @@ def stop(active):
         if lock(active):
             return
         time.sleep(0.1)
-    raise SystemExit("任务仍在运行，未删除任何数据。请稍后重试。")
+    raise SystemExit("任务仍在运行，未删除任何数据。请检查 gip status，待子进程结束后重试。"
+                     "若一直在等待，请核对内核 pidfd 和 /proc 访问权限。")
 
 
 def tail(path):
@@ -628,9 +632,10 @@ def dispatch(action, args, control, original=False):
         return history.quality(state)
     if action == "keywords":
         import gip_keywords
-        from reanchor import MAP_LOCAL_TERMS, load_regions
+        from reanchor import COUNTRY_LANGUAGE, MAP_LOCAL_TERMS, load_regions
         return gip_keywords.report(BASE, state, args[0] if args else None,
-                                   regions=load_regions(), map_terms=MAP_LOCAL_TERMS)
+                                   regions=load_regions(), map_terms=MAP_LOCAL_TERMS,
+                                   country_languages=COUNTRY_LANGUAGE)
     if action == "logs":
         tail(state / "reanchor.log")
         return tail(HOME / "worker.log")
@@ -657,8 +662,11 @@ def dispatch(action, args, control, original=False):
                     print("已安装，后台未运行。" if ready else "安装未完成。")
             else:
                 end = UNTIL.read_text(encoding="utf-8") if UNTIL.is_file() else ""
-                print("后台运行中。", end if end == "持续运行" else "计划结束时间 " + end)
-                if PLAN.is_file():
+                if STOP.exists():
+                    print("正在停止，等待受管进程退出。完成前不会删除运行数据。")
+                else:
+                    print("后台运行中。", end if end == "持续运行" else "计划结束时间 " + end)
+                if not STOP.exists() and PLAN.is_file():
                     print(PLAN.read_text(encoding="utf-8"))
             print("浏览器已安装。" if BROWSER_READY.is_file() else "浏览器未安装。")
             history.show_health(STATE)
@@ -756,5 +764,5 @@ def main(argv):
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except (OSError, subprocess.CalledProcessError, OverflowError) as error:
-        sys.exit(f"操作失败，请检查 Python、venv、网络和文件权限。{error}")
+    except (OSError, subprocess.CalledProcessError, OverflowError):
+        sys.exit("操作失败，请检查 Python、venv、网络、可用空间和文件权限。")

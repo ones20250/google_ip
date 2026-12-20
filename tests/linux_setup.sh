@@ -74,10 +74,13 @@ grep -F '离线自检' "$work/offline"
 grep -F '仅检查 HTTP，未启动浏览器' "$work/offline"
 grep -F 'HTTP UA 与配置    一致' "$work/offline"
 gip keywords US | grep -F '国家 US 本地种子 100'
+gip keywords IT | grep -F '国家 IT 本地种子 16'
 if gip keywords 'US/../../'; then echo 'Unvalidated country argument'; exit 1; fi
 if gip quality --browser; then echo 'Unexpected browser argument'; exit 1; fi
 printf '15\n16\n0\n' | gip menu > "$work/diagnostics"
 grep -F '词库状态（本机离线' "$work/diagnostics"
+grep -F '全部适配国家及地区种子覆盖 71/71' "$work/diagnostics"
+grep -F '缺少地图设施词的全部适配语言 0 种' "$work/diagnostics"
 grep -F '暂无地区采样记录' "$work/diagnostics"
 test ! -e "$runtime/state/kw_US.json"
 test ! -e "$runtime/browsers"

@@ -203,17 +203,37 @@ def _dated(words):
     return sum(bool(re.search(r"(?<!\d)(?:19|20)\d\d(?!\d)", word)) for word in words)
 
 
-def report(base, state, country=None, *, regions, map_terms):
+def report(base, state, country=None, *, regions, map_terms, country_languages=None):
     """Read only local metadata. Never print a query, location, file name or remote error body."""
     print("词库状态（本机离线，按国家共用，时间为 UTC）")
     codes = [_country(country)] if country is not None else _recent(state)
+    # A same-country city preset takes precedence over the national fallback.
+    languages = {}
+    for region in regions.values():
+        languages.setdefault(_country(region["country"]), set()).add(region["hl"].split("-")[0].lower())
+    presets = set(languages)
+    for code, tag in (country_languages or {}).items():
+        languages.setdefault(_country(code), {tag.split("-")[0].lower()})
     if country is None:
-        presets = {_country(r["country"]) for r in regions.values()}
-        languages = {r["hl"].split("-")[0].lower() for r in regions.values()}
-        groups = [_seeds(base, code) for code in sorted(presets)]
-        print("预设国家及地区种子覆盖", f"{sum(bool(group) for group in groups)}/{len(groups)}",
-              "共", sum(map(len, groups)), "条，含年份待复核", sum(map(_dated, groups)), "条")
-        print("缺少地图设施词的预设语言", len(languages - map_terms.keys()), "种")
+        stats = {}
+        for code in languages:
+            words = _seeds(base, code)
+            stats[code] = len(words), _dated(words)
+
+        def coverage(label, group):
+            counts = [stats[code][0] for code in group]
+            dated = sum(stats[code][1] for code in group)
+            print(label + "国家及地区种子覆盖", f"{sum(map(bool, counts))}/{len(counts)}",
+                  "共", sum(counts), "条，含年份待复核", dated, "条")
+            tags = {tag for code in group for tag in languages[code]}
+            print("缺少地图设施词的" + label + "语言", len(tags - map_terms.keys()), "种")
+
+        coverage("预设", presets)
+        if presets != languages.keys():
+            coverage("全部适配", languages)
+        missing = sorted("GB" if code == "UK" else code for code, (count, _) in stats.items() if not count)
+        if missing:
+            print("无可用本地种子", "、".join(missing))
     if not codes:
         print("暂无词库缓存。可用 gip keywords US 等命令查看本地种子。")
         return
@@ -222,8 +242,7 @@ def report(base, state, country=None, *, regions, map_terms):
     for code in codes:
         seeds = _seeds(base, code)
         print("国家", "GB" if code == "UK" else code, "本地种子", len(seeds), "条，含年份待复核", _dated(seeds), "条")
-        languages = {r["hl"].split("-")[0].lower() for r in regions.values() if r["country"] == code}
-        if languages - map_terms.keys():
+        if languages.get(code, set()) - map_terms.keys():
             print("预设语言缺少地图设施词，会使用英语。")
         snap = _cached(state / f"kw_{code}.json", code)
         if snap is None:

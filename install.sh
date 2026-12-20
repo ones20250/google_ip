@@ -82,7 +82,7 @@ install_google_ip() (
     fi
     if (( EUID == 0 )); then
         echo '2/3 下载并校验 root 管理入口'
-        local digest=5674d3785c4b82e86a33931dbd0a5629b37188192c25a9dff112a07d78e75041 work
+        local digest=277ec9d64cc02094298af0d0fb3712a7ae8e071b324261700d2d66de3b47bc35 work
         work=$(mktemp -d /tmp/gip-install.XXXXXXXX)
         trap 'rm -f -- "$work/gip_root.py"; rmdir -- "$work"' EXIT
         /usr/bin/curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 \

@@ -111,7 +111,8 @@ class WorkerHealthTest(unittest.TestCase):
         self.assertIn("IP 库估计与三路页面读数不同", out.getvalue())
 
     def test_only_connectivity_success_is_partial_even_with_three_matching_pages(self):
-        with (patch.object(worker, "_ok_streak", return_value=(14, datetime.now(timezone.utc) - timedelta(days=4))),
+        now = datetime.now(timezone.utc)
+        with (patch.object(worker, "_ok_streak", return_value=(14, now - timedelta(days=4), now)),
               patch.object(worker, "pick_kind", side_effect=["search", "news", "maps", "eco", "netprobe"])):
             self.request.side_effect = [WORDS, (500, {}, ""), (503, {}, ""), TimeoutError(),
                                         (500, {}, ""), (204, {}, "")] + pages("US")

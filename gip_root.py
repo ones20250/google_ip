@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -20,6 +21,7 @@ BASE = Path("/var/lib/google-ip")
 HOME = BASE / "home"
 SRC = HOME / "google-ip"
 RECORD = BASE / "owner.json"
+DRAFT = BASE / ".owner.next"
 COMMANDS = (Path("/usr/local/bin/gip"), Path("/usr/local/sbin/gip"))
 COMMAND = COMMANDS[0]
 REPO = "https://github.com/ones20250/google_ip.git"
@@ -61,6 +63,7 @@ def select_command():
         directory(parent)
     if exists(BASE):
         directory(BASE)
+        require(exists(RECORD), "专属目录缺少归属记录，已保留。请先核对 /var/lib/google-ip 和 gip-runner。")
         root_file(RECORD, 0o600)
         stored = json.loads(RECORD.read_text(encoding="utf-8"))["command"]
         for candidate in COMMANDS:
@@ -95,10 +98,11 @@ def lookup(getter):
         return None
 
 
-def account(check_lock=True):
+def account(check_lock=True, tag=None):
     user = lookup(pwd.getpwnam)
     group = lookup(grp.getgrnam)
-    require(user and group and user.pw_uid > 0 and user.pw_gid == group.gr_gid > 0 and
+    require(user and group and (tag is None or user.pw_gecos == tag) and
+            user.pw_uid > 0 and user.pw_gid == group.gr_gid > 0 and
             user.pw_shell == SHELL and user.pw_dir == str(HOME) and not group.gr_mem
             and set(os.getgrouplist(ACCOUNT, user.pw_gid)) == {user.pw_gid}
             and not any(p.pw_name != ACCOUNT and p.pw_gid == user.pw_gid for p in pwd.getpwall()),
@@ -109,9 +113,9 @@ def account(check_lock=True):
     return [user.pw_uid, user.pw_gid]
 
 
-def remove_account(ids, rollback=False):
+def remove_account(ids, rollback=False, tag=None):
     if lookup(pwd.getpwnam):
-        require(account(check_lock=not rollback) == ids, "账号标识已变化，已保留。")
+        require(account(check_lock=not rollback, tag=tag) == ids, "账号标识已变化，已保留。")
         subprocess.run(["/usr/sbin/userdel", ACCOUNT], env=SYSTEM, check=True)
     require(not lookup(pwd.getpwnam) and not any(p.pw_uid == ids[0] or p.pw_gid == ids[1]
                                                 for p in pwd.getpwall()), "账号或组仍在使用，已停止清理。")
@@ -123,45 +127,131 @@ def remove_account(ids, rollback=False):
     require(not lookup(grp.getgrnam), "专属组仍存在，请检查账号配置。")
 
 
+def write_record(stream, record):
+    stream.write(json.dumps(record).encode())
+    stream.flush()
+    os.fsync(stream.fileno())
+
+
 def save(record):
+    if "draft" in record:
+        # The first checkpoint has a pre-registered inode. A kill during its
+        # write cannot strand an unknown temp file or invalidate owner.json.
+        root_file(DRAFT, 0o600)
+        require(identity(DRAFT) == record.pop("draft"), "安装暂存记录已替换，已保留。")
+        with DRAFT.open("wb") as stream:
+            write_record(stream, record)
+        DRAFT.replace(RECORD)
+        return
     with tempfile.NamedTemporaryFile(dir=BASE, delete=False) as stream:
         path = Path(stream.name)
         try:
-            stream.write(json.dumps(record).encode())
-            stream.flush()
-            os.fsync(stream.fileno())
+            write_record(stream, record)
             path.replace(RECORD)
         finally:
             path.unlink(missing_ok=True)
 
 
-def provision():
+def publish(source, target, expected):
+    # Siblings on the same filesystem. No clobber even when another installer
+    # creates the destination after our initial checks. mv -n may return success on a skip.
+    require(not exists(target), f"目标已存在，未覆盖 {target}")
+    subprocess.run(["/usr/bin/mv", "-Tn", "--", source, target], check=True, env=SYSTEM)
+    require(not exists(source) and identity(target) == expected, f"无法确认安装路径，已停止 {target}")
+
+
+def provision(revision):
     require(not exists(COMMAND) and not lookup(pwd.getpwnam) and not lookup(grp.getgrnam),
             "已有 gip 命令或 gip-runner 账号、组，未覆盖。请核对已有安装。")
+    # Register every inode before exposing a fixed path or creating an account.
+    # A kill before publication may leave private staging paths, never an unmarked
+    # /var/lib/google-ip, public command, account or source directory.
+    tag = "gip-" + secrets.token_hex(16)
+    stage = BASE.with_name("." + tag)
+    pending = COMMAND.with_name("." + tag)
+    home = stage / HOME.name
+    source = home / SRC.name
+    marker = stage / RECORD.name
+    draft = stage / DRAFT.name
     with ExitStack() as rollback:
-        BASE.mkdir(mode=0o700)
-        rollback.callback(BASE.rmdir)
-        BASE.chmod(0o711)
-        subprocess.run(["/usr/sbin/useradd", "--system", "--user-group", "--no-create-home",
-                        "--no-log-init", "--shell", SHELL, "--home-dir", HOME, ACCOUNT],
-                       env=SYSTEM, check=True)
-        user = pwd.getpwnam(ACCOUNT)
-        ids = [user.pw_uid, user.pw_gid]
-        rollback.callback(remove_account, ids, True)
-        require(account() == ids, "账号创建后身份不一致。")
-        HOME.mkdir(mode=0o700)
-        rollback.callback(HOME.rmdir)
-        os.chown(HOME, *ids)
+        for path in (stage, home, source):
+            path.mkdir(mode=0o700)
+            rollback.callback(path.rmdir)
         data = Path(__file__).read_bytes()
-        with COMMAND.open("xb") as target:
-            rollback.callback(COMMAND.unlink)
+        with pending.open("xb") as target:
+            rollback.callback(pending.unlink)
             target.write(data)
             target.flush()
             os.fchmod(target.fileno(), 0o700)
-        save({"ids": ids, "base": identity(BASE), "home": identity(HOME),
-              "launcher": identity(COMMAND), "digest": hashlib.sha256(data).hexdigest(),
-              "source": None, "phase": "empty", "command": str(COMMAND)})
+            os.fsync(target.fileno())
+        draft.touch(mode=0o600, exist_ok=False)
+        rollback.callback(draft.unlink)
+        record = {"phase": "preparing", "tag": tag, "revision": revision,
+                  "base": identity(stage), "home": identity(home), "source": identity(source), "draft": identity(draft),
+                  "command": str(COMMAND), "launcher": identity(pending),
+                  "digest": hashlib.sha256(data).hexdigest()}
+        with marker.open("xb") as stream:
+            rollback.callback(marker.unlink)
+            write_record(stream, record)
+        publish(stage, BASE, record["base"])
         rollback.pop_all()
+
+
+def resume_provision(record, revision, pinned):
+    tag = record["tag"]
+    require(re.fullmatch("gip-[0-9a-f]{32}", tag) and record["base"] == identity(BASE)
+            and record["command"] == str(COMMAND), "安装登记与实际路径不符，未接管。")
+    require(not pinned or record["revision"] in (revision, None), "请用上次安装的提交编号重试。")
+    pending = COMMAND.with_name("." + tag)
+    launcher = pending if exists(pending) else COMMAND
+    require(launcher == COMMAND or not exists(COMMAND), "已有同名命令，已保留。")
+    root_file(DRAFT, 0o600)
+    root_file(launcher, 0o700)
+    require(identity(launcher) == record["launcher"] and
+            hashlib.sha256(launcher.read_bytes()).hexdigest() == record["digest"]
+            == hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "管理入口或版本已变化，请用上次安装脚本重试。")
+    require(identity(HOME) == record["home"] and identity(SRC) == record["source"]
+            and identity(DRAFT) == record["draft"]
+            and set(BASE.iterdir()) == {RECORD, HOME, DRAFT} and set(HOME.iterdir()) == {SRC}
+            and not any(SRC.iterdir()), "未完成安装的目录已变化，已保留。")
+    if not lookup(pwd.getpwnam):
+        require(launcher == pending and not lookup(grp.getgrnam), "账号或组状态异常，已保留。")
+        directory(HOME)
+        directory(SRC)
+        subprocess.run(["/usr/sbin/useradd", "--system", "--user-group", "--no-create-home",
+                        "--no-log-init", "--shell", SHELL, "--home-dir", HOME,
+                        "--comment", tag, ACCOUNT], env=SYSTEM, check=True)
+        user = pwd.getpwnam(ACCOUNT)
+        try:
+            require(account(tag=tag) == [user.pw_uid, user.pw_gid], "账号创建后身份不一致。")
+        except (SystemExit, OSError, subprocess.CalledProcessError):
+            remove_account([user.pw_uid, user.pw_gid], rollback=True, tag=tag)
+            SRC.rmdir()
+            HOME.rmdir()
+            pending.unlink()
+            DRAFT.unlink()
+            RECORD.unlink()
+            BASE.rmdir()
+            raise
+    # A matching name, shell and home are not ownership evidence. useradd writes
+    # the unique installation tag in the same account record as the UID and GID.
+    ids = account(tag=tag)
+    require(record["revision"] or revision, "请重新执行一键安装命令，以核实源码版本。")
+    if HOME.lstat().st_uid == 0:
+        directory(HOME)
+        if SRC.lstat().st_uid == 0:
+            directory(SRC)
+            os.chown(SRC, *ids)
+        directory(SRC, ids[0])
+        os.chown(HOME, *ids)
+    directory(HOME, ids[0])
+    directory(SRC, ids[0])
+    BASE.chmod(0o711)
+    if launcher == pending:
+        publish(pending, COMMAND, record["launcher"])
+    record.update(ids=ids, phase="cloning", revision=record["revision"] or revision)
+    save(record)
 
 
 def verify():
@@ -171,6 +261,7 @@ def verify():
     record = json.loads(RECORD.read_text(encoding="utf-8"))
     require(record["base"] == identity(BASE) and record["command"] == str(COMMAND),
             "管理目录与原记录不符，已保留。")
+    require(record["phase"] != "preparing", "首次安装尚未完成，请重新执行原安装命令。")
     retiring = record["phase"] == "retiring"
     if not retiring or exists(COMMAND):
         root_file(COMMAND, 0o700)
@@ -178,7 +269,7 @@ def verify():
                 and record["digest"] == hashlib.sha256(COMMAND.read_bytes()).hexdigest(),
                 "管理入口与原记录不符，已保留。")
     if not retiring or lookup(pwd.getpwnam):
-        require(record["ids"] == account(), "账号与原记录不符，已保留。")
+        require(record["ids"] == account(tag=record.get("tag")), "账号与原记录不符，已保留。")
     if retiring:
         require(not exists(HOME), "专属家目录重新出现，已停止清理。")
         return record
@@ -283,7 +374,7 @@ def finalize(record):
     # Record the transition before userdel. A retry may find just the private group.
     record.update(phase="retiring")
     save(record)
-    remove_account(record["ids"])
+    remove_account(record["ids"], tag=record.get("tag"))
     COMMAND.unlink(missing_ok=True)
     RECORD.unlink()
     BASE.rmdir()
@@ -306,8 +397,16 @@ def manage(args):
         lock = os.open(BASE.parent, os.O_RDONLY | os.O_DIRECTORY)
         stack.callback(os.close, lock)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if installing and not exists(BASE):
-            provision()
+        if installing:
+            revision = args[2] if len(args) == 4 else None
+            pinned = args[-1] == "yes"
+            if not exists(BASE):
+                provision(revision)
+            directory(BASE)
+            root_file(RECORD, 0o600)
+            initial = json.loads(RECORD.read_text(encoding="utf-8"))
+            if initial["phase"] == "preparing":
+                resume_provision(initial, revision, pinned)
         record = verify()
         if record["phase"] == "retiring":
             require(installing or args == ["uninstall"], "上次卸载未完成，请执行 gip uninstall。")
@@ -316,7 +415,7 @@ def manage(args):
                 raise SystemExit("已完成上次卸载，如需安装请重新执行安装命令。")
             return 0
         if installing:
-            setup(record, args[1], args[2] if len(args) == 4 else None, args[-1] == "yes")
+            setup(record, args[1], revision, pinned)
             print(f"管理命令已就绪 {COMMAND}")
             return 0
         if args == ["uninstall"] and (record["phase"] == "removing" or not exists(SRC)):

@@ -10,10 +10,11 @@ _LABELS = {
     "AE": "United Arab Emirates|الإمارات العربية المتحدة|阿联酋|阿聯酋", "AR": "Argentina|阿根廷",
     "AT": "Austria|Österreich|奥地利|奧地利", "AU": "Australia|澳大利亚|澳洲|澳大利亞",
     "AZ": "Azerbaijan|Azərbaycan|阿塞拜疆|亞塞拜然",
-    "BD": "Bangladesh|孟加拉国|孟加拉國", "BG": "Bulgaria|保加利亚|保加利亞",
+    "BD": "Bangladesh|বাংলাদেশ|孟加拉国|孟加拉國", "BG": "Bulgaria|България|保加利亚|保加利亞",
     "BE": "Belgium|Belgique|België|Belgien|比利时|比利時", "BR": "Brazil|Brasil|巴西",
     "CA": "Canada|加拿大", "CH": "Switzerland|Schweiz|Suisse|Svizzera|瑞士", "CL": "Chile|智利",
-    "CN": "China|Mainland China|中国|中國|中国大陆|中國大陸", "CO": "Colombia|哥伦比亚|哥倫比亞",
+    "CN": "China|Mainland China|中国|中國|中国大陆|中國大陸|Cina|Çin|Chine|Китай|중국|الصين",
+    "CO": "Colombia|哥伦比亚|哥倫比亞",
     "CZ": "Czechia|Czech Republic|Česko|Česká republika|捷克",
     "DE": "Germany|Deutschland|德国|德國", "DK": "Denmark|Danmark|丹麦|丹麥",
     "EE": "Estonia|Eesti|爱沙尼亚|愛沙尼亞", "EG": "Egypt|مصر|埃及",
@@ -26,7 +27,7 @@ _LABELS = {
     "IT": "Italy|Italia|意大利|義大利", "JP": "Japan|日本", "KE": "Kenya|肯尼亚|肯亞",
     "KH": "Cambodia|柬埔寨", "KR": "South Korea|대한민국|韩国|韓國|南韓", "LA": "Laos|老挝|寮國",
     "LT": "Lithuania|Lietuva|立陶宛", "LV": "Latvia|Latvija|拉脱维亚|拉脫維亞",
-    "MM": "Myanmar|缅甸|緬甸", "MN": "Mongolia|蒙古", "MO": "Macao|Macau|澳门|澳門",
+    "MM": "Myanmar|缅甸|緬甸", "MN": "Mongolia|Монгол|Монгол Улс|蒙古", "MO": "Macao|Macau|澳门|澳門",
     "MX": "Mexico|México|墨西哥",
     "MY": "Malaysia|马来西亚|馬來西亞", "NG": "Nigeria|尼日利亚|奈及利亞",
     "NL": "Netherlands|Nederland|荷兰|荷蘭", "NO": "Norway|Norge|Noreg|挪威", "NP": "Nepal|尼泊尔|尼泊爾",
@@ -37,26 +38,118 @@ _LABELS = {
     "SA": "Saudi Arabia|المملكة العربية السعودية|沙特阿拉伯|沙烏地阿拉伯",
     "SE": "Sweden|Sverige|瑞典", "SG": "Singapore|新加坡",
     "SI": "Slovenia|Slovenija|斯洛文尼亚|斯洛維尼亞", "SK": "Slovakia|Slovensko|斯洛伐克",
-    "TH": "Thailand|泰国|泰國", "TR": "Turkey|Türkiye|土耳其", "TW": "Taiwan|台湾|台灣|臺灣|臺湾",
-    "UA": "Ukraine|Україна|乌克兰|烏克蘭", "US": "United States|United States of America|USA|美国|美國",
-    "UY": "Uruguay|乌拉圭|烏拉圭", "VN": "Vietnam|越南", "ZA": "South Africa|南非",
+    "TH": "Thailand|ประเทศไทย|ไทย|泰国|泰國", "TR": "Turkey|Türkiye|土耳其", "TW": "Taiwan|台湾|台灣|臺灣|臺湾",
+    "UA": "Ukraine|Україна|乌克兰|烏克蘭",
+    "US": ("United States|United States of America|USA|美国|美國|Stati Uniti|Estados Unidos|États-Unis"
+           "|Amerika Birleşik Devletleri|Vereinigte Staaten|アメリカ合衆国|미국|الولايات المتحدة"),
+    "UY": "Uruguay|乌拉圭|烏拉圭", "VN": "Vietnam|Việt Nam|越南", "ZA": "South Africa|南非",
 }
 _COUNTRY = {label.casefold(): code for code, labels in _LABELS.items() for label in labels.split("|")}
 _STATES = set("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT "
               "NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split())
+# Explicit source phrases only. In each language the three fields are IP,
+# device and activity respectively. A bare mention of IP is not evidence.
+_SOURCE_PHRASES = {
+    "ar": ("من عنوان IP الخاص بك|استنادًا إلى عنوان IP الخاص بك|بناءً على عنوان IP الخاص بك",
+           "من جهازك|استنادًا إلى جهازك", "من نشاطك السابق|استنادًا إلى نشاطك السابق"),
+    "az": ("IP ünvanınıza əsasən|IP ünvanınızdan",
+           "Cihazınızdan", "Əvvəlki fəaliyyətinizə əsasən"),
+    "bg": ("Въз основа на IP адреса ви|От IP адреса ви",
+           "От устройството ви", "Въз основа на предишната ви активност"),
+    "cs": ("Podle vaší IP adresy|Z vaší IP adresy|Na základě vaší IP adresy",
+           "Z vašeho zařízení", "Podle vaší předchozí aktivity"),
+    "da": ("Ud fra din IP-adresse|Baseret på din IP-adresse|Fra din IP-adresse",
+           "Fra din enhed", "Baseret på din tidligere aktivitet"),
+    "de": ("Anhand deiner IP-Adresse|Anhand Ihrer IP-Adresse|Von deiner IP-Adresse|Von Ihrer IP-Adresse",
+           "Von deinem Gerät|Von Ihrem Gerät|Anhand deines Geräts|Anhand Ihres Geräts",
+           "Anhand deiner bisherigen Aktivitäten|Anhand Ihrer bisherigen Aktivitäten"),
+    "el": ("Με βάση τη διεύθυνση IP σας|Από τη διεύθυνση IP σας",
+           "Από τη συσκευή σας", "Με βάση την προηγούμενη δραστηριότητά σας"),
+    "en": ("From your internet address|From your IP address|Based on your internet address|Based on your IP address|Based on your IP",
+           "From your device|Based on your device|From your precise location|Based on your precise location",
+           "From your past activity|From your recent activity|From your search history|Based on your past activity|Based on your recent activity|Based on your search history"),
+    "es": ("Según tu dirección IP|Según su dirección IP|De tu dirección IP|De su dirección IP|Basado en tu dirección IP|Basado en su dirección IP",
+           "Desde tu dispositivo|De tu dispositivo|De su dispositivo|Según tu dispositivo",
+           "Según tu actividad anterior|Según tu actividad pasada|De tu actividad anterior|De tu actividad pasada"),
+    "et": ("Teie IP-aadressi põhjal|Teie IP-aadressi järgi",
+           "Teie seadmest", "Teie varasema tegevuse põhjal"),
+    "fi": ("IP-osoitteesi perusteella|IP-osoitteen perusteella",
+           "Laitteeltasi|Laitteesi perusteella", "Aiemman toimintasi perusteella"),
+    "fr": ("D'après votre adresse IP|Selon votre adresse IP|À partir de votre adresse IP",
+           "Depuis votre appareil|D'après votre appareil|À partir de votre appareil",
+           "D'après votre activité passée|Selon votre activité passée|À partir de votre activité passée"),
+    "he": ("לפי כתובת ה-IP שלך|על סמך כתובת ה-IP שלך|מכתובת ה-IP שלך",
+           "מהמכשיר שלך", "על סמך הפעילות הקודמת שלך"),
+    "hr": ("Na temelju vaše IP adrese|Prema vašoj IP adresi",
+           "S vašeg uređaja", "Na temelju vaše prethodne aktivnosti"),
+    "hu": ("Az Ön IP-címe alapján|Az IP-címed alapján|Az IP-cím alapján",
+           "Az Ön eszközéről|Az eszközödről", "Korábbi tevékenységei alapján"),
+    "id": ("Berdasarkan alamat IP Anda|Dari alamat IP Anda",
+           "Dari perangkat Anda", "Berdasarkan aktivitas Anda sebelumnya|Dari aktivitas Anda sebelumnya"),
+    "is": ("Byggt á IP-tölunni þinni|Út frá IP-tölunni þinni",
+           "Úr tækinu þínu", "Byggt á fyrri virkni þinni"),
+    "it": ("In base al tuo indirizzo IP|Dal tuo indirizzo IP",
+           "Dal tuo dispositivo|In base al tuo dispositivo",
+           "In base alle tue attività passate|In base alla tua attività passata|Dalle tue attività passate"),
+    "ja": ("IP アドレスから|IPアドレスから", "デバイスから|デバイスに基づく|お使いのデバイスから",
+           "過去のアクティビティに基づく|過去のアクティビティから"),
+    "ko": ("IP 주소에서", "기기에서|내 기기에서|기기 기반", "이전 활동 기반|과거 활동 기반"),
+    "lt": ("Pagal jūsų IP adresą|Remiantis jūsų IP adresu",
+           "Iš jūsų įrenginio", "Pagal ankstesnę jūsų veiklą"),
+    "lv": ("Pamatojoties uz jūsu IP adresi|Pēc jūsu IP adreses",
+           "No jūsu ierīces", "Pamatojoties uz jūsu iepriekšējām darbībām"),
+    "mn": ("Таны IP хаягт үндэслэн|Таны IP хаягаас",
+           "Таны төхөөрөмжөөс", "Таны өмнөх үйл ажиллагаанд үндэслэн"),
+    "nb": ("Basert på IP-adressen din|Fra IP-adressen din",
+           "Fra enheten din", "Basert på tidligere aktivitet"),
+    "nl": ("Op basis van je IP-adres|Op basis van uw IP-adres|Via je IP-adres",
+           "Via je apparaat|Vanaf je apparaat|Vanaf uw apparaat", "Op basis van je eerdere activiteit"),
+    "pl": ("Na podstawie Twojego adresu IP|Na podstawie adresu IP",
+           "Z Twojego urządzenia", "Na podstawie Twojej wcześniejszej aktywności"),
+    "pt": ("Com base no seu endereço IP|Do seu endereço IP|Com base no seu endereço de IP",
+           "Do seu dispositivo|Com base no seu dispositivo",
+           "Com base na sua atividade anterior|Com base nas suas atividades anteriores"),
+    "ro": ("Pe baza adresei tale IP|Pe baza adresei IP|De la adresa ta IP",
+           "De pe dispozitivul tău", "Pe baza activității tale anterioare"),
+    "ru": ("По вашему IP-адресу|По IP-адресу|На основе вашего IP-адреса|На основе IP-адреса",
+           "С вашего устройства|По данным вашего устройства",
+           "На основе ваших предыдущих действий|На основе предыдущих действий"),
+    "sk": ("Na základe vašej adresy IP|Podľa vašej adresy IP",
+           "Z vášho zariadenia", "Na základe vašej predchádzajúcej aktivity"),
+    "sl": ("Na podlagi vašega naslova IP|Glede na vaš naslov IP",
+           "Iz vaše naprave", "Na podlagi vaše pretekle dejavnosti"),
+    "sr": ("На основу ваше IP адресе|Na osnovu vaše IP adrese",
+           "Са вашег уређаја|Sa vašeg uređaja", "На основу ваших претходних активности|Na osnovu vaših prethodnih aktivnosti"),
+    "sv": ("Baserat på din IP-adress|Utifrån din IP-adress|Från din IP-adress",
+           "Från din enhet", "Baserat på din tidigare aktivitet"),
+    "th": ("จากที่อยู่ IP ของคุณ|อิงตามที่อยู่ IP ของคุณ",
+           "จากอุปกรณ์ของคุณ", "จากกิจกรรมที่ผ่านมาของคุณ"),
+    "tr": ("IP adresinizden|IP adresinize göre|IP adresinize dayanarak|IP adresinize dayalı olarak",
+           "Cihazınızdan|Cihazınıza göre",
+           "Geçmiş etkinliğinize göre|Geçmiş etkinliklerinize göre|Geçmiş etkinliklerinizden|Geçmiş etkinliğinizden"),
+    "uk": ("За вашою IP-адресою|За IP-адресою",
+           "З вашого пристрою", "На основі ваших попередніх дій"),
+    "ur": ("آپ کے IP پتے کی بنیاد پر|آپ کے IP پتے سے",
+           "آپ کے آلے سے", "آپ کی پچھلی سرگرمی کی بنیاد پر"),
+    "vi": ("Dựa trên địa chỉ IP của bạn|Từ địa chỉ IP của bạn",
+           "Từ thiết bị của bạn", "Dựa trên hoạt động trước đây của bạn"),
+}
+
+
+def _source_words(index):
+    phrases = {text for row in _SOURCE_PHRASES.values() for text in row[index].split("|")}
+    choices = (re.escape(s).replace("IP\\-", "IP[-‐‑ ]").replace("'", "['’]")
+               for s in sorted(phrases, key=lambda s: (-len(s), s)))
+    return r"(?<!\w)(?:" + "|".join(choices) + r")(?!\w)"
+
+
+# CJK labels may be adjacent to the place, without word boundaries.
+_ZH_PREFIX = r"(?:是?根[据據]|[来來]自|依[据據])\s*[您你]?的?\s*"
 _SOURCE = re.compile(
-    r"(?P<ip>\b(?:(?:from|based on) your (?:internet|IP) address|based on your IP)\b"
-    r"|(?:是?根[据據]|[来來]自|依[据據])\s*[您你]?的?\s*IP\s*(?:地址|位址)"
-    r"|IP\s*アドレスに基づく|IP\s*주소(?:\s*기반|를 기반으로)"
-    r"|\b(?:(?:in base al|dal) tuo indirizzo IP|(?:anhand|von) (?:deiner|Ihrer) IP[-‐‑ ]Adresse"
-    r"|(?:según|de|basado en) (?:tu|su) dirección IP|(?:d['’]après|selon|à partir de) votre adresse IP"
-    r"|(?:com base no|do) seu endereço IP|op basis van (?:je|uw) IP[-‐‑ ]adres"
-    r"|na podstawie (?:twojego )?adresu IP|по (?:вашему )?IP[-‐‑ ]адресу"
-    r"|на основе (?:вашего )?IP[-‐‑ ]адреса|за (?:вашою )?IP[-‐‑ ]адресою)\b)"
-    r"|(?P<device>\b(?:from|based on) your (?:device|precise location)\b"
-    r"|(?:是?根[据據]|[来來]自|依[据據])\s*[您你]?的?\s*(?:设备|設備|装置|裝置))"
-    r"|(?P<activity>\b(?:from|based on) your (?:past activity|recent activity|search history)\b"
-    r"|(?:是?根[据據]|[来來]自|依[据據])\s*[您你]?的?\s*(?:[过過]去|[过過]往|先前|以往)的?活[动動])",
+    rf"(?P<ip>{_source_words(0)}|{_ZH_PREFIX}IP\s*(?:地址|位址)"
+    r"|IP\s*アドレスに基づく|IP\s*주소(?:\s*기반|를 기반으로))"
+    rf"|(?P<device>{_source_words(1)}|{_ZH_PREFIX}(?:设备|設備|装置|裝置))"
+    rf"|(?P<activity>{_source_words(2)}|{_ZH_PREFIX}(?:[过過]去|[过過]往|先前|以往)的?活[动動])",
     re.I,
 )
 
@@ -104,12 +197,20 @@ def _location(before: str, source: str) -> dict:
 
 def _footer_locations(text: str) -> list[dict]:
     text = unicodedata.normalize("NFKC", text)
+    text = text.replace("،", ",").replace("־", "-")
     text = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", text)
     text = re.sub(r"[^\S\n]+", " ", text)
     locations = []
     start = 0
     for marker in _SOURCE.finditer(text):
-        locations.append(_location(text[start:marker.start()], marker.lastgroup))
+        fragment = text[start:marker.start()]
+        item = _location(fragment, marker.lastgroup)
+        # Two competing attributions for a single label are not independent
+        # observations. Keep separate, explicitly located sections compatible.
+        if locations and (locations[-1]["source"] == "ip") != (marker.lastgroup == "ip"):
+            if not item["country"] and (not item["place"] or not re.search(r"[\n·•|]|\s[-–—]\s", fragment)):
+                return [{"source": "conflict", "country": "", "place": ""}]
+        locations.append(item)
         start = marker.end()
     return locations
 

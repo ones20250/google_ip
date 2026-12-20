@@ -75,6 +75,17 @@ jobs:
           cat "$RUNNER_TEMP/identity-result"
           grep -F '浏览器请求与页面 UA    一致' "$RUNNER_TEMP/identity-result"
           grep -F 'HTTP UA 与配置    一致' "$RUNNER_TEMP/identity-result"
+          if grep -qF '本次会话设置' "$RUNNER_TEMP/identity-result"; then
+            grep -F '已在临时会话重新检查出口' "$RUNNER_TEMP/identity-result"
+            grep -F '浏览器与 HTTP 出口    一致' "$RUNNER_TEMP/identity-result"
+            if ! grep -qF '语言 沿用浏览器默认值' "$RUNNER_TEMP/identity-result"; then
+              grep -F '浏览器首选语言与页面语言    一致' "$RUNNER_TEMP/identity-result"
+              grep -F '出口语言参考与页面语言    一致' "$RUNNER_TEMP/identity-result"
+            fi
+            if ! grep -qF '时区 沿用浏览器默认值' "$RUNNER_TEMP/identity-result"; then
+              grep -F '出口与浏览器时区    一致' "$RUNNER_TEMP/identity-result"
+            fi
+          fi
           case "$rc" in
             0) grep -F '本次已核对的项目一致' "$RUNNER_TEMP/identity-result" ;;
             3) grep -F '存在差异' "$RUNNER_TEMP/identity-result" ;;

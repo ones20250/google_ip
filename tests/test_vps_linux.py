@@ -305,6 +305,19 @@ time.sleep(30)
         finally:
             self.cli("stop")
 
+    def test_supervisor_does_not_log_exception_details(self):
+        (self.project / "vps_memory.py").write_text(
+            "RESERVE_MIB=192\ndef available_mib(): raise RuntimeError('private diagnostic detail')\n")
+        self.cli("start", "--dual-stack", success=False)
+        status = self.cli("status")
+        logs = self.cli("logs")
+        self.assertIn("已保护停止", status)
+        self.assertIn("后台任务异常中止", logs)
+        for label in ("private diagnostic detail", "Traceback", str(self.home)):
+            self.assertNotIn(label, status + logs)
+        self.cli("uninstall")
+        self.assertFalse(self.data.exists())
+
     def test_uninstall_preserves_other_data(self):
         unrelated = self.project / "state-backup"
         unrelated.mkdir()

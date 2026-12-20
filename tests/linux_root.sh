@@ -75,6 +75,8 @@ from pathlib import Path
 marker = Path("/var/lib/google-ip/owner.json")
 data = json.loads(marker.read_text())
 data["phase"] = "cloning"
+# Existing registered installations predate the new per-install account tag.
+data.pop("tag", None)
 marker.write_text(json.dumps(data))
 PY
 printf '0\n' | script -qec 'cat /tmp/bootstrap | bash -s -- --light --revision "$REV"' /dev/null > /tmp/gip-tty
@@ -155,6 +157,100 @@ with patch("subprocess.check_output", return_value=b"gip-runner P"):
     else:
         raise AssertionError("missing account lock check")
 PY
+check_clean
+python3 -I -B - <<'PY'
+# Force immediate process exits at successive first-install checkpoints.
+# No network or git command may run before the last checkpoint is published.
+import grp
+import json
+import os
+from pathlib import Path
+import pwd
+import runpy
+import subprocess
+from unittest.mock import patch
+
+assert os.getuid() == 0 and Path("/.dockerenv").is_file()
+manager = runpy.run_path("/tmp/verified-manager")
+args = ["--provision", "--light", os.environ["REV"], "yes"]
+base, home, source = (manager[k] for k in ("BASE", "HOME", "SRC"))
+command, marker = manager["COMMAND"], manager["RECORD"]
+run, chown, replace = subprocess.run, os.chown, Path.replace
+
+def interrupt(step):
+    def cut(name):
+        if step == name:
+            os._exit(86)
+
+    def after_command(cmd, **kwargs):
+        result = run(cmd, **kwargs)
+        if cmd[0] == "/usr/bin/mv":
+            cut("base" if cmd[-1] == base else "command")
+        if cmd[0] == "/usr/sbin/useradd":
+            cut("account")
+        return result
+
+    def after_chown(path, *ids):
+        chown(path, *ids)
+        if path == source:
+            cut("source")
+
+    def at_checkpoint(path, target):
+        assert target == marker
+        cut("draft")
+        result = replace(path, target)
+        cut("cloning")
+        return result
+
+    pid = os.fork()
+    if pid == 0:
+        with (patch.object(subprocess, "run", after_command), patch.object(os, "chown", after_chown),
+              patch.object(Path, "replace", at_checkpoint)):
+            manager["manage"](args)
+        os._exit(1)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 86, step
+
+def refused(reason):
+    try:
+        manager["manage"](args)
+    except SystemExit as exc:
+        assert reason in str(exc), str(exc)
+    else:
+        raise AssertionError("unexpected adoption")
+
+interrupt("base")
+record = json.loads(marker.read_text())
+assert record["phase"] == "preparing" and not command.exists()
+assert manager["lookup"](pwd.getpwnam) is None
+run(["/usr/sbin/useradd", "-r", "-U", "-M", "-s", manager["SHELL"], "-d", home, manager["ACCOUNT"]], check=True)
+unrelated = pwd.getpwnam(manager["ACCOUNT"])
+refused("账号或组信息已变化")
+assert pwd.getpwnam(manager["ACCOUNT"]) == unrelated
+run(["/usr/sbin/userdel", manager["ACCOUNT"]], check=True)
+if manager["lookup"](grp.getgrnam):
+    run(["/usr/sbin/groupdel", manager["ACCOUNT"]], check=True)
+interrupt("account")
+user = pwd.getpwnam(manager["ACCOUNT"])
+assert user.pw_gecos == record["tag"]
+interrupt("source")
+assert source.stat().st_uid == user.pw_uid and home.stat().st_uid == 0
+source.rename(home / "kept")
+source.mkdir()
+refused("目录已变化")
+source.rmdir()
+(home / "kept").rename(source)
+interrupt("command")
+assert command.is_file()
+interrupt("draft")
+assert json.loads(marker.read_text()) == record
+interrupt("cloning")
+done = json.loads(marker.read_text())
+assert done["phase"] == "cloning" and done["ids"] == [user.pw_uid, user.pw_gid]
+assert done["source"] == record["source"] and done["launcher"] == record["launcher"]
+assert not any(source.iterdir()) and not manager["DRAFT"].exists()
+print("Verified recovery across six root install checkpoints without adopting unrelated accounts or directories.")
+PY
+gip uninstall
 check_clean
 install_app
 printf '9\n9\n' | gip menu

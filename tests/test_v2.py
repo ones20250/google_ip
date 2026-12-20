@@ -25,6 +25,17 @@ GOOGLE = '<script>{"userLocationCountryCode":"JP"}</script>'
 
 
 class WorkerTest(unittest.TestCase):
+    def test_supported_languages_have_local_map_terms_and_safe_fallback(self):
+        languages = {row["hl"].split("-")[0] for row in worker.load_regions().values()}
+        languages.update(tag.split("-")[0] for tag in worker.COUNTRY_LANGUAGE.values())
+        for lang in languages:
+            with self.subTest(language=lang):
+                terms = worker.MAP_LOCAL_TERMS[lang]
+                self.assertGreaterEqual(len(set(terms)), 4)
+                self.assertTrue(all(term.isprintable() and term == term.strip() for term in terms))
+                self.assertIn(worker.map_local_term({"hl": lang}), terms)
+        self.assertIn(worker.map_local_term({"hl": "xx"}), worker.MAP_LOCAL_TERMS["en"])
+
     def setUp(self):
         work = TemporaryDirectory()
         self.addCleanup(work.cleanup)
@@ -167,14 +178,16 @@ class WorkerTest(unittest.TestCase):
         self.verify.assert_not_called()
 
     def test_maintenance_ignores_unrelated_history_and_gaps(self):
-        row = {"region": "JP-Tokyo", "target": "JP", "ip_version": "4", "exit_id": "id", "verdict": "OK"}
+        row = {"region": "JP-Tokyo", "target": "JP", "ip_version": "4", "exit_id": "id", "verdict": "OK",
+               "jump": "JP", "yt_premium": "JP", "yt_music": "JP"}
         now = datetime.now(timezone.utc)
         with self.history.open("w", encoding="utf-8") as stream:
             for hours, changes in [(48, {}), (24, {}), (5, {}), (4, {"exit_id": "other"}),
                                    (3, {"target": "US"}), (2, {"ip_version": "6"}), (1, {})]:
                 stamp = (now - timedelta(hours=hours)).isoformat()
                 print(json.dumps({**row, "ts": stamp, **changes}), file=stream)
-        self.assertEqual(worker._ok_streak(REGION, self.args), (2, now - timedelta(hours=5)))
+        self.assertEqual(worker._ok_streak(REGION, self.args),
+                         (2, now - timedelta(hours=5), now - timedelta(hours=1)))
 
     def test_schedule_checks_browser_and_protective_stop(self):
         base = ["7", "--region", "JP-Tokyo"]

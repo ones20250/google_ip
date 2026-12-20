@@ -3,6 +3,7 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from io import StringIO
 import os
 from pathlib import Path
+import random
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -42,7 +43,7 @@ class DualTest(unittest.TestCase):
                 vps.schedule(options)
             self.assertEqual(vps.schedule([]), (None, [], 20, 180))
 
-    def simulate(self, responses, *, rooms=None, durations=None, dual=True, until=None):
+    def simulate(self, responses, *, rooms=None, durations=None, dual=True, until=None, defaults=False):
         starts, states, signals = [], [], []
         clock = [0]
         def advance(seconds):
@@ -61,7 +62,8 @@ class DualTest(unittest.TestCase):
         with patch.object(vps, "run_child", side_effect=run), patch.object(vps.time, "sleep", advance), \
                 patch.object(vps.time, "monotonic", lambda: clock[0]), patch.object(memory, "available_mib", **kwargs), \
                 redirect_stderr(StringIO()), patch.dict(os.environ, GIP_DUAL_FAMILY="6"):
-            vps.supervise(args, until or len(responses) * 60, 42, interval_minutes=1, jitter_seconds=0,
+            schedule = {} if defaults else dict(interval_minutes=1, jitter_seconds=0)
+            vps.supervise(args, until or len(responses) * 60, 42, **schedule,
                           publish=states.append, on_start=lambda: signals.append("ready"))
         self.assertEqual(signals, ["ready"])
         return starts, states
@@ -79,6 +81,19 @@ class DualTest(unittest.TestCase):
         self.assertEqual([x[:2] for x in starts],
                          [(0, "4"), (60, "6"), (120, "4"), (180, "6"), (240, "4"), (300, "6")])
         self.assertFalse(self.halted.exists())
+
+    def test_full_virtual_day_with_either_family_unavailable(self):
+        for pair in ((75, 0), (0, 75)):
+            with self.subTest(pair=pair), patch.object(vps.random, "randint", random.Random(42).randint):
+                starts, _ = self.simulate(pair * 40, until=86400, defaults=True)
+                self.assertFalse(self.halted.exists())
+                self.assertTrue(63 <= len(starts) <= 72)
+                self.assertEqual([slot[1] for slot in starts], [("4", "6")[i % 2] for i in range(len(starts))])
+                self.assertTrue(all(1200 <= b[0] - a[0] <= 1380 for a, b in zip(starts, starts[1:])))
+                self.assertLess(starts[-1][0], 86400)
+                self.assertGreaterEqual(starts[-1][0] + 1380, 86400)
+                print("Verified virtual 24h dual-stack schedule", len(starts), "slots, unavailable IPv" +
+                      ("4" if pair[0] else "6"))
 
     def test_both_unreachable_and_all_other_errors_stop(self):
         for responses in ([75, 75], [3], [0, 3], [1], [-9]):

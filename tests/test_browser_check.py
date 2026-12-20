@@ -114,6 +114,21 @@ class BrowserCheckTest(unittest.TestCase):
         local.close.assert_called_once()
         local.grant_permissions.assert_not_called()
 
+    def test_changed_egress_in_new_context_stops_before_search(self):
+        for returned, status in (("192.0.2.11", "exit_mismatch"), ("", "exit_unknown")):
+            with self.subTest(status=status):
+                local = self.context.browser.new_context.return_value
+                tab = local.new_page.return_value
+                tab.goto.reset_mock()
+                tab.url = check._IP
+                tab.goto.return_value.status = 200
+                tab.goto.return_value.text.return_value = returned
+                result = self.verify(locale="it-IT", timezone_id="Europe/Rome", allow_location=True)
+                self.assertEqual(result["status"], status)
+                tab.goto.assert_called_once_with(check._IP, wait_until="domcontentloaded")
+                local.grant_permissions.assert_not_called()
+                self.parse.assert_not_called()
+
     def test_missing_dependency_and_unknown_expected_ip_never_launch(self):
         with patch.object(check, "sync_playwright", None):
             self.assertEqual(check.verify(IP)["error"], "playwright_missing")
@@ -260,25 +275,36 @@ class ChromiumFixtureTest(unittest.TestCase):
                 route.fulfill(body=IP, content_type="text/plain")
             elif url == check._SEARCH:
                 route.fulfill(body=f"<footer>{footer}</footer>", content_type="text/html")
+            elif url == check._MAPS:
+                route.fulfill(body='<button onclick="console.log(1)">Condividi la tua posizione</button>'
+                                   '<button onclick="console.log(2)">La tua posizione</button>',
+                              content_type="text/html")
             else:
                 route.abort()
 
         def guarded_page(context):
             context.route("**/*", intercept)
             page = new_page(context)
+            page.on("console", lambda msg: clicks.append(msg.text) if msg.type == "log" else None)
             if seen:
                 readings["language"] = page.evaluate("navigator.language")
                 readings["timezone"] = page.evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone")
             return page
 
+        clicks = []
         with patch.object(BrowserContext, "new_page", guarded_page):
-            result = check.verify(IP, locale="it-IT", timezone_id="Europe/Rome")
-        self.assertEqual(seen, [check._IP, check._SEARCH])
+            result = check.verify(IP, locale="it-IT", timezone_id="Europe/Rome",
+                                  allow_location=True, position=(41.90, 12.49))
+        self.assertEqual(seen, [check._IP, check._IP, check._SEARCH, check._MAPS])
         self.assertEqual(readings, {"language": "it-IT", "timezone": "Europe/Rome"})
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["footer"]["country"], "IT")
-        self.assertEqual(result["regional"], "applied")
-        self.assertEqual(result["permission"], "off")
+        self.assertEqual(result["regional"], "verified")
+        self.assertEqual(result["permission"], "granted")
+        self.assertEqual(result["location"], "clicked")
+        self.assertEqual(result["reading"], "available")
+        self.assertEqual(clicks, ["2"])
+        print("Verified regional context egress recheck, Italian footer and exact local position control.")
 
     def test_sandboxed_chromium_with_intercepted_pages(self):
         pages = {

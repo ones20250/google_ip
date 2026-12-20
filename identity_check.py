@@ -142,12 +142,14 @@ def _browser_identity(expected_ip=None, *, locale=None, timezone_id=None):
         with regional_page(context, page, locale=locale, timezone_id=timezone_id) as (active, tab, settings):
             if active is not context:
                 active.route("**/*", allowed_request)
+                # Report the address comparison for the page being measured.
+                same = _browser_exit(tab, expected_ip)
             response = tab.goto(url, wait_until="domcontentloaded", timeout=8000)
             if not response or response.status != 200 or tab.url != url or not observed.get("ua"):
                 raise RuntimeError("missing local browser request")
             readings = tab.evaluate(_OBSERVE)
             if expected_ip:
-                readings.update(same_exit=same, regional=settings)
+                readings.update(same_exit=same, regional=settings, rechecked=active is not context)
             return browser.version, observed, readings
 
 
@@ -337,8 +339,12 @@ def main(argv=()) -> int:
         checks.compare("浏览器请求与页面 UA", match)
         if not args.offline:
             checks.compare("浏览器与 HTTP 出口", page.get("same_exit"))
+        if page.get("rechecked"):
+            print("已在临时会话重新检查出口，仅代表到 ipify 的线路。")
         applied = page.get("regional", {})
-        if applied:
+        if applied and page.get("same_exit") is not True:
+            print("临时会话未能核实同一出口，其地区设置不能代表当前线路。")
+        elif applied:
             print("本次会话设置  语言", applied.get("locale", "沿用浏览器默认值"),
                   " 时区", applied.get("timezone_id", "沿用浏览器默认值"))
             if applied.get("timezone_id"):
@@ -358,7 +364,7 @@ def main(argv=()) -> int:
             checks.compare("浏览器语言列表首项与页面语言", page["languages"][0].lower() == page_tag)
         if content_tag and source != "fallback":
             checks.compare("内容首选语言与页面语言", content_tag == page_tag if page_tag else None)
-        if applied.get("locale"):
+        if applied.get("locale") and page.get("same_exit") is True:
             checks.compare("出口语言参考与页面语言", applied["locale"].lower() == page_tag if page_tag else None)
         print("时区 / 平台   ", page["timezone"], "/", page["platform"])
         checks.compare("运行环境与浏览器时区", ip_location.timezone_match(system_tz, page["timezone"]))

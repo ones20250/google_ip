@@ -10,8 +10,110 @@ spec = importlib.util.spec_from_file_location(
 check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check)
 
+labels_spec = importlib.util.spec_from_file_location("browser_labels", Path(check.__file__).with_name("browser_labels.py"))
+labels = importlib.util.module_from_spec(labels_spec)
+labels_spec.loader.exec_module(labels)
+
+
+# Offline interface examples. An exact button name is separate from the
+# attribution needed to accept a country. Neither is proof of online coverage.
+SAMPLES = (
+    ("ar", "EG", "مصر", "من عنوان IP الخاص بك", "موقعك"),
+    ("az", "AZ", "Azərbaycan", "IP ünvanınıza əsasən", "Məkanınız"),
+    ("bg", "BG", "България", "От IP адреса ви", "Моето местоположение"),
+    ("cs", "CZ", "Česko", "Podle vaší IP adresy", "Moje poloha"),
+    ("da", "DK", "Danmark", "Ud fra din IP-adresse", "Din placering"),
+    ("de", "DE", "Deutschland", "Anhand Ihrer IP-Adresse", "Mein Standort"),
+    ("el", "GR", "Ελλάδα", "Με βάση τη διεύθυνση IP σας", "Η τοποθεσία σας"),
+    ("en", "US", "United States", "From your IP address", "Your location"),
+    ("es", "MX", "México", "Según tu dirección IP", "Tu ubicación"),
+    ("et", "EE", "Eesti", "Teie IP-aadressi põhjal", "Teie asukoht"),
+    ("fi", "FI", "Suomi", "IP-osoitteesi perusteella", "Oma sijainti"),
+    ("fr", "FR", "France", "D’après votre adresse IP", "Votre position"),
+    ("he", "IL", "ישראל", "לפי כתובת ה־IP שלך", "המיקום שלך"),
+    ("hr", "HR", "Hrvatska", "Na temelju vaše IP adrese", "Moja lokacija"),
+    ("hu", "HU", "Magyarország", "Az IP-címed alapján", "Saját pozíció"),
+    ("id", "ID", "Indonesia", "Berdasarkan alamat IP Anda", "Lokasi Anda"),
+    ("is", "IS", "Ísland", "Byggt á IP-tölunni þinni", "Staðsetning þín"),
+    ("it", "IT", "Italia", "In base al tuo indirizzo IP", "La tua posizione"),
+    ("ja", "JP", "日本", "IP アドレスに基づく", "現在地"),
+    ("ko", "KR", "대한민국", "IP 주소 기반", "내 위치"),
+    ("lt", "LT", "Lietuva", "Pagal jūsų IP adresą", "Jūsų vieta"),
+    ("lv", "LV", "Latvija", "Pamatojoties uz jūsu IP adresi", "Jūsu atrašanās vieta"),
+    ("mn", "MN", "Монгол Улс", "Таны IP хаягаас", "Таны байршил"),
+    ("nb", "NO", "Norge", "Basert på IP-adressen din", "Posisjonen din"),
+    ("nl", "NL", "Nederland", "Op basis van je IP-adres", "Je locatie"),
+    ("pl", "PL", "Polska", "Na podstawie twojego adresu IP", "Twoja lokalizacja"),
+    ("pt", "BR", "Brasil", "Com base no seu endereço IP", "Sua localização"),
+    ("ro", "RO", "România", "Pe baza adresei tale IP", "Locația ta"),
+    ("ru", "RU", "Россия", "По вашему IP-адресу", "Моё местоположение"),
+    ("sk", "SK", "Slovensko", "Podľa vašej adresy IP", "Vaša poloha"),
+    ("sl", "SI", "Slovenija", "Na podlagi vašega naslova IP", "Vaša lokacija"),
+    ("sr", "RS", "Србија", "На основу ваше IP адресе", "Ваша локација"),
+    ("sv", "SE", "Sverige", "Baserat på din IP-adress", "Din plats"),
+    ("th", "TH", "ประเทศไทย", "จากที่อยู่ IP ของคุณ", "ตำแหน่งของคุณ"),
+    ("tr", "TR", "Türkiye", "IP adresinizden", "Konumunuz"),
+    ("uk", "UA", "Україна", "За вашою IP-адресою", "Ваше місцезнаходження"),
+    ("ur", "PK", "پاکستان", "آپ کے IP پتے سے", "آپ کا مقام"),
+    ("vi", "VN", "Việt Nam", "Dựa trên địa chỉ IP của bạn", "Vị trí của bạn"),
+    ("zh", "TW", "臺灣", "根據您的 IP 位址", "我的位置"),
+)
+
+
+class BrowserLabelTest(unittest.TestCase):
+    def test_button_must_be_a_whole_localized_label(self):
+        self.assertEqual(set(labels._LOCATION_NAMES), {row[0] for row in SAMPLES})
+        for lang, _, _, _, label in SAMPLES:
+            with self.subTest(lang=lang):
+                self.assertRegex(label, labels.LOCATION)
+                self.assertNotRegex("Share " + label, labels.LOCATION)
+                self.assertNotRegex(label + " settings", labels.LOCATION)
+        for name in ("位置", "位置设置", "Location", "Konum", "Konumunuzu paylaşın", "Condividi la tua posizione",
+                     "Partager ma position", "Mi ubicación actualizada", "La mia posizione\nAccetta tutto"):
+            self.assertNotRegex(name, labels.LOCATION)
+
+    def test_consent_and_challenge_are_only_stop_signals(self):
+        for message in ("Google’a devam etmeden önce", "Prima di continuare su Google", "Antes de ir a Google"):
+            self.assertRegex(message, labels.CONSENT)
+            self.assertNotRegex(message, labels.LOCATION)
+        for message in ("Ben robot değilim", "Traffico insolito", "No soy un robot"):
+            self.assertRegex(message, labels.CAPTCHA)
+            self.assertNotRegex(message, labels.LOCATION)
+
 
 class FooterTest(unittest.TestCase):
+    def test_explicit_localized_marker_in_visible_footer_and_html(self):
+        for lang, code, name, ip, _ in SAMPLES:
+            with self.subTest(lang=lang):
+                text = f"{name}\n{ip}"
+                self.assertEqual(check.parse_footer(text)["country"], code)
+                self.assertEqual(check.google_signal(f"<footer>{name}<br>{ip}</footer>"),
+                                 {"country": code, "source": "footer_ip"})
+                self.assertEqual(check.google_signal(f"<main>{text}</main>")["country"], "")
+        self.assertEqual(check.parse_footer("Ankara, Türkiye - IP adresinizden")["country"], "TR")
+        self.assertEqual(check.parse_footer("القاهرة، \u200fمصر - من عنوان IP الخاص بك")["country"], "EG")
+
+    def test_localized_device_or_activity_is_never_ip_evidence(self):
+        for language, (_, devices, activity) in check._SOURCE_PHRASES.items():
+            for kind, phrases in (("device", devices), ("activity", activity)):
+                for phrase in phrases.split("|"):
+                    with self.subTest(language=language, phrase=phrase):
+                        text = f"Türkiye - {phrase}"
+                        self.assertEqual(check.parse_footer(text)["source"], kind)
+                        self.assertEqual(check.google_signal(f"<footer>{text}</footer>")["country"], "")
+
+    def test_localized_ambiguity_does_not_override_a_clear_source(self):
+        for value in ("Türkiye - IP adresinizden veya cihazınızdan",
+                      "Italia - Dal tuo indirizzo IP / dal tuo dispositivo",
+                      "Italia - Dal tuo indirizzo IP • Türkiye - IP adresinizden"):
+            self.assertEqual(check.parse_footer(value)["source"], "conflict")
+            self.assertEqual(check.google_signal(f"<footer>{value}</footer>")["country"], "")
+        text = "Türkiye - IP adresinizden • Italia - Dal tuo dispositivo"
+        self.assertEqual(check.parse_footer(text)["country"], "TR")
+        for value in ("Roma, Italia - Indirizzo IP", "Ankara, Türkiye - IP adresi ayarları",
+                      "Ankara - IP adresinizden", "Türkiye - IP adresinizdenden"):
+            self.assertEqual(check.parse_footer(value)["country"], "")
+
     def test_ip_location(self):
         cases = (
             ("United States\nSan Jose, CA - From your internet address - Update location",

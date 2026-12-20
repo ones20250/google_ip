@@ -3,9 +3,9 @@
 from contextlib import ExitStack, closing, contextmanager
 from ipaddress import ip_address
 import os
-import re
 from urllib.parse import urlsplit
 
+from browser_labels import CAPTCHA as _CAPTCHA, CONSENT as _CONSENT, LOCATION as _LOCATION
 from evidence_check import parse_footer
 
 try:
@@ -22,9 +22,6 @@ _GOOGLE = "https://www.google.com"
 _SEARCH = _GOOGLE + "/search?q=calendar"
 _MAPS = _GOOGLE + "/maps"
 _FOOTER = ":is(#fbar, #footcnt, #foot, #footer, footer, [role=contentinfo]):visible"
-_LOCATION = re.compile(r"^(Your location|我的位置)$", re.I)
-_CAPTCHA = re.compile(r"unusual traffic|not a robot|异常流量|異常流量|不是机器人|不是機器人", re.I)
-_CONSENT = re.compile(r"before you continue to Google|在继续访问 Google|在繼續使用 Google", re.I)
 
 # Discard the position in the browser. The outer timer also bounds a stalled provider.
 _READING = """() => new Promise(resolve => {
@@ -139,6 +136,17 @@ class _Check:
         self.guard(target, response.status if response else 0)
         return response
 
+    def confirm_exit(self, expected):
+        raw = self.visit(_IP).text().strip()
+        if not raw or len(raw) > 64 or "%" in raw:
+            raise _Stop("exit_unknown")
+        try:
+            actual = ip_address(raw)
+        except ValueError:
+            raise _Stop("exit_unknown") from None
+        if actual != expected:
+            raise _Stop("exit_mismatch")
+
     def visible(self, locator, target):
         try:
             locator.wait_for(state="visible")
@@ -207,13 +215,7 @@ def verify(expected_ip: str, allow_location: bool = False, position=None, *,
         with _session() as context:
             check = _Check(context.new_page())
             stage = "exit_check"
-            raw = check.visit(_IP).text().strip()
-            try:
-                actual = ip_address(raw)
-            except ValueError:
-                raise _Stop("exit_unknown") from None
-            if actual != expected:
-                raise _Stop("exit_mismatch")
+            check.confirm_exit(expected)
             stage = "browser_region"
             with regional_page(context, check.page, locale=locale, timezone_id=timezone_id) as (active, tab, settings):
                 if check.limited:
@@ -222,6 +224,10 @@ def verify(expected_ip: str, allow_location: bool = False, position=None, *,
                     result["regional"] = "applied" if settings else "fallback"
                 if settings:
                     check = _Check(tab)
+                    # A new context can use a different connection on a dual-stack host.
+                    stage = "regional_exit"
+                    check.confirm_exit(expected)
+                    result["regional"] = "verified"
                 stage = "search"
                 footer = check.footer()
                 if footer:

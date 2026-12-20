@@ -143,6 +143,7 @@ class EnhancedTest(unittest.TestCase):
         region = reanchor.load_regions()["US-Los_Angeles"]
         args = SimpleNamespace(ip_version="4", exit_id="test")
         row = json.dumps(dict(region=region["code"], target="US", ip_version="4", exit_id="test",
+                              jump="US", yt_premium="US", yt_music="US",
                               ts=datetime.now(timezone.utc).isoformat(), verdict="OK"))
         with TemporaryDirectory() as tmp, patch.object(reanchor, "STATE_DIR", Path(tmp)):
             (Path(tmp) / "probe_history.jsonl").write_text("\n".join([row, "{", row, row]))

@@ -43,10 +43,10 @@ class HistoryTest(unittest.TestCase):
     def test_rotation_preserves_streak_and_safe_summary(self):
         first = self.write()
         history.rotate(self.path, 1)
-        self.write()
+        end = self.write()
         self.write(exit_id="other")
         self.write(ip_version="6")
-        self.assertEqual(reanchor._ok_streak(self.region, self.args), (2, first))
+        self.assertEqual(reanchor._ok_streak(self.region, self.args), (2, first, end))
         groups, invalid = history.summary(self.root)
         self.assertEqual((len(groups), invalid), (3, 0))
         output = StringIO()
@@ -71,7 +71,67 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual((len(groups), bad), (3, 1))
         latest = max(groups.values(), key=lambda item: item["end"])
         self.assertEqual(latest["start"], last)
-        self.assertEqual(reanchor._ok_streak(self.region, self.args), (1, last))
+        self.assertEqual(reanchor._ok_streak(self.region, self.args), (1, last, last))
+
+    def test_measured_72_hours_not_wall_clock_since_first_observation(self):
+        now = datetime.now(timezone.utc)
+        self.args.route, self.args.dry_run, self.args.actions = "default", False, 0
+        ages = (73, 62, 51, 40, 29, 20, 11)
+        with patch.object(sys.stdout, "isatty", return_value=False):
+            def decide():
+                return reanchor.decide_maintain(self.region, self.args, lambda *_: None)
+
+            for hours in ages:
+                self.write(route="default", ts=(now - timedelta(hours=hours)).isoformat())
+            self.assertIsNone(decide())
+            self.write(route="default", ts=(now - timedelta(hours=1, seconds=1)).isoformat())
+            self.assertIsNone(decide())
+            self.write(route="default", ts=(now - timedelta(hours=1)).isoformat())
+            self.assertEqual(decide(), "full")
+            group, = history.summary(self.root)[0].values()
+            self.assertEqual(group["end"] - group["start"], timedelta(hours=72))
+            reanchor.record_maintenance(self.region, self.args, "full", complete=True)
+            self.assertEqual(decide(), "skip")
+            for route in ("dual", "fixed"):
+                self.args.route = route
+                self.assertIsNone(decide())
+                for hours in range(73, 0, -12):
+                    self.write(route=route, ts=(now - timedelta(hours=hours)).isoformat())
+                self.assertEqual(decide(), "full")
+                reanchor.record_maintenance(self.region, self.args, "light", complete=False)
+                self.assertEqual(decide(), "full")
+            self.args.route = "default"
+            self.assertEqual(decide(), "skip")
+            self.args.ip_version = "6"
+            self.assertIsNone(decide())
+        print("Verified 62h, 71:59:59 and 72h observations, independent routes and families.")
+
+    def test_history_must_be_complete_current_and_from_the_selected_route(self):
+        self.args.route, self.args.dry_run, self.args.actions = "dual", False, 0
+        now = datetime.now(timezone.utc)
+        with patch.object(sys.stdout, "isatty", return_value=False):
+            for label, change in (
+                    ("no route in legacy data", {"route": None}),
+                    ("gap", {"ts": (now - timedelta(hours=4)).isoformat()}),
+                    ("country conflict", {"yt_music": "CA"}),
+                    ("missing sample", {"jump": ""}),
+                    ("changed source", {"source": "browser_footer_ip"}),
+                    ("interrupted", {"verdict": "BLOCKED"})):
+                with self.subTest(label=label):
+                    self.path.unlink(missing_ok=True)
+                    for age in range(73, 0, -12):
+                        fields = {"route": "dual", "ts": (now - timedelta(hours=age)).isoformat()}
+                        if age == 37:
+                            fields.update(change)
+                            if fields.get("route") is None:
+                                del fields["route"]
+                        self.write(**fields)
+                    self.assertIsNone(reanchor.decide_maintain(self.region, self.args, lambda *_: None))
+            for last_age in (13, -1):
+                self.path.unlink(missing_ok=True)
+                for age in range(last_age + 72, last_age - 1, -12):
+                    self.write(route="dual", ts=(now - timedelta(hours=age)).isoformat())
+                self.assertIsNone(reanchor.decide_maintain(self.region, self.args, lambda *_: None))
 
     def test_unset_target_cannot_combine_changing_countries(self):
         self.region["expected_country"] = None

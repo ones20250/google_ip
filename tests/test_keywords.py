@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(ROOT), *sys.path]):
     import gip_keywords as kw
+    import reanchor
 
 
 class KeywordsTest(unittest.TestCase):
@@ -97,6 +98,51 @@ class KeywordsTest(unittest.TestCase):
             self.fetch.side_effect = None
             self.assertEqual(self.load()[1], "trends+seed")
             self.assertEqual(self.fetch.call_count, 2)
+
+    def test_packaged_seeds_cover_all_languages_and_work_during_an_outage(self):
+        regions = reanchor.load_regions()
+        presets = {kw._country(region["country"]) for region in regions.values()}
+        supported = presets | {kw._country(code) for code in reanchor.COUNTRY_LANGUAGE}
+        self.fetch.side_effect = kw.RefreshError("network")
+        total = 0
+        with patch("socket.socket", side_effect=AssertionError("offline only")):
+            for code in sorted(supported):
+                with self.subTest(country=code):
+                    path = ROOT / "seed_keywords" / f"kw_{code}.txt"
+                    expected = path.read_text(encoding="utf-8").splitlines()
+                    self.assertGreaterEqual(len(expected), 16)
+                    self.assertLessEqual(len(expected), kw.MAX_WORDS)
+                    total += len(expected)
+                    region = {"country": code}
+                    for _ in range(2):
+                        words, source = kw.load(ROOT, self.state, region, self.log, self.fetch)
+                        self.assertEqual(source, "seed")
+                        self.assertEqual(words, expected)
+                    snap = json.loads((self.state / f"kw_{code}.json").read_text(encoding="utf-8"))
+                    self.assertEqual(snap["words"], [])
+                    self.assertEqual(snap["error"], "network")
+            self.assertEqual(self.fetch.call_count, len(supported))
+            out = StringIO()
+            with redirect_stdout(out):
+                kw.report(ROOT, self.state, regions=regions, map_terms=reanchor.MAP_LOCAL_TERMS,
+                          country_languages=reanchor.COUNTRY_LANGUAGE)
+        self.assertIn(f"预设国家及地区种子覆盖 {len(presets)}/{len(presets)}", out.getvalue())
+        self.assertIn(f"全部适配国家及地区种子覆盖 {len(supported)}/{len(supported)} 共 {total} 条",
+                      out.getvalue())
+        self.assertNotIn("无可用本地种子", out.getvalue())
+
+    def test_report_distinguishes_country_fallback_from_presets_and_handles_missing_files(self):
+        regions = {"city": {"country": "US", "hl": "en-US"}}
+        extra = {"US": "fr", "IT": "it-IT", "GB": "en-GB", "UK": "en-GB"}
+        out = StringIO()
+        with redirect_stdout(out):
+            kw.report(self.base, self.state, regions=regions, map_terms={"en": ()}, country_languages=extra)
+        self.assertIn("预设国家及地区种子覆盖 1/1 共 3 条", out.getvalue())
+        self.assertIn("全部适配国家及地区种子覆盖 1/3 共 3 条", out.getvalue())
+        self.assertIn("缺少地图设施词的全部适配语言 1 种", out.getvalue())
+        self.assertIn("无可用本地种子 GB、IT", out.getvalue())
+        self.assertNotIn("local-only", out.getvalue())
+        self.assertEqual(list(self.state.iterdir()), [])
 
     def test_invalid_and_empty_rss_do_not_create_empty_queries(self):
         self.fetch.return_value = ["  ", "\x01", ""]

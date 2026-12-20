@@ -35,7 +35,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import Message
 from html.parser import HTMLParser
 from http.cookiejar import CookieJar
@@ -520,6 +520,8 @@ def browser_evidence(args, ip, region):
 def _log_browser(log, result):
     if result.get("regional") == "fallback":
         log("WARN", "Chromium 未接受临时地区设置，本次沿用原生环境。")
+    elif result.get("regional") == "verified":
+        log("BROWSER", "临时会话已再次核对出口，仅代表到 ipify 的线路。")
     if result.get("status") == "not_due":
         log("BROWSER", f"距上次检查不足 24 小时，上次 {result['last_check']}，下次最早 {result['next_check']}")
         return
@@ -612,14 +614,14 @@ def run_probe(region, args, ip, log, *, blocked=False):
 
 
 # --------------------------------------------------------------------------
-# 保养模式（自动降频）：探针连续 OK 满 3 天后，治疗频自动降为保养频
+# 保养模式按同一线路首末两次有效观测的跨度判断，等待时间不计入。
 #   - 每 6 小时一轮轻动作（2 个动作 + 探针），每天一轮全量动作压舱
 #   - 其他轮次核对出口后跳过
 #   - 探针一旦不再 OK，连续 OK 中断，自动回到每轮全量，直到重新连续 OK 满 3 天
 # 唤醒间隔由外层调度器决定。降频决策在脚本内。手动跑（终端）和
 # 显式 --actions 的运行不降频；--no-maintain 可整体关掉。
 # --------------------------------------------------------------------------
-MAINTAIN_OK_DAYS = 3          # 连续 OK 满几天进入保养
+MAINTAIN_SPAN = timedelta(hours=72)
 MAINTAIN_MIN_OK_RECORDS = 6   # 且至少几条 OK 记录，防止两三条记录误判
 MAINTAIN_LIGHT_HOURS = 6      # 保养期轻动作间隔
 MAINTAIN_FULL_HOURS = 24      # 保养期全量压舱间隔
@@ -627,36 +629,41 @@ MAINTAIN_LIGHT_ACTIONS = 2
 
 
 def _maintain_key(region, args):
-    return f"{region['code']}|{expected_country(region) or '-'}|{args.ip_version or 'any'}|{args.exit_id}"
+    # Older keys have no selection mode. Never guess a route or inherit its wait.
+    return (f"{getattr(args, 'route', 'unknown')}|{region['code']}|{expected_country(region) or '-'}|"
+            f"{args.ip_version or 'any'}|{args.exit_id}")
 
 
 def _ok_streak(region, args):
-    """Require recent, continuous evidence from the same exit, country and IP family."""
+    """Return count and measured UTC endpoints, never extrapolating to the current time."""
     last = start = reading = None
+    route = getattr(args, "route", "unknown")
+    target = expected_country(region)
     count = 0
     for rec, stamp in history.records(STATE_DIR):
         if stamp is None:
             last = start = None
             count = 0
             continue
-        if (rec.get("region"), rec.get("target"), rec.get("ip_version"), rec.get("exit_id")) != (
-                region["code"], expected_country(region), args.ip_version or "any", args.exit_id):
+        if (rec.get("region"), rec.get("target"), rec.get("ip_version"), rec.get("exit_id"),
+                rec.get("route", "unknown")) != (
+                region["code"], target, args.ip_version or "any", args.exit_id, route):
             continue
         if region.get("location_source") == "ip" and "expected_country" not in rec:
             continue
         sample = history.reading(rec)
-        if sample != reading or (last is not None and not 0 <= (stamp - last).total_seconds() <= 12 * 3600):
+        if sample != reading or (last is not None and not timedelta(0) <= stamp - last <= history.MAX_GAP):
             start, count = None, 0
         reading = sample
         last = stamp
-        if rec.get("verdict") in ("OK", "ALIGNED"):
+        if history.consistent(rec, target):
             start = start or stamp
             count += 1
         else:
             start, count = None, 0
-    if last and 0 <= (datetime.now(timezone.utc) - last).total_seconds() <= 12 * 3600:
-        return count, start
-    return 0, None
+    if start and last and timedelta(0) <= datetime.now(timezone.utc) - last <= history.MAX_GAP:
+        return count, start, last
+    return 0, None, None
 
 
 def decide_maintain(region, args, log):
@@ -664,11 +671,8 @@ def decide_maintain(region, args, log):
     if (getattr(args, "no_maintain", False) or args.dry_run or args.actions
             or sys.stdout.isatty()):
         return None
-    count, start = _ok_streak(region, args)
-    if count < MAINTAIN_MIN_OK_RECORDS or start is None:
-        return None
-    ok_days = (datetime.now(timezone.utc) - start).total_seconds() / 86400
-    if ok_days < MAINTAIN_OK_DAYS:
+    count, start, last = _ok_streak(region, args)
+    if count < MAINTAIN_MIN_OK_RECORDS or not start or not last or last - start < MAINTAIN_SPAN:
         return None
     state = history.read_json(STATE_DIR / "maintain_state.json")
     mine = state.get(_maintain_key(region, args), {})
@@ -699,7 +703,7 @@ def decide_maintain(region, args, log):
         mode = "light"
     else:
         mode = "skip"
-    log("INFO", f"保养模式：探针连续一致 {ok_days:.1f} 天（{count} 条），本轮={mode}"
+    log("INFO", f"保养模式：首末有效观测相隔 {(last - start).total_seconds() / 3600:.1f} 小时（{count} 条），本轮={mode}"
                 + ("（每天一次全量压舱）" if mode == "full" else
                    "（轻动作）" if mode == "light" else "（距上次保养动作不足 6 小时）"))
     return mode
@@ -733,6 +737,38 @@ ECO_URLS = ["https://about.google/", "https://safety.google/",
 
 # 地图查询按选定语言选择设施词。
 MAP_LOCAL_TERMS = {
+    "ar": ["صيدلية قريبة", "مقهى قريب", "مخبز قريب", "مكتبة عامة قريبة"],
+    "az": ["yaxınlıqdakı aptek", "yaxınlıqdakı kafe", "yaxınlıqdakı kitabxana", "yaxınlıqdakı çörək sexi"],
+    "bg": ["аптека наблизо", "кафене наблизо", "пекарна наблизо", "библиотека наблизо"],
+    "cs": ["lékárna v okolí", "kavárna v okolí", "pekárna v okolí", "knihovna v okolí"],
+    "da": ["apotek i nærheden", "café i nærheden", "bageri i nærheden", "bibliotek i nærheden"],
+    "el": ["φαρμακείο κοντά μου", "καφετέρια κοντά μου", "φούρνος κοντά μου", "βιβλιοθήκη κοντά μου"],
+    "et": ["apteek lähedal", "kohvik lähedal", "pagarikoda lähedal", "raamatukogu lähedal"],
+    "fi": ["apteekki lähellä", "kahvila lähellä", "leipomo lähellä", "kirjasto lähellä"],
+    "he": ["בית מרקחת קרוב", "בית קפה קרוב", "מאפייה קרובה", "ספרייה קרובה"],
+    "hr": ["ljekarna u blizini", "kafić u blizini", "pekarnica u blizini", "knjižnica u blizini"],
+    "hu": ["gyógyszertár a közelben", "kávézó a közelben", "pékség a közelben", "könyvtár a közelben"],
+    "id": ["apotek terdekat", "kedai kopi terdekat", "toko roti terdekat", "perpustakaan terdekat"],
+    "is": ["apótek í nágrenninu", "kaffihús í nágrenninu", "bakarí í nágrenninu", "bókasafn í nágrenninu"],
+    "it": ["farmacia vicino a me", "bar nelle vicinanze", "panificio vicino a me", "biblioteca nelle vicinanze"],
+    "lt": ["vaistinė netoliese", "kavinė netoliese", "kepykla netoliese", "biblioteka netoliese"],
+    "lv": ["aptieka tuvumā", "kafejnīca tuvumā", "maiznīca tuvumā", "bibliotēka tuvumā"],
+    "mn": ["ойролцоох эмийн сан", "ойролцоох кофе шоп", "ойролцоох талх нарийн боовны дэлгүүр", "ойролцоох номын сан"],
+    "nb": ["apotek i nærheten", "kafé i nærheten", "bakeri i nærheten", "bibliotek i nærheten"],
+    "nl": ["apotheek in de buurt", "café in de buurt", "bakker in de buurt", "bibliotheek in de buurt"],
+    "pl": ["apteka w pobliżu", "kawiarnia w pobliżu", "piekarnia w pobliżu", "biblioteka w pobliżu"],
+    "pt": ["farmácia perto de mim", "café perto de mim", "padaria perto de mim", "biblioteca perto de mim"],
+    "ro": ["farmacie în apropiere", "cafenea în apropiere", "brutărie în apropiere", "bibliotecă în apropiere"],
+    "ru": ["аптека рядом", "кофейня рядом", "пекарня рядом", "библиотека рядом"],
+    "sk": ["lekáreň v okolí", "kaviareň v okolí", "pekáreň v okolí", "knižnica v okolí"],
+    "sl": ["lekarna v bližini", "kavarna v bližini", "pekarna v bližini", "knjižnica v bližini"],
+    "sr": ["апотека у близини", "кафић у близини", "пекара у близини", "библиотека у близини"],
+    "sv": ["apotek i närheten", "kafé i närheten", "bageri i närheten", "bibliotek i närheten"],
+    "th": ["ร้านขายยาใกล้ฉัน", "ร้านกาแฟใกล้ฉัน", "ร้านเบเกอรี่ใกล้ฉัน", "ห้องสมุดใกล้ฉัน"],
+    "tr": ["yakınımdaki eczaneler", "yakınımdaki kafeler", "yakınımdaki fırınlar", "yakınımdaki kütüphaneler"],
+    "uk": ["аптека поруч", "кав’ярня поруч", "пекарня поруч", "бібліотека поруч"],
+    "ur": ["قریبی فارمیسی", "قریبی کافی شاپ", "قریبی بیکری", "قریبی لائبریری"],
+    "vi": ["nhà thuốc gần đây", "quán cà phê gần đây", "tiệm bánh gần đây", "thư viện gần đây"],
     "en": ["coffee near me", "pharmacy near me", "gas station near me",
            "grocery store near me", "restaurants near me", "parking near me",
            "post office near me", "bakery near me", "gym near me", "hardware store near me"],
@@ -1060,4 +1096,9 @@ def execute(args, ap, regions):
 if __name__ == "__main__":
     # Allow temporary Playwright contexts to close on supervisor stop.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    main()
+    try:
+        main()
+    except Exception:
+        if os.environ.get("REANCHOR_MANAGED") != "1":
+            raise
+        sys.exit("增强版执行异常，已停止。请核对依赖、出口及运行目录权限。")

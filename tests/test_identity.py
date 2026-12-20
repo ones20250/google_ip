@@ -329,12 +329,13 @@ class IdentityTest(unittest.TestCase):
         from playwright.sync_api import BrowserContext
         original = BrowserContext.route
         hits = []
+        responses = ["192.0.2.8"] * 6 + ["192.0.2.9"]
 
         def install_guard(context, pattern, guard):
             def intercept(route):
                 if route.request.url == identity._IP:
                     hits.append(route.request.method)
-                    route.fulfill(status=200, content_type="text/plain", body="192.0.2.8")
+                    route.fulfill(status=200, content_type="text/plain", body=responses[len(hits)-1])
                 else:
                     guard(route)
             return original(context, pattern, intercept)
@@ -345,6 +346,7 @@ class IdentityTest(unittest.TestCase):
                 with self.subTest(locale=locale):
                     _, headers, page = identity._browser_identity("192.0.2.8", locale=locale, timezone_id=zone)
                     self.assertIs(page["same_exit"], True)
+                    self.assertTrue(page["rechecked"])
                     self.assertEqual(page["timezone"], zone)
                     self.assertEqual(page["language"], locale)
                     self.assertEqual(page["languages"][0], locale)
@@ -356,5 +358,9 @@ class IdentityTest(unittest.TestCase):
             _, _, page = identity._browser_identity("192.0.2.7", locale="it-IT", timezone_id="Europe/Rome")
             self.assertIs(page["same_exit"], False)
             self.assertEqual(page["regional"], {})
-        self.assertEqual(hits, ["GET"] * 3)
+            self.assertFalse(page["rechecked"])
+            _, _, page = identity._browser_identity("192.0.2.8", locale="it-IT", timezone_id="Europe/Rome")
+            self.assertIs(page["same_exit"], False)
+            self.assertTrue(page["rechecked"])
+        self.assertEqual(hits, ["GET"] * 7)
         self.assertEqual(before, {k: os.environ.get(k) for k in before})
