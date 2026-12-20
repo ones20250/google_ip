@@ -23,6 +23,14 @@ with patch.object(sys, "path", [str(BASE), *sys.path]):
 
 
 class EnhancedTest(unittest.TestCase):
+    def test_root_bootstrap_pins_exact_standalone_manager(self):
+        bootstrap = (BASE / "install.sh").read_text(encoding="utf-8")
+        manager = (BASE / "gip_root.py").read_bytes()
+        compile(manager, "gip_root.py", "exec")
+        digest = hashlib.sha256(manager).hexdigest()
+        self.assertIn(f"local digest={digest} work", bootstrap)
+        self.assertLess(bootstrap.index("sha256sum --check"), bootstrap.index("--provision"))
+
     def test_original_cli_exact_blob_and_schedule(self):
         original = BASE / "reanchor_upstream.py"
         self.assertEqual(hashlib.sha256(original.read_bytes()).hexdigest(),

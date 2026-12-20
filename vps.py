@@ -509,7 +509,7 @@ def main(argv):
         os.close(control)
         os.environ.clear()
         os.environ.update(previous)
-    if action == "setup" and "--gip" not in args:
+    if action == "setup" and "--gip" not in args and os.environ.get("GIP_ROOT_MENU") != "1":
         print("以后打开菜单请运行 ~/google-ip/vps.sh")
         if sys.stdin.isatty():
             from vps_menu import menu

@@ -20,6 +20,15 @@ def command(*args):
 
 
 class MenuTest(unittest.TestCase):
+    def test_managed_uninstall_only_signals_after_confirmation_and_success(self):
+        with patch.dict("os.environ", GIP_ROOT_MENU="1"):
+            for answers in (("0",), (EOFError,), ("9", "0", "0")):
+                self.assertEqual(self.interact(*answers), [])
+            self.assertEqual(self.interact("9", "9", "0", status=1), [command("uninstall")])
+            with self.assertRaises(SystemExit) as result:
+                self.interact("9", "9")
+            self.assertEqual(result.exception.code, 79)
+
     def interact(self, *answers, ready=False, status=0):
         output = StringIO()
         with redirect_stdout(output), patch("builtins.input", side_effect=answers), \

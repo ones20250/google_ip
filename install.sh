@@ -3,9 +3,9 @@
 install_google_ip() (
     set -euo pipefail
     umask 077
-    local repo=https://github.com/ones20250/google_ip.git dest="$HOME/google-ip"
+    local repo=https://github.com/ones20250/google_ip.git dest="${HOME:-}/google-ip"
     local mode=--browser menu=yes action=setup
-    local -a missing=()
+    local -a missing=() elevate=(/usr/bin/sudo)
     for arg in "$@"; do
         case "$arg" in
             --light) mode=--light ;;
@@ -13,23 +13,31 @@ install_google_ip() (
             *) echo '可选参数为 --light 和 --no-menu。' >&2; exit 2 ;;
         esac
     done
-    if [[ "$(uname -s)" != Linux || ! -d /proc/self ]]; then
-        echo '请在 Linux VPS 的普通用户终端执行安装。' >&2
+    if [[ "$OSTYPE" != linux* || ! -d /proc/self ]]; then
+        echo '请在 Linux VPS 终端执行安装。' >&2
         exit 1
     fi
     if (( EUID == 0 )); then
-        echo '请切换至普通用户后安装，不要用 root 或 sudo 启动整个脚本。浏览器需要开启沙箱。' >&2
-        exit 1
-    fi
-    if [[ ! -d "$HOME" || "$HOME" != /* || -L "$dest" ]]; then
+        local existing original_path="$PATH"
+        existing=$(type -P gip || true)
+        if [[ -n "$existing" && "$existing" != /usr/local/bin/gip ]]; then
+            echo '已存在其他 gip 命令，请先核对 command -v gip。' >&2
+            exit 1
+        fi
+        export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+        cd /
+        elevate=()
+        echo '检测到 root。将用专属无登录账号 gip-runner 运行程序和浏览器，保留沙箱。'
+        [[ -x /usr/bin/setpriv ]] || missing+=(util-linux)
+        [[ -x /usr/sbin/useradd && -x /usr/sbin/userdel && -x /usr/sbin/groupdel ]] || missing+=(passwd)
+        [[ -x /usr/bin/curl ]] || missing+=(curl)
+    elif [[ ! -d "$HOME" || "$HOME" != /* || -L "$dest" ]]; then
         echo '家目录或目标路径异常，未修改。' >&2
         exit 1
-    fi
-    if [[ -e "$dest" && ! -f "$dest/vps_launcher.py" ]]; then
+    elif [[ -e "$dest" && ! -f "$dest/vps_launcher.py" ]]; then
         echo '已有 ~/google-ip 目录。为避免覆盖，请先备份并按旧版说明卸载，再安装。' >&2
         exit 1
-    fi
-    if command -v gip >/dev/null && [[ ! -f "$dest/.google-ip-vps/launcher.json" ]]; then
+    elif command -v gip >/dev/null && [[ ! -f "$dest/.google-ip-vps/launcher.json" ]]; then
         echo '已存在同名 gip，未覆盖。请先检查 command -v gip。' >&2
         exit 1
     fi
@@ -45,16 +53,39 @@ install_google_ip() (
     fi
     if (( ${#missing[@]} )); then
         echo "缺少系统共用软件：${missing[*]}。安装后会保留这些系统包。"
-        if [[ ! -x /usr/bin/apt-get || ! -x /usr/bin/sudo ]]; then
+        if [[ ! -x /usr/bin/apt-get || ( $EUID != 0 && ! -x /usr/bin/sudo ) ]]; then
             echo '请管理员补齐上面列出的软件，再执行安装命令。' >&2
             exit 1
         fi
-        /usr/bin/sudo /usr/bin/apt-get update </dev/null
-        /usr/bin/sudo /usr/bin/apt-get -y --no-remove --no-install-recommends install "${missing[@]}" </dev/null
+        "${elevate[@]}" /usr/bin/apt-get update </dev/null
+        "${elevate[@]}" /usr/bin/apt-get -y --no-remove --no-install-recommends install "${missing[@]}" </dev/null
     fi
     if ! python3 -I -B -c 'import sys, venv, ensurepip; sys.exit(sys.version_info < (3,10) or sys.implementation.name != "cpython")'; then
         echo '需要 CPython 3.10 或更新版本、venv 和 ensurepip。' >&2
         exit 1
+    fi
+    if (( EUID == 0 )); then
+        echo '2/3 下载并校验 root 管理入口'
+        local digest=66ada79e6548afcf063a6c8bf5524814f12358ff9c7442066fcdfb81d1f4d55b work
+        work=$(mktemp -d /tmp/gip-install.XXXXXXXX)
+        trap 'rm -f -- "$work/gip_root.py"; rmdir -- "$work"' EXIT
+        /usr/bin/curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 \
+            "https://raw.githubusercontent.com/ones20250/google_ip/main/gip_root.py?sha=$digest" \
+            -o "$work/gip_root.py"
+        if ! printf '%s  %s\n' "$digest" "$work/gip_root.py" | sha256sum --check --status; then
+            echo '管理入口校验失败，未执行。请稍后再运行安装命令。' >&2
+            exit 1
+        fi
+        echo '3/3 准备专用账号、运行环境与 gip'
+        /usr/bin/python3 -I -B "$work/gip_root.py" --provision "$mode" </dev/null
+        echo '安装完成。用 root 输入 gip 管理，输入 gip uninstall 卸载。'
+        if [[ ":$original_path:" != *:/usr/local/bin:* ]]; then
+            echo '当前 PATH 缺少 /usr/local/bin。请直接输入 /usr/local/bin/gip 或把该目录添加到 PATH。'
+        fi
+        if [[ "$menu" == yes ]] && ( : < /dev/tty ) 2>/dev/null; then
+            /usr/local/bin/gip menu </dev/tty
+        fi
+        exit 0
     fi
     echo '2/3 准备公开仓库副本'
     if [[ ! -e "$dest" ]]; then

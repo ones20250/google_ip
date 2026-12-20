@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# All account and system path changes stay inside an ephemeral container.
+set -euo pipefail
+test "$GITHUB_ACTIONS" = true
+test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
+docker run --rm -i -e "REV=$GITHUB_SHA" -e "DIGEST=$(sha256sum install.sh | cut -d' ' -f1)" \
+    ubuntu:22.04 bash -se <<'CONTAINER'
+set -euo pipefail
+test -f /.dockerenv
+test "$(id -u)" = 0
+export DEBIAN_FRONTEND=noninteractive
+apt-get -qq update
+apt-get -qq -y --no-install-recommends install curl ca-certificates >/dev/null
+if command -v sudo || command -v git; then echo 'Expected minimal Ubuntu'; exit 1; fi
+curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$REV/install.sh" > /tmp/bootstrap
+echo "$DIGEST  /tmp/bootstrap" | sha256sum -c -
+account=gip-runner
+base=/var/lib/google-ip
+src="$base/home/google-ip"
+launcher=/usr/local/bin/gip
+install_app() { cat /tmp/bootstrap | bash -s -- --light --no-menu; }
+check_clean() {
+    hash -r
+    if command -v gip || getent passwd "$account" || getent group "$account"; then
+        echo 'Unexpected launcher or account'
+        exit 1
+    fi
+    test ! -e "$launcher" && test ! -L "$launcher" || exit 1
+    test ! -e "$base" && test ! -L "$base" || exit 1
+    test ! -e /root/google-ip
+}
+check_clean
+
+# A matching name alone never authorizes replacement or account adoption.
+printf '#!/bin/sh\nexit 77\n' > "$launcher"
+chmod 755 "$launcher"
+original=$(sha256sum "$launcher")
+if install_app; then echo 'Replaced existing command'; exit 1; fi
+test "$original" = "$(sha256sum "$launcher")"
+mv "$launcher" /tmp/unrelated-command
+check_clean
+useradd -r -U -M -s /usr/sbin/nologin "$account"
+existing=$(getent passwd "$account")
+if install_app; then echo 'Adopted existing account'; exit 1; fi
+test "$existing" = "$(getent passwd "$account")"
+test ! -e "$launcher"
+test ! -e "$base"
+userdel "$account"
+if getent group "$account"; then groupdel "$account"; fi
+check_clean
+
+install_app
+test "$(command -v gip)" = "$launcher"
+test "$(stat -c %u "$launcher" "$base")" = "$(printf '0\n0')"
+test "$(stat -c %U "$src")" = "$account"
+test "$(passwd -S "$account" | cut -d' ' -f2)" = L
+test "$(getent passwd "$account" | cut -d: -f7)" = /usr/sbin/nologin
+test "$(runuser -u "$account" -- git --no-optional-locks -C "$src" rev-parse HEAD)" = "$REV"
+if command -v sudo; then echo 'Unexpected sudo dependency'; exit 1; fi
+identity=$(getent passwd "$account")
+printf '0\n' | script -qec 'cat /tmp/bootstrap | bash -s -- --light' /dev/null > /tmp/gip-tty
+grep -F 'Google IP 地区检查' /tmp/gip-tty
+test "$identity" = "$(getent passwd "$account")"
+gip status
+bash --noprofile --norc -c 'gip status'
+printf '9\n0\n0\n' | gip menu
+gip menu </dev/null
+test -x "$launcher"
+test -d "$src"
+mv "$src" "$src.saved"
+mkdir "$src"
+chown "$account" "$src"
+if gip status; then echo 'Accepted a replaced checkout'; exit 1; fi
+rmdir "$src"
+mv "$src.saved" "$src"
+
+# Exercise the real CLI and replace only the worker, restoring its original bytes.
+cp "$src/reanchor.py" /tmp/worker-original
+cat > "$src/reanchor.py" <<'PY'
+import grp
+import os
+from pathlib import Path
+import pwd
+
+account = pwd.getpwnam("gip-runner")
+uid, gid = account.pw_uid, account.pw_gid
+assert uid > 0 and gid > 0 and grp.getgrnam("gip-runner").gr_gid == gid
+assert os.getresuid() == (uid,) * 3 and os.getresgid() == (gid,) * 3
+assert set(os.getgroups()) <= {gid}
+assert Path.home().is_relative_to(Path(account.pw_dir))
+assert not {"ROOT_ENV_MARKER", "SSH_AUTH_SOCK", "GIT_ASKPASS"}.intersection(os.environ)
+status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
+assert int(status["CapEff"], 16) == int(status["CapPrm"], 16) == 0
+assert int(status["NoNewPrivs"]) == 1
+print("Verified service UID, groups, privileges and environment.")
+PY
+ROOT_ENV_MARKER=fixture SSH_AUTH_SOCK=/root/example GIT_ASKPASS=/root/example gip regions |
+    grep -F 'Verified service UID, groups, privileges and environment.'
+cat /tmp/worker-original > "$src/reanchor.py"
+cp "$launcher" /tmp/verified-manager
+python3 -I -B - <<'PY'
+import runpy
+import subprocess
+from unittest.mock import patch
+
+manager = runpy.run_path("/tmp/verified-manager")
+original = subprocess.run
+def interrupt_after_userdel(cmd, **options):
+    result = original(cmd, **options)
+    if cmd[0] == "/usr/sbin/userdel":
+        raise InterruptedError("simulated partial teardown")
+    return result
+
+with patch.object(subprocess, "run", interrupt_after_userdel):
+    try:
+        manager["manage"](["uninstall"])
+    except InterruptedError as exc:
+        assert str(exc) == "simulated partial teardown"
+    else:
+        raise AssertionError("missing teardown checkpoint")
+PY
+if getent passwd "$account"; then exit 1; fi
+test -x "$launcher"
+gip uninstall
+check_clean
+python3 -I -B - <<'PY'
+import runpy
+from unittest.mock import patch
+manager = runpy.run_path("/tmp/verified-manager")
+with patch("subprocess.check_output", return_value=b"gip-runner P"):
+    try:
+        manager["manage"](["--provision", "--light"])
+    except SystemExit as exc:
+        assert "未锁定" in str(exc)
+    else:
+        raise AssertionError("missing account lock check")
+PY
+check_clean
+install_app
+printf '9\n9\n' | gip menu
+check_clean
+install_app
+printf 'preserve\n' > "$src/personal-file"
+if gip uninstall; then echo 'Unexpected finalization with extra file'; exit 1; fi
+test "$(cat "$src/personal-file")" = preserve
+test -x "$launcher"
+getent passwd "$account" >/dev/null
+# Simulate the administrator moving retained files to a backup before retrying.
+mv "$src" /tmp/retained-source
+gip uninstall
+check_clean
+git --version
+python3 -I -B -c 'import venv, ensurepip'
+echo "Verified root install without sudo, conflict protection, repair and both uninstall paths."
+CONTAINER

@@ -1,0 +1,272 @@
+#!/usr/bin/python3 -I
+"""Root-only manager. All repository code is executed by a separate, unprivileged process."""
+
+from contextlib import ExitStack
+import fcntl
+import grp
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import stat
+import subprocess
+import sys
+import tempfile
+
+ACCOUNT = "gip-runner"
+BASE = Path("/var/lib/google-ip")
+HOME = BASE / "home"
+SRC = HOME / "google-ip"
+RECORD = BASE / "owner.json"
+COMMAND = Path("/usr/local/bin/gip")
+REPO = "https://github.com/ones20250/google_ip.git"
+SHELL = "/usr/sbin/nologin"
+SYSTEM = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8", "HOME": "/root"}
+MENU_REMOVED = 79
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def exists(path):
+    return os.path.lexists(path)
+
+
+def identity(path):
+    info = path.lstat()
+    return [info.st_dev, info.st_ino]
+
+
+def directory(path, owner=0):
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == owner and not info.st_mode & 0o022,
+            f"目录权限、类型或所有者异常，已停止操作 {path}")
+
+
+def root_file(path, mode):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == 0
+            and stat.S_IMODE(info.st_mode) == mode, f"管理文件已变化，已保留 {path}")
+
+
+def check_paths():
+    for parent in (Path("/var"), BASE.parent, Path("/usr"), Path("/usr/local"), COMMAND.parent):
+        directory(parent)
+    with open("/proc/self/mountinfo", "rb") as mounts:
+        for line in mounts:
+            point = line.split()[4]
+            require(point not in (bytes(BASE), bytes(COMMAND)) and not point.startswith(bytes(BASE) + b"/"),
+                    "安装目录或命令处存在挂载点，已停止操作。")
+
+
+def lookup(getter):
+    try:
+        return getter(ACCOUNT)
+    except KeyError:
+        return None
+
+
+def account(check_lock=True):
+    user = lookup(pwd.getpwnam)
+    group = lookup(grp.getgrnam)
+    require(user and group and user.pw_uid > 0 and user.pw_gid == group.gr_gid > 0 and
+            user.pw_shell == SHELL and user.pw_dir == str(HOME) and not group.gr_mem
+            and set(os.getgrouplist(ACCOUNT, user.pw_gid)) == {user.pw_gid}
+            and not any(p.pw_name != ACCOUNT and p.pw_gid == user.pw_gid for p in pwd.getpwall()),
+            "专属账号或组信息已变化，未接管或删除。")
+    if check_lock:
+        status = subprocess.check_output(["/usr/bin/passwd", "-S", ACCOUNT], env=SYSTEM).split()
+        require(status[1:2] == [b"L"], "专属账号未锁定，已停止操作。")
+    return [user.pw_uid, user.pw_gid]
+
+
+def remove_account(ids, rollback=False):
+    if lookup(pwd.getpwnam):
+        require(account(check_lock=not rollback) == ids, "账号标识已变化，已保留。")
+        subprocess.run(["/usr/sbin/userdel", ACCOUNT], env=SYSTEM, check=True)
+    require(not lookup(pwd.getpwnam) and not any(p.pw_uid == ids[0] or p.pw_gid == ids[1]
+                                                for p in pwd.getpwall()), "账号或组仍在使用，已停止清理。")
+    # Some distributions keep a user-private group after userdel.
+    group = lookup(grp.getgrnam)
+    if group:
+        require(group.gr_gid == ids[1] and not group.gr_mem, "用户组发生变化，已保留。")
+        subprocess.run(["/usr/sbin/groupdel", ACCOUNT], env=SYSTEM, check=True)
+    require(not lookup(grp.getgrnam), "专属组仍存在，请检查账号配置。")
+
+
+def save(record):
+    with tempfile.NamedTemporaryFile(dir=BASE, delete=False) as stream:
+        path = Path(stream.name)
+        try:
+            stream.write(json.dumps(record).encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+            path.replace(RECORD)
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def provision():
+    require(not exists(COMMAND) and not lookup(pwd.getpwnam) and not lookup(grp.getgrnam),
+            "已有 gip 命令或 gip-runner 账号、组，未覆盖。请核对已有安装。")
+    with ExitStack() as rollback:
+        BASE.mkdir(mode=0o700)
+        rollback.callback(BASE.rmdir)
+        BASE.chmod(0o711)
+        subprocess.run(["/usr/sbin/useradd", "--system", "--user-group", "--no-create-home",
+                        "--no-log-init", "--shell", SHELL, "--home-dir", HOME, ACCOUNT],
+                       env=SYSTEM, check=True)
+        user = pwd.getpwnam(ACCOUNT)
+        ids = [user.pw_uid, user.pw_gid]
+        rollback.callback(remove_account, ids, True)
+        require(account() == ids, "账号创建后身份不一致。")
+        HOME.mkdir(mode=0o700)
+        rollback.callback(HOME.rmdir)
+        os.chown(HOME, *ids)
+        data = Path(__file__).read_bytes()
+        with COMMAND.open("xb") as target:
+            rollback.callback(COMMAND.unlink)
+            target.write(data)
+            target.flush()
+            os.fchmod(target.fileno(), 0o700)
+        save({"ids": ids, "base": identity(BASE), "home": identity(HOME),
+              "launcher": identity(COMMAND), "digest": hashlib.sha256(data).hexdigest(),
+              "source": None, "phase": "empty"})
+        rollback.pop_all()
+
+
+def verify():
+    check_paths()
+    directory(BASE)
+    root_file(RECORD, 0o600)
+    record = json.loads(RECORD.read_text(encoding="utf-8"))
+    require(record["base"] == identity(BASE), "管理目录与原记录不符，已保留。")
+    retiring = record["phase"] == "retiring"
+    if not retiring or exists(COMMAND):
+        root_file(COMMAND, 0o700)
+        require(record["launcher"] == identity(COMMAND)
+                and record["digest"] == hashlib.sha256(COMMAND.read_bytes()).hexdigest(),
+                "管理入口与原记录不符，已保留。")
+    if not retiring or lookup(pwd.getpwnam):
+        require(record["ids"] == account(), "账号与原记录不符，已保留。")
+    if retiring:
+        require(not exists(HOME), "专属家目录重新出现，已停止清理。")
+        return record
+    if exists(HOME):
+        directory(HOME, record["ids"][0])
+        require(identity(HOME) == record["home"], "专属家目录已替换，已保留。")
+    else:
+        require(record["phase"] == "removing", "专属家目录异常，请先检查安装记录。")
+    return record
+
+
+def run_as_worker(record, args, interactive=False):
+    uid, gid = record["ids"]
+    env = {"HOME": str(HOME), "USER": ACCOUNT, "LOGNAME": ACCOUNT, "PATH": "/usr/bin:/bin",
+           "LANG": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0", "GIP_ROOT_MENU": "1"}
+    command = ["/usr/bin/setpriv", "--reuid", str(uid), "--regid", str(gid), "--clear-groups",
+               "--no-new-privs", *args]
+    # Close inherited descriptors and detach from the root controlling terminal.
+    with subprocess.Popen(command, env=env, cwd=HOME, start_new_session=True,
+                          stdin=None if interactive else subprocess.DEVNULL) as child:
+        try:
+            return child.wait()
+        except KeyboardInterrupt:
+            child.send_signal(2)
+            raise
+
+
+def checked_source(record):
+    directory(SRC, record["ids"][0])
+    require(identity(SRC) == record["source"], f"源码目录未登记或已替换，已保留 {SRC}")
+
+
+def setup(record, mode):
+    if record["phase"] == "empty":
+        require(not exists(SRC), f"发现未登记的源码，已保留 {SRC}，请核对后移走。")
+        code = run_as_worker(record, ["/usr/bin/git", "-c", "credential.helper=", "clone", "--quiet",
+                                     "--depth", "1", "--no-tags", REPO, str(SRC)])
+        require(code == 0, "下载失败。可重试安装或运行 gip uninstall。")
+        directory(SRC, record["ids"][0])
+        record.update(source=identity(SRC), phase="cloned")
+        save(record)
+    require(record["phase"] in ("cloned", "installed"), "已进入卸载流程，请继续执行 gip uninstall。")
+    checked_source(record)
+    marker = str(SRC / ".google-ip-vps/checkout.json")
+    has_record = run_as_worker(record, ["/usr/bin/test", "-f", marker]) == 0
+    require(has_record or record["phase"] == "cloned", "安装记录缺失，保留源码。请先核对后再卸载。")
+    action = "install" if has_record else "setup"
+    code = run_as_worker(record, ["/bin/bash", str(SRC / "vps.sh"), action, mode])
+    require(code == 0, "安装未完成。可重试原安装命令，或用 gip uninstall 清理。")
+    record.update(phase="installed")
+    save(record)
+
+
+def finalize(record):
+    require(verify() == record, "安装记录已变化，已保留。")
+    require(set(BASE.iterdir()) <= {RECORD, HOME}, f"存在额外文件，已保留 {BASE}，请核对后重试。")
+    if exists(HOME):
+        record.update(phase="removing")
+        save(record)
+        try:
+            HOME.rmdir()
+        except OSError:
+            raise SystemExit(f"专属目录仍有内容或正在使用，已保留账号和命令。请核对并移走需保留的文件后执行 gip uninstall。目录 {HOME}") from None
+    # Record the transition before userdel. A retry may find just the private group.
+    record.update(phase="retiring")
+    save(record)
+    remove_account(record["ids"])
+    COMMAND.unlink(missing_ok=True)
+    RECORD.unlink()
+    BASE.rmdir()
+    print("卸载完成。已清除专属账号、组、目录和 gip 命令，系统共用软件保留。")
+
+
+def manage(args):
+    require(os.geteuid() == os.getuid() == 0, "请用安装时的 root 账号管理此副本。")
+    os.umask(0o077)
+    os.chdir("/")
+    check_paths()
+    installing = args in (["--provision", "--light"], ["--provision", "--browser"])
+    # Use a stable, trusted directory descriptor across creation and removal of BASE.
+    with ExitStack() as stack:
+        lock = os.open(COMMAND.parent, os.O_RDONLY | os.O_DIRECTORY)
+        stack.callback(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if installing and not exists(BASE):
+            provision()
+        record = verify()
+        if record["phase"] == "retiring":
+            require(installing or args == ["uninstall"], "上次卸载未完成，请执行 gip uninstall。")
+            finalize(record)
+            if installing:
+                raise SystemExit("已完成上次卸载，如需安装请重新执行安装命令。")
+            return 0
+        if installing:
+            setup(record, args[1])
+            return 0
+        if args == ["uninstall"] and (record["phase"] == "removing" or not exists(SRC)):
+            finalize(record)
+            return 0
+        require(record["phase"] != "removing", "请继续执行 gip uninstall。")
+        checked_source(record)
+        args = args or ["menu"]
+        code = run_as_worker(record, ["/bin/bash", str(SRC / "vps.sh"), *args], interactive=True)
+        if (args == ["uninstall"] and code == 0) or (args == ["menu"] and code == MENU_REMOVED):
+            finalize(record)
+            return 0
+        return code
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(manage(sys.argv[1:]))
+    except BlockingIOError:
+        sys.exit("有其他 gip 管理操作进行中，请关闭其他菜单后重试。")
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError) as exc:
+        sys.exit(f"管理操作失败（{type(exc).__name__}）。请核对 /var/lib/google-ip、账号和命令，再重试原操作。")

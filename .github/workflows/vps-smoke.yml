@@ -9,7 +9,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-22.04
-    timeout-minutes: 8
+    timeout-minutes: 14
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -25,6 +25,7 @@ jobs:
           bash -n install.sh
           bash -n tests/linux_setup.sh
           bash -n tests/linux_minimal.sh
+          bash -n tests/linux_root.sh
           python3 -I -B -m unittest discover -s tests -v
       - name: Install pinned wheels and read the local region list
         run: |
@@ -36,10 +37,40 @@ jobs:
           test -f .google-ip-vps/.ready
           test ! -e .google-ip-vps/state/probe_history.jsonl
           test ! -e "$HOME/.ip-reanchor"
+      - name: Check pinned application versions against PyPI advisories
+        run: |
+          python3 -I -B - <<'PY'
+          import json, re, urllib.request
+          from pathlib import Path
+          for name in ("requirements-vps.txt", "requirements-browser.txt"):
+              for package, version in re.findall(r"^([a-z0-9-]+)==([0-9.]+)", Path(name).read_text(), re.M):
+                  with urllib.request.urlopen(f"https://pypi.org/pypi/{package}/{version}/json", timeout=15) as reply:
+                      metadata = json.load(reply)
+                  alerts = [v["id"] for v in metadata["vulnerabilities"] if not v.get("withdrawn")]
+                  print("PyPI advisory check", package, version, alerts)
+                  if alerts:
+                      raise SystemExit("Review advisories for the pinned version.")
+          PY
       - name: Test curl install, gip, client identity, Chromium shutdown and empty HOME
         run: bash tests/linux_setup.sh
       - name: Check missing packages and system launcher inside disposable Ubuntu
         run: bash tests/linux_minimal.sh
+      - name: Check root login without sudo in a disposable Ubuntu container
+        run: bash tests/linux_root.sh
+      - name: Verify root login with a real sandboxed browser on the hosted runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$GITHUB_SHA/install.sh" > "$RUNNER_TEMP/root-bootstrap"
+          cmp install.sh "$RUNNER_TEMP/root-bootstrap"
+          sudo -n /bin/bash -s -- --no-menu < "$RUNNER_TEMP/root-bootstrap"
+          sudo -n /usr/local/bin/gip identity
+          printf '4\n0\n' | sudo -n /usr/local/bin/gip menu
+          sudo -n /usr/local/bin/gip status
+          sudo -n /usr/local/bin/gip uninstall
+          test ! -e /usr/local/bin/gip
+          test ! -e /var/lib/google-ip
+          if getent passwd gip-runner || getent group gip-runner; then exit 1; fi
+          echo "Verified root entry, unprivileged sandboxed Chromium and account removal."
       - name: Check cleanup
         if: always()
         run: |

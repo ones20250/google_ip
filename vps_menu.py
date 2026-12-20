@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 
@@ -181,6 +182,8 @@ def menu(base: Path) -> None:
             elif choice == "9":
                 print("卸载将停止运行并删除环境、Cookie、日志和历史。请先备份所需数据。")
                 print("一键安装且未改动的源码也将清理，手动安装的源码保留。")
+                if os.environ.get("GIP_ROOT_MENU") == "1":
+                    print("专属目录清空后也会移除 gip-runner 系统账号和 gip 命令。")
                 if input("此操作无法撤销。确认卸载请输入 9，其他键取消 > ").strip() != "9":
                     continue
                 args = ["uninstall"]
@@ -193,6 +196,8 @@ def menu(base: Path) -> None:
             if result.returncode:
                 print(f"命令退出码 {result.returncode}，请查看上方提示。")
             elif choice == "9":
+                if os.environ.get("GIP_ROOT_MENU") == "1":
+                    raise SystemExit(79)  # distinct from normal exit, EOF and cancellation
                 return
     except (EOFError, KeyboardInterrupt):
         print("\n已退出菜单。")
