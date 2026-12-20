@@ -62,6 +62,19 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(json.loads(raw), rec)
         self.assertEqual(self.probe(google=GOOGLE, country="US")["verdict"], "CONFLICT")
 
+    def test_only_current_automatic_exit_supplies_browser_settings(self):
+        point = {"lat": 41.90, "lon": 12.49, "gl": "IT", "timezone": "Europe/Rome"}
+        region = worker.region_from_point(point, worker.load_regions())
+        region["expected_country"] = "US"
+        self.args.allow_location = False
+        self.verify.return_value = {"status": "ok"}
+        with patch.object(worker.ip_location, "ZoneInfo"):
+            worker.browser_evidence(self.args, IP, region)
+        self.verify.assert_called_once_with(IP, allow_location=False, position=None,
+                                             locale="it-IT", timezone_id="Europe/Rome")
+        for mode in ("manual", "city"):
+            self.assertEqual(worker.browser_preferences(dict(region, location_source=mode)), {})
+
     def test_location_permission_or_click_never_proves_ip(self):
         for source in ("device", "activity", "unknown"):
             rec = self.probe(source=source)

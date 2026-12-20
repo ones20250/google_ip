@@ -86,6 +86,14 @@ class IdentityTest(unittest.TestCase):
             http = lambda language: {"ua": identity.reanchor.HTTP_USER_AGENT, "language": language}
         else:
             http = [http]
+
+        def read_browser(address, **settings):
+            if isinstance(browser, Exception):
+                raise browser
+            version, headers, page = browser
+            applied = settings if page.get("same_exit") is True else {}
+            return version, headers, {"regional": applied, **page}
+
         with patch.object(identity.reanchor, "public_ip", return_value=address) as public, \
                 patch.object(identity.ip_location, "lookup", side_effect=[point]) as geo, \
                 patch.object(identity.ip_location, "ZoneInfo"), \
@@ -94,7 +102,7 @@ class IdentityTest(unittest.TestCase):
                 patch.object(identity.identity_state, "read", return_value=task) as task_reader, \
                 patch.dict(os.environ, GIP_ACTIVE="1" if task or active else "0"), \
                 patch.object(identity, "_http_identity", side_effect=http), \
-                patch.object(identity, "_browser_identity", side_effect=[browser]) as inspect, \
+                patch.object(identity, "_browser_identity", side_effect=read_browser) as inspect, \
                 redirect_stdout(out):
             status = identity.main(argv)
         self.output = out.getvalue()
@@ -110,7 +118,11 @@ class IdentityTest(unittest.TestCase):
             public.assert_called_once_with(ip_version=family)
             self.assertEqual(geo.call_args.args[1], address)
         if browser is not None:
-            inspect.assert_called_once_with(None if "--offline" in argv else address)
+            inspect.assert_called_once()
+            self.assertEqual(inspect.call_args.args, (None if "--offline" in argv else address,))
+            self.settings = inspect.call_args.kwargs
+            if "--offline" in argv or isinstance(point, Exception):
+                self.assertEqual(self.settings, {})
         else:
             inspect.assert_not_called()
         return status
@@ -191,11 +203,40 @@ class IdentityTest(unittest.TestCase):
         self.assertEqual(self.report(("129.0", HEADERS, PAGE), point=rome, argv=["--ipv4"]), 3)
         self.assertIn("it-IT", self.output)
         self.assertIn("Europe/Rome", self.output)
+        self.assertEqual(self.settings, {"locale": "it-IT", "timezone_id": "Europe/Rome"})
         self.assertIn("出口与运行环境时区    有差异", self.output)
         self.assertNotIn("洛杉矶", self.output)
         self.assertNotIn("41.9028", self.output)
         self.assertEqual(self.report(("129.0", HEADERS, dict(PAGE, same_exit=False))), 3)
         self.assertIn("出口与浏览器时区    无法确定", self.output)
+
+    def test_localized_session_reports_host_separately_and_never_fakes_success(self):
+        point = {"lat": 41.90, "lon": 12.49, "gl": "IT", "timezone": "Europe/Rome"}
+        headers = dict(HEADERS, language="it-IT,it;q=0.9")
+        page = dict(PAGE, language="it-IT", timezone="Europe/Rome", languages=["it-IT"])
+        self.assertEqual(self.report(("129.0", headers, page), point=point), 3)
+        for line in ("出口与浏览器时区    一致", "浏览器首选语言与页面语言    一致",
+                     "出口与运行环境时区    有差异", "出口语言参考与页面语言    一致"):
+            self.assertIn(line, self.output)
+        self.assertEqual(self.report(("129.0", HEADERS, dict(PAGE, regional={}))), 4)
+        self.assertIn("浏览器未接受地区设置", self.output)
+        self.assertEqual(self.report(("129.0", HEADERS, dict(PAGE, same_exit=False))), 3)
+        self.assertNotIn("本次会话设置", self.output)
+
+    def test_invalid_or_absent_timezone_does_not_prevent_language_selection(self):
+        for zone in (None, "../outside", "/etc/localtime", "UTC\n"):
+            point = {"lat": 41.90, "lon": 12.49, "gl": "IT", "timezone": zone}
+            self.report(("129.0", HEADERS, PAGE), point=point, argv=["--ipv6"])
+            self.assertEqual(self.settings, {"locale": "it-IT"})
+
+    def test_no_task_or_manual_location_can_substitute_for_the_current_browser_exit(self):
+        task = {"mode": "manual", "family": "4", "observed": "2026-12-20T08:00:00+00:00",
+                "country": "CA", "language": "fr-CA,fr;q=0.9", "source": "manual",
+                "exit_id": "0" * 16, "expected_country": "GB"}
+        self.assertEqual(self.report(("129.0", HEADERS, PAGE), task=task), 3)
+        self.assertEqual(self.settings, {"locale": "en-US", "timezone_id": "UTC"})
+        self.report(("129.0", HEADERS, PAGE), point={"gl": "ZZ", "lat": 0, "lon": 0, "timezone": "UTC"})
+        self.assertEqual(self.settings, {"timezone_id": "UTC"})
 
     def test_failed_lookup_never_falls_back_to_a_city(self):
         error = identity.ip_location.LocationError("出口地址不符")
@@ -298,7 +339,22 @@ class IdentityTest(unittest.TestCase):
                     guard(route)
             return original(context, pattern, intercept)
 
+        before = {k: os.environ.get(k) for k in ("LANG", "TZ", "LC_ALL")}
         with patch.object(BrowserContext, "route", install_guard):
-            _, _, page = identity._browser_identity("192.0.2.8")
-        self.assertIs(page["same_exit"], True)
-        self.assertEqual(hits, ["GET"])
+            for locale, zone in (("it-IT", "Europe/Rome"), ("en-US", "America/Los_Angeles")):
+                with self.subTest(locale=locale):
+                    _, headers, page = identity._browser_identity("192.0.2.8", locale=locale, timezone_id=zone)
+                    self.assertIs(page["same_exit"], True)
+                    self.assertEqual(page["timezone"], zone)
+                    self.assertEqual(page["language"], locale)
+                    self.assertEqual(page["languages"][0], locale)
+                    self.assertEqual(identity.preferred_language(headers["language"]), locale.lower())
+                    self.assertEqual(headers["ua"], page["ua"])
+                    self.assertTrue(page["webdriver"])
+                    self.assertNotEqual(page["permission"], "granted")
+                    print("Verified isolated Chromium locale, language header and timezone", locale, zone)
+            _, _, page = identity._browser_identity("192.0.2.7", locale="it-IT", timezone_id="Europe/Rome")
+            self.assertIs(page["same_exit"], False)
+            self.assertEqual(page["regional"], {})
+        self.assertEqual(hits, ["GET"] * 3)
+        self.assertEqual(before, {k: os.environ.get(k) for k in before})

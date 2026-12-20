@@ -266,6 +266,19 @@ def geo_code(region):
     return "GB" if region["gl"] == "UK" else region["gl"]
 
 
+def browser_preferences(region):
+    """Derive only temporary context settings from this round's verified egress."""
+    if not region or region.get("location_source") != "ip":
+        return {}
+    settings = {}
+    if region.get("language_source") in ("country", "preset"):
+        settings["locale"] = accept_language(region).split(",", 1)[0]
+    zone = ip_location.valid_timezone(region.get("timezone"))
+    if zone:
+        settings["timezone_id"] = zone
+    return settings
+
+
 def fetch_trending(region, ip_version=None, interface=None):
     """读取当前地区热搜，使用与常规请求相同的出口设置。"""
     url = f"https://trends.google.com/trending/rss?geo={geo_code(region)}"
@@ -495,7 +508,7 @@ def browser_evidence(args, ip, region):
                     "last_check": datetime.fromtimestamp(previous, timezone.utc).isoformat(),
                     "next_check": datetime.fromtimestamp(previous + 86400, timezone.utc).isoformat()}
     position = (region["lat"], region["lon"]) if args.allow_location else None
-    result = verify(ip, allow_location=args.allow_location, position=position)
+    result = verify(ip, allow_location=args.allow_location, position=position, **browser_preferences(region))
     if args.cmd == "run" and result["status"] in ("ok", "no_footer"):
         marker.touch()
     footer = result.get("footer") or {}
@@ -505,6 +518,8 @@ def browser_evidence(args, ip, region):
 
 
 def _log_browser(log, result):
+    if result.get("regional") == "fallback":
+        log("WARN", "Chromium 未接受临时地区设置，本次沿用原生环境。")
     if result.get("status") == "not_due":
         log("BROWSER", f"距上次检查不足 24 小时，上次 {result['last_check']}，下次最早 {result['next_check']}")
         return

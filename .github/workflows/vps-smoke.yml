@@ -62,6 +62,7 @@ jobs:
       - name: Verify root login with a real sandboxed browser on the hosted runner
         if: runner.environment == 'github-hosted'
         run: |
+          before_region=$(bash tests/linux_setup.sh --host-region-digest)
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$GITHUB_SHA/install.sh" > "$RUNNER_TEMP/root-bootstrap"
           cmp install.sh "$RUNNER_TEMP/root-bootstrap"
           sudo -n /bin/bash -s -- --browser --no-menu --revision "$GITHUB_SHA" < "$RUNNER_TEMP/root-bootstrap"
@@ -107,6 +108,9 @@ jobs:
           test ! -e /var/lib/google-ip
           if getent passwd gip-runner || getent group gip-runner; then exit 1; fi
           echo "Verified root entry, unprivileged sandboxed Chromium and account removal."
+          after_region=$(bash tests/linux_setup.sh --host-region-digest)
+          test "$before_region" = "$after_region"
+          echo "Verified unchanged host timezone and locale after root install, browser checks and uninstall."
       - name: Audit the frozen dependency lock with a pinned uv wheel
         run: |
           audit_dir=$(mktemp -d "$RUNNER_TEMP/gip-audit.XXXXXXXX")

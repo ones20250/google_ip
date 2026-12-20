@@ -81,6 +81,39 @@ class BrowserCheckTest(unittest.TestCase):
         self.assertNotIn(check._MAPS, self.urls)
         self.context.grant_permissions.assert_not_called()
 
+    def test_exit_mismatch_never_creates_a_regional_context(self):
+        self.ip = "192.0.2.10"
+        result = self.verify(locale="it-IT", timezone_id="Europe/Rome")
+        self.assertEqual(result["status"], "exit_mismatch")
+        self.assertEqual(self.urls, [check._IP])
+        self.context.browser.new_context.assert_not_called()
+
+    def test_unsupported_context_falls_back_before_navigation_only(self):
+        self.page.is_closed.return_value = False
+        self.context.browser.is_connected.return_value = True
+        local = self.context.browser.new_context.return_value
+        local.new_page.side_effect = check.BrowserError("unsupported private details")
+        result = self.verify(locale="it-IT", timezone_id="Europe/Rome")
+        self.assertEqual((result["status"], result["regional"]), ("ok", "fallback"))
+        self.assertEqual(self.urls, [check._IP, check._SEARCH])
+        self.assertNotIn("private", str(result))
+        local.close.assert_called_once()
+        self.context.grant_permissions.assert_not_called()
+
+    def test_regional_context_never_retries_a_refusal_in_native_context(self):
+        local = self.context.browser.new_context.return_value
+        tab = local.new_page.return_value
+        tab.url = check._SEARCH
+        tab.goto.return_value.status = 429
+        result = self.verify(locale="it-IT", timezone_id="Europe/Rome", allow_location=True)
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(self.urls, [check._IP])
+        self.context.browser.new_context.assert_called_once_with(
+            service_workers="block", locale="it-IT", timezone_id="Europe/Rome")
+        tab.goto.assert_called_once()
+        local.close.assert_called_once()
+        local.grant_permissions.assert_not_called()
+
     def test_missing_dependency_and_unknown_expected_ip_never_launch(self):
         with patch.object(check, "sync_playwright", None):
             self.assertEqual(check.verify(IP)["error"], "playwright_missing")
@@ -213,6 +246,40 @@ class BrowserCheckTest(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("REANCHOR_BROWSER_TEST") == "1", "optional Chromium fixture")
 class ChromiumFixtureTest(unittest.TestCase):
+    def test_regional_browser_verification_uses_only_intercepted_pages(self):
+        from playwright.sync_api import BrowserContext
+        new_page = BrowserContext.new_page
+        seen = []
+        readings = {}
+        footer = "Italia<br>Roma, Italia - In base al tuo indirizzo IP"
+
+        def intercept(route):
+            url = route.request.url
+            seen.append(url)
+            if url == check._IP:
+                route.fulfill(body=IP, content_type="text/plain")
+            elif url == check._SEARCH:
+                route.fulfill(body=f"<footer>{footer}</footer>", content_type="text/html")
+            else:
+                route.abort()
+
+        def guarded_page(context):
+            context.route("**/*", intercept)
+            page = new_page(context)
+            if seen:
+                readings["language"] = page.evaluate("navigator.language")
+                readings["timezone"] = page.evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone")
+            return page
+
+        with patch.object(BrowserContext, "new_page", guarded_page):
+            result = check.verify(IP, locale="it-IT", timezone_id="Europe/Rome")
+        self.assertEqual(seen, [check._IP, check._SEARCH])
+        self.assertEqual(readings, {"language": "it-IT", "timezone": "Europe/Rome"})
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["footer"]["country"], "IT")
+        self.assertEqual(result["regional"], "applied")
+        self.assertEqual(result["permission"], "off")
+
     def test_sandboxed_chromium_with_intercepted_pages(self):
         pages = {
             check._IP: IP,

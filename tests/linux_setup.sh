@@ -1,6 +1,28 @@
 #!/usr/bin/env bash
 # Use a fresh runner's isolated HOME. The bootstrap must match the tested revision.
 set -euo pipefail
+# Compare the host's exported settings, symlink targets and file contents without logging them.
+host_region_digest() {
+  python3 -I -B - <<'PY'
+import hashlib, os
+from pathlib import Path
+
+settings = sorted((k, v) for k, v in os.environ.items()
+                  if k in {"LANG", "LANGUAGE", "TZ", "TZDIR"} or k.startswith("LC_"))
+files = []
+for name in ("/etc/localtime", "/etc/timezone", "/etc/default/locale", "/etc/locale.conf"):
+    path = Path(name)
+    files.append((name, os.readlink(path) if path.is_symlink() else None,
+                  path.read_bytes() if path.is_file() else None))
+print(hashlib.sha256(repr((settings, files)).encode()).hexdigest())
+PY
+}
+if (( $# )); then
+  [[ $# == 1 && $1 == --host-region-digest ]] || exit 2
+  host_region_digest
+  exit 0
+fi
+before_region=$(host_region_digest)
 src="$PWD"
 work="$(mktemp -d "$RUNNER_TEMP/google-ip-check.XXXXXXXX")"
 export HOME="$work/home"
@@ -148,3 +170,6 @@ for pid in $(cat "$RECORD_PIDS"); do
 done
 test -z "$(ls -A "$HOME")" || { ls -A "$HOME"; exit 1; }
 echo "Verified empty test HOME and no recorded worker or browser processes after uninstall."
+after_region=$(host_region_digest)
+test "$before_region" = "$after_region"
+echo "Verified unchanged host timezone and locale after user install, browser checks and uninstall."

@@ -1,6 +1,6 @@
 """One optional, unauthenticated Chromium check. Never persist the browser profile."""
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from ipaddress import ip_address
 import os
 import re
@@ -9,9 +9,11 @@ from urllib.parse import urlsplit
 from evidence_check import parse_footer
 
 try:
+    from playwright.sync_api import Error as BrowserError
     from playwright.sync_api import TimeoutError as BrowserTimeout, sync_playwright
 except ImportError:
     sync_playwright = None
+    BrowserError = RuntimeError
     BrowserTimeout = TimeoutError
 
 
@@ -61,6 +63,36 @@ def _session():
         context.set_default_navigation_timeout(20_000)
         context.set_default_timeout(5_000)
         yield context
+
+
+@contextmanager
+def regional_page(context, page, *, locale=None, timezone_id=None):
+    """Use only after verifying the browser egress. Never retry a navigation."""
+    settings = {}
+    if locale:
+        settings["locale"] = locale
+    if timezone_id:
+        settings["timezone_id"] = timezone_id
+    if not settings:
+        yield context, page, {}
+        return
+    with ExitStack() as cleanup:
+        try:
+            # An ICU setting may be rejected at page creation, even if zoneinfo accepted it.
+            local = cleanup.enter_context(closing(context.browser.new_context(
+                service_workers="block", **settings)))
+            local.set_default_navigation_timeout(20_000)
+            local.set_default_timeout(5_000)
+            tab = local.new_page()
+        except BrowserError:
+            cleanup.close()
+            if not context.browser.is_connected() or page.is_closed():
+                raise
+            yield context, page, {}
+        else:
+            # Keep only one live tab while loading the diagnostic pages.
+            page.close()
+            yield local, tab, settings
 
 
 class _Check:
@@ -151,7 +183,8 @@ class _Check:
         self.guard(_MAPS)
 
 
-def verify(expected_ip: str, allow_location: bool = False, position=None) -> dict:
+def verify(expected_ip: str, allow_location: bool = False, position=None, *,
+           locale=None, timezone_id=None) -> dict:
     """Compare exits before observing Search. A Maps click only records an attempt."""
     allow_location = allow_location is True
     result = {"status": "error", "footer": {"source": "unknown", "country": "", "place": ""},
@@ -181,14 +214,22 @@ def verify(expected_ip: str, allow_location: bool = False, position=None) -> dic
                 raise _Stop("exit_unknown") from None
             if actual != expected:
                 raise _Stop("exit_mismatch")
-            stage = "search"
-            footer = check.footer()
-            if footer:
-                result["footer"] = footer
-            if allow_location:
-                stage = "maps"
-                check.locate(context, result, position)
-            stage = "browser_close"
+            stage = "browser_region"
+            with regional_page(context, check.page, locale=locale, timezone_id=timezone_id) as (active, tab, settings):
+                if check.limited:
+                    raise _Stop("blocked")
+                if locale or timezone_id:
+                    result["regional"] = "applied" if settings else "fallback"
+                if settings:
+                    check = _Check(tab)
+                stage = "search"
+                footer = check.footer()
+                if footer:
+                    result["footer"] = footer
+                if allow_location:
+                    stage = "maps"
+                    check.locate(active, result, position)
+                stage = "browser_close"
         result["status"] = "ok" if footer else "no_footer"
     except _Stop as stop:
         result["status"] = str(stop)

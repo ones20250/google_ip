@@ -1,4 +1,4 @@
-"""Compare current egress, task settings and native client observations without rewriting them."""
+"""Compare the host, verified egress and the effective settings of an isolated session."""
 
 import argparse
 from contextlib import closing, contextmanager
@@ -108,8 +108,8 @@ def _browser_exit(page, expected):
         return None
 
 
-def _browser_identity(expected_ip=None):
-    from browser_check import chromium_environment
+def _browser_identity(expected_ip=None, *, locale=None, timezone_id=None):
+    from browser_check import chromium_environment, regional_page
     from playwright.sync_api import sync_playwright
 
     options = {}
@@ -136,13 +136,19 @@ def _browser_identity(expected_ip=None):
 
         context.route("**/*", allowed_request)
         page = context.new_page()
-        response = page.goto(url, wait_until="domcontentloaded", timeout=8000)
-        if not response or response.status != 200 or page.url != url or not observed.get("ua"):
-            raise RuntimeError("missing local browser request")
-        readings = page.evaluate(_OBSERVE)
-        if expected_ip:
-            readings["same_exit"] = _browser_exit(page, expected_ip)
-        return browser.version, observed, readings
+        same = _browser_exit(page, expected_ip) if expected_ip else None
+        if same is not True:
+            locale = timezone_id = None
+        with regional_page(context, page, locale=locale, timezone_id=timezone_id) as (active, tab, settings):
+            if active is not context:
+                active.route("**/*", allowed_request)
+            response = tab.goto(url, wait_until="domcontentloaded", timeout=8000)
+            if not response or response.status != 200 or tab.url != url or not observed.get("ua"):
+                raise RuntimeError("missing local browser request")
+            readings = tab.evaluate(_OBSERVE)
+            if expected_ip:
+                readings.update(same_exit=same, regional=settings)
+            return browser.version, observed, readings
 
 
 def _flag(value):
@@ -319,9 +325,10 @@ def main(argv=()) -> int:
         print("仅检查 HTTP，未启动浏览器。如需核对 Chromium，请加 --browser。")
         return checks.finish()
 
-    print("\n3  原生 Chromium（独立会话，系统路由）")
+    print("\n3  Chromium（独立临时会话，系统路由）")
     try:
-        version, headers, page = _browser_identity(address)
+        settings = reanchor.browser_preferences(region)
+        version, headers, page = _browser_identity(address, **settings)
         match = bool(page["ua"]) and headers["ua"] == page["ua"]
         permission = {"granted": "已授权", "denied": "已拒绝", "prompt": "尚未授权"}
         print("浏览器版本    ", version)
@@ -330,6 +337,17 @@ def main(argv=()) -> int:
         checks.compare("浏览器请求与页面 UA", match)
         if not args.offline:
             checks.compare("浏览器与 HTTP 出口", page.get("same_exit"))
+        applied = page.get("regional", {})
+        if applied:
+            print("本次会话设置  语言", applied.get("locale", "沿用浏览器默认值"),
+                  " 时区", applied.get("timezone_id", "沿用浏览器默认值"))
+            if applied.get("timezone_id"):
+                print("系统时区单独核对。服务器使用 UTC 时，系统与临时会话的时区可能不同。")
+        elif settings and page.get("same_exit") is True:
+            print("浏览器未接受地区设置，本次沿用原生环境。")
+            checks.compare("临时地区设置", None)
+        else:
+            print("未取得可用于本次浏览器会话的出口设置，沿用原生环境。")
         primary = preferred_language(headers["language"])
         page_tag = page["language"].lower()
         print("请求语言      ", headers["language"] or "未发送")
@@ -340,6 +358,8 @@ def main(argv=()) -> int:
             checks.compare("浏览器语言列表首项与页面语言", page["languages"][0].lower() == page_tag)
         if content_tag and source != "fallback":
             checks.compare("内容首选语言与页面语言", content_tag == page_tag if page_tag else None)
+        if applied.get("locale"):
+            checks.compare("出口语言参考与页面语言", applied["locale"].lower() == page_tag if page_tag else None)
         print("时区 / 平台   ", page["timezone"], "/", page["platform"])
         checks.compare("运行环境与浏览器时区", ip_location.timezone_match(system_tz, page["timezone"]))
         if region:
@@ -362,7 +382,7 @@ def main(argv=()) -> int:
     except Exception:
         print("浏览器检查未完成，请检查 Chromium 安装、系统库和沙箱。")
         return 1
-    print("合成检查不会修改时区、UA、语言或定位权限，不能证明设备位置或真人操作。")
+    print("合成检查只在临时会话内设置有依据的语言和时区，保留系统设置、原生 UA 和定位权限。")
     return checks.finish()
 
 
