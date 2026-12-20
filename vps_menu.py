@@ -20,19 +20,20 @@ Google IP 地区检查
  13  HTTP 和 Chromium 联合自检（联网）    14  单独卸载 Chromium
  15  查看词库状态（离线）                 16  查看运行质量（离线）
  17  开机自启（默认开启，查看或修改）
+ 18  检查更新（联网）                     19  一键更新并继续运行
   0  退出菜单（后台继续运行）
 
 选项 10 和 13 会查询 ipify 和 ipwho.is。仅检查本机可用 gip identity --offline。
 选项 13 在浏览器出口一致时自动适配临时会话的语言和时区，不改系统设置。
 选项 3、10、12 不启动浏览器。按 8 安装 Chromium 后，可在 2 或 13 手动使用。
-后台运行时可直接选 10、11、15、16、17。要使用 2、8、13、14，请先按 7 停止后台。
+后台运行时可直接选 10、11、15、16、17、18、19。要使用 2、8、13、14，请先按 7 停止后台。
 按国家或地区查看词库状态，可在终端输入 gip keywords US（以美国为例）。"""
 
 _COMMANDS = {
     "1": ["exits"], "4": ["status"], "5": ["logs"], "6": ["history"],
     "7": ["stop"], "8": ["install", "--browser"], "10": ["identity"],
     "11": ["report"], "13": ["identity", "--browser"],
-    "15": ["keywords"], "16": ["quality"],
+    "15": ["keywords"], "16": ["quality"], "18": ["check-update"],
 }
 
 
@@ -253,6 +254,12 @@ def menu(base: Path) -> None:
                 if not setting:
                     continue
                 args = ["autostart", "on" if setting == 1 else "off"]
+            elif choice == "19":
+                print("从公开仓库 main 更新。保留历史和配置，仅续跑正在运行的任务，原截止时间不变。")
+                print("如本轮尚未完成，更新会等待。请保持终端连接。")
+                if input("1 更新   其他键取消 > ").strip() != "1":
+                    continue
+                args = ["update"]
             elif choice in _COMMANDS:
                 args = _COMMANDS[choice]
             else:
@@ -267,6 +274,9 @@ def menu(base: Path) -> None:
                 print("请参考上方核对结果，检查不会更改系统或后台任务。")
             elif result.returncode:
                 print(f"命令退出码 {result.returncode}，请查看上方提示。")
+            elif choice == "19":
+                print("本次检查或更新已结束，请输入 gip 打开当前版本的菜单。")
+                return
             elif choice == "9":
                 if os.environ.get("GIP_ROOT_MENU") == "1":
                     raise SystemExit(79)  # distinct from normal exit, EOF and cancellation

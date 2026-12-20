@@ -6,6 +6,7 @@ import json
 import os
 import random
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -27,22 +28,32 @@ import vps_source
 import vps_resume as resume
 import gip_history as history
 
-HOME = BASE / ".google-ip-vps"
-OWNER = HOME / ".owner"
+
+def _paths(base):
+    # During the first upgrade this module is loaded from the staged release.
+    global BASE, HOME, OWNER, STATE, PYTHON, STOP, UNTIL, HALTED, BROWSER_READY, PLAN
+    BASE = base
+    HOME = BASE / ".google-ip-vps"
+    OWNER = HOME / ".owner"
+    STATE = HOME / "state"
+    PYTHON = HOME / "venv/bin/python"
+    STOP = HOME / "stop"
+    UNTIL = HOME / "until"
+    HALTED = HOME / "halted"
+    BROWSER_READY = HOME / ".browser-ready"
+    PLAN = HOME / "schedule.txt"
+
+
+_paths(BASE)
 MARKER = "google-ip-vps-v1\n"
-STATE = HOME / "state"
-PYTHON = HOME / "venv/bin/python"
-STOP = HOME / "stop"
-UNTIL = HOME / "until"
-HALTED = HOME / "halted"
-BROWSER_READY = HOME / ".browser-ready"
 BROWSER_PACKAGES = ("playwright", "greenlet")
-PLAN = HOME / "schedule.txt"
 PENDING = b"1"
 DEFAULT_INTERVAL = 20
 DEFAULT_JITTER = 180
 
 HELP = """gip                                     打开中文菜单
+gip check-update                        检查一键安装版是否有更新（联网）
+gip update                              更新并按原截止时间继续运行
 gip identity                            仅用 HTTP 核对当前出口、后台目标和本机环境（联网）
 gip identity --browser                  另开独立 Chromium 自检，可配合下列任一选项
 gip identity --offline                  仅在本机检查，不查询出口
@@ -465,8 +476,16 @@ def run_child(options, deadline, active, original, env, on_start):
         return job.returncode
 
 
+def _wait_for_slot(wake_at):
+    while not STOP.exists():
+        remaining = wake_at - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(1, remaining))
+
+
 def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAULT_INTERVAL,
-              jitter_seconds=DEFAULT_JITTER, publish=None, on_start=None):
+              jitter_seconds=DEFAULT_JITTER, publish=None, on_start=None, handoff=None):
     env = dict(os.environ, REANCHOR_MANAGED="1")
     env.pop("GIP_DUAL_FAMILY", None)
     dual = not original and "--dual-stack" in args
@@ -475,6 +494,16 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
         from vps_memory import available_mib, RESERVE_MIB
         args = [arg for arg in args if arg != "--dual-stack"]
     unavailable = set()
+    if handoff:
+        text, family, when = handoff
+        if dual:
+            routes = history.read_health(STATE).get("dual", {})
+            unavailable = {key for key, item in routes.items() if item["phase"] == "线路未通"}
+        publish(text)
+        on_start()
+        on_start = None
+        wake = deadline if when is None else min(deadline, time.monotonic() + when - time.time())
+        _wait_for_slot(wake)
     while time.monotonic() < deadline and not STOP.exists():
         label = "IPv" + family + " " if dual else ""
         if publish:
@@ -520,11 +549,7 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
                 next_label = "IPv" + family + " " if dual else ""
                 publish(f"下次启动 {next_label}{next_utc.isoformat(timespec='seconds')}，本次额外等待 {extra} 秒")
         wake_at = min(next_run, deadline)
-        while not STOP.exists():
-            remaining = wake_at - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(1, remaining))
+        _wait_for_slot(wake_at)
 
 
 def write_plan(text, *, restart=False):
@@ -555,7 +580,7 @@ def write_plan(text, *, restart=False):
             os.fsync(home)
 
 
-def launch(args, active, control, original=False, *, resume_until=None):
+def launch(args, active, control, original=False, *, resume_until=None, handoff=None):
     if resume_until is None:
         days, options, interval, jitter = schedule(args, original)
     else:
@@ -576,7 +601,7 @@ def launch(args, active, control, original=False, *, resume_until=None):
         if remaining is not None:
             if remaining <= 0:
                 clear_job(active)
-                return
+                return False
             deadline = time.monotonic() + remaining
             end = resume_until
     mode = "上游原版，脚本内部等待 0–180 秒" if original else f"增强版，额外随机等待 0–{jitter} 秒"
@@ -586,17 +611,21 @@ def launch(args, active, control, original=False, *, resume_until=None):
     description = f"基础间隔 {interval} 分钟，{mode}"
     if os.fstat(active).st_size and not pending_job(active):
         raise SystemExit("运行锁内容异常，请核对安装目录。")
+    if handoff and resume.interrupted(HOME):
+        return False
     resume.forget(HOME)
     try:
         restart = resume.prepare(HOME, args, original, end)
     except OSError:
+        if handoff:
+            raise
         restart = None
         print("无法安全保存开机配置，本次任务只手动运行。")
     if os.pwrite(active, PENDING, 0) != len(PENDING):
         raise OSError("写入任务标记失败")
     os.fsync(active)
     identity_state.clear(STATE)
-    if not original:
+    if not original and not handoff:
         history.begin_job(STATE, dual)
     STOP.unlink(missing_ok=True)
     HALTED.unlink(missing_ok=True)
@@ -613,6 +642,19 @@ def launch(args, active, control, original=False, *, resume_until=None):
                 os.dup2(null.fileno(), 0)
                 os.dup2(null.fileno(), 1)
                 os.dup2(errors.fileno(), 2)
+                if handoff:
+                    # The updater may hold transaction locks or temporarily defer termination.
+                    os.chdir(BASE)
+                    for raw in os.listdir("/proc/self/fd"):
+                        if int(raw) not in (0, 1, 2, active, writer, errors.fileno()):
+                            try:
+                                os.close(int(raw))
+                            except OSError:
+                                pass
+                    signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+                    for sig in signals:
+                        signal.signal(sig, signal.SIG_DFL)
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
 
                 def notify_start():
                     result = b"1"
@@ -621,13 +663,15 @@ def launch(args, active, control, original=False, *, resume_until=None):
                             write_plan(restart, restart=True)
                         except OSError:
                             resume.forget(HOME)
+                            if handoff:
+                                raise
                             result = b"2"
                     os.write(writer, result)
                     os.close(writer)
 
                 try:
                     supervise(options, deadline, active, original, interval_minutes=interval,
-                              jitter_seconds=jitter, on_start=notify_start,
+                              jitter_seconds=jitter, on_start=notify_start, handoff=handoff,
                               publish=lambda state: write_plan(f"{description}。{state}"))
                 finally:
                     clear_job(active)
@@ -652,6 +696,7 @@ def launch(args, active, control, original=False, *, resume_until=None):
     print(f"已启动。{end if days is None else '计划结束时间 ' + end}。{description}。")
     if resume.installation(HOME):
         resume.describe(HOME)
+    return True
 
 
 def stop(active):
@@ -666,6 +711,141 @@ def stop(active):
         time.sleep(0.1)
     raise SystemExit("任务仍在运行，未删除任何数据。请检查 gip status，待子进程结束后重试。"
                      "若一直在等待，请核对内核 pidfd 和 /proc 访问权限。")
+
+
+@contextmanager
+def _update_context(base):
+    """Caller owns the installation control lock throughout pause, swap and resume."""
+    previous, env, path = BASE, dict(os.environ), sys.path[:]
+    _paths(Path(base))
+    try:
+        if not managed() or os.geteuid() == 0 or not resume.installation(HOME):
+            raise SystemExit("仅支持以安装账号更新一键版。")
+        vps_source.runtime_entries(HOME)
+        sys.path.insert(0, str(BASE))
+        with active_file() as file:
+            yield file.fileno()
+    finally:
+        _paths(previous)
+        sys.path[:] = path
+        os.environ.clear()
+        os.environ.update(env)
+
+
+def _update_settings(plan):
+    """Validate both pre-update and restored arguments without printing values."""
+    from contextlib import redirect_stderr, redirect_stdout
+    if (not resume.valid_plan(plan) or HOME.stat().st_mode & 0o077
+            or resume.proxy_settings() or not (HOME / ".ready").is_file()):
+        raise SystemExit("无法核实原任务的私有配置或运行环境，请检查代理及安装状态。")
+    args = plan["args"]
+    try:
+        with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
+            spec = schedule(args, plan["original"])
+        remaining = resume.remaining(plan["until"])
+        if (remaining is None) != (spec.days is None):
+            raise ValueError
+    except (OverflowError, ValueError, SystemExit):
+        raise SystemExit("无法核实原任务的运行参数或截止时间。") from None
+    state = HOME / "upstream" if plan["original"] else STATE
+    if any(p.is_symlink() for p in (state, state / "reanchor.log", state / "probe_history.jsonl")):
+        raise SystemExit("运行数据路径异常，未继续。")
+    if "--browser" in args and not BROWSER_READY.is_file():
+        raise SystemExit("原任务需要的浏览器尚未就绪。")
+    os.environ["REANCHOR_HOME"] = str(state)
+    os.environ.pop("GIP_DUAL_FAMILY", None)
+    return spec, remaining
+
+
+def _read_schedule(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or info.st_size > 1024):
+            raise SystemExit("任务时间记录异常。")
+        return stream.read(1025).decode("utf-8")
+
+
+def update_pause(base, *, save=None):
+    """Quiesce only a live, validated job, after the worker reaches a safe boundary."""
+    with _update_context(base) as active:
+        if lock(active):
+            return None
+        plan = history.read_json(HOME / resume.PLAN, private=True, limit=resume.LIMIT)
+        if not plan or plan.get("boot") != resume.boot() or not pending_job(active):
+            raise SystemExit("当前任务没有可核实的运行配置，未中断任务。请等计划结束或手动停止后再更新。")
+        spec, _ = _update_settings(plan)
+        dual = "--dual-stack" in spec.options
+        until = time.monotonic() + 900
+        notice = 0
+        while True:
+            if lock(active):
+                return None
+            try:
+                if resume.interrupted(HOME) or _read_schedule(UNTIL) != plan["until"]:
+                    raise SystemExit("任务正在停止或截止时间已变更，请稍后重试。")
+                text = _read_schedule(PLAN).partition("。")[2]
+                slot = resume.update_slot(text, plan["until"], dual, spec.jitter_seconds)
+            except (FileNotFoundError, ValueError):
+                if lock(active):
+                    return None
+                raise SystemExit("无法核实运行进度，未中断原任务。") from None
+            # Never race a newly starting turn or terminate an outstanding request.
+            if slot and (slot[1] is None or slot[1] - time.time() >= 3):
+                break
+            now = time.monotonic()
+            if now >= until:
+                raise SystemExit("本轮仍未结束，未中断任务。请于两轮之间重新更新。")
+            if now >= notice:
+                print("等待当前轮次结束，按 Ctrl+C 可取消更新并保留原任务。", flush=True)
+                notice = now + 30
+            time.sleep(0.5)
+        if history.read_json(HOME / resume.PLAN, private=True, limit=resume.LIMIT) != plan:
+            raise SystemExit("任务配置已变化，请重新检查运行状态。")
+        plan["slot"] = text
+        if save:
+            save(plan)
+        if (lock(active) or resume.interrupted(HOME) or not PLAN.exists()
+                or _read_schedule(PLAN).partition("。")[2] != text
+                or (slot[1] is not None and slot[1] <= time.time() + 1)):
+            if save:
+                save(None)
+            if lock(active):
+                return None
+            raise SystemExit("任务轮次已变化，未中断任务。请稍后重新更新。")
+        stop(active)
+        if resume.interrupted(HOME) or pending_job(active):
+            if save:
+                save(None)
+            if HALTED.exists():
+                return None
+            raise SystemExit("未能确认任务已正常暂停，请先查看 gip status。")
+        return plan
+
+
+def update_resume(base, control, plan):
+    """Resume exactly the saved wait, never start a new period or a concurrent worker."""
+    if plan is None:
+        return False
+    with _update_context(base) as active:
+        if not lock(active) or resume.interrupted(HOME) or pending_job(active):
+            return False
+        spec, remaining = _update_settings(plan)
+        if remaining is not None and remaining <= 0:
+            print("原运行计划已到期，保持停止。")
+            return False
+        if plan["boot"] != resume.boot() and not resume.enabled(HOME):
+            print("系统已重启且自启未生效，保持停止。")
+            return False
+        text = plan.get("slot")
+        slot = resume.update_slot(text, plan["until"], "--dual-stack" in spec.options,
+                                  spec.jitter_seconds) if isinstance(text, str) else None
+        if not slot:
+            raise SystemExit("无法核实更新前的下次执行时间。")
+        runtime_environment(browser="--browser" in spec.options)
+        check_env()
+        return launch(plan["args"], active, control, plan["original"],
+                      resume_until=plan["until"], handoff=(text, *slot))
 
 
 def tail(path):
@@ -712,6 +892,9 @@ def restore(active, control):
 def dispatch(action, args, control, original=False):
     if action not in ("uninstall", "stop", "status") and os.path.lexists(HOME / ".uninstalling"):
         raise SystemExit("上次卸载未完成，请继续执行 gip uninstall。")
+    if action in ("check-update", "update"):
+        import vps_update
+        return vps_update.command(BASE, control, check_only=action == "check-update")
     first = action == "setup"
     browser = "--browser" in args
     if (browser or action == "browser-uninstall") and os.geteuid() == 0:
@@ -883,7 +1066,7 @@ def main(argv):
             raise SystemExit("用法：gip autostart [on|off]")
     elif action not in ("start", "regions", "probe", "exits", "fingerprint", "run"):
         if args or action not in ("stop", "uninstall", "browser-uninstall", "status", "_resume", "logs", "history",
-                                  "report", "quality"):
+                                  "report", "quality", "check-update", "update"):
             raise SystemExit(HELP)
     # A menu action spawns its own manager. Never keep this lock or its private HOME in the menu.
     previous = dict(os.environ)

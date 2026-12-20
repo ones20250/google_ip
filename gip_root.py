@@ -568,8 +568,14 @@ def setup(record, mode, revision=None, pinned=False):
         fetch_source(record)
     actual = run_as_worker(record, ["/usr/bin/git", "--no-optional-locks", "-C", str(SRC),
                                    "rev-parse", "HEAD"], capture=True)
-    require(re.fullmatch("[a-f0-9]{40}", actual) and actual == record.get("revision", actual)
-            and (not pinned or actual == revision), "源码与指定版本不一致，未执行。请先备份并卸载旧版。")
+    require(re.fullmatch("[a-f0-9]{40}", actual) and (not pinned or actual == revision),
+            "源码与指定版本不一致，未执行。请使用 gip update 更新。")
+    # The root record binds the original provisioning revision, account, command and
+    # directory inodes. In-place updates run entirely as the unprivileged owner.
+    if actual != record.get("revision", actual):
+        require(record["phase"] == "installed" and run_as_worker(record, [
+            "/usr/bin/python3", "-I", "-B", str(SRC / "vps_update.py"), "--verify-installed", actual
+        ]) == 0, "当前副本与受管更新清单不符，已停止修复。")
     print(f"源码版本 {actual}", flush=True)
     if record["phase"] == "cloning":
         record["phase"] = "cloned"

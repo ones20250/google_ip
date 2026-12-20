@@ -58,6 +58,15 @@ class MenuTest(unittest.TestCase):
             command("stop"), command("install", "--browser"), command("identity"), command("report"),
         ])
 
+    def test_update_checks_and_confirmation_do_not_stop_or_uninstall(self):
+        for managed in ("0", "1"):
+            with patch.dict("os.environ", GIP_ROOT_MENU=managed):
+                self.assertEqual(self.interact("18", "19", "0", "4", "0"),
+                                 [command("check-update"), command("status")])
+                self.assertEqual(self.interact("19", "1"), [command("update")])
+                self.assertIn("原截止时间不变", self.output)
+                self.assertEqual(self.interact("19", "1", "0", status=1), [command("update")])
+
     def test_autostart_shows_status_before_each_explicit_change(self):
         for managed in ("0", "1"):
             with self.subTest(managed=managed), patch.dict("os.environ", GIP_ROOT_MENU=managed):

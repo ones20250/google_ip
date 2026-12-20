@@ -106,7 +106,9 @@ def forget(home):
 
 
 def prepare(home, args, original, end):
-    if not installation(home) or not timer(home, "status"):
+    # A running managed job also needs its private arguments for a live update.
+    # Only candidate() grants permission to start the job after a reboot.
+    if not installation(home):
         return None
     if proxy_settings():
         print("当前终端指定了代理环境，无法保证开机出口一致，本次任务只手动运行。")
@@ -127,19 +129,43 @@ def discard_inactive(home):
         forget(home)
 
 
+def valid_plan(data):
+    if not isinstance(data, dict):
+        return False
+    args = data.get("args")
+    return (data.get("version") == 1 and type(data.get("original")) is bool
+            and isinstance(args, list) and isinstance(data.get("until"), str)
+            and all(isinstance(a, str) and "\0" not in a for a in args)
+            and isinstance(data.get("boot"), str) and bool(re.fullmatch("[0-9a-f]{64}", data["boot"])))
+
+
+def interrupted(home):
+    return any(os.path.lexists(home / name) for name in ("stop", "halted", ".uninstalling"))
+
+
 def candidate(home):
-    if (not enabled(home) or any(os.path.lexists(home / name)
-            for name in ("stop", "halted", ".uninstalling"))):
+    if not enabled(home) or interrupted(home):
         return None
     data = gip_history.read_json(home / PLAN, private=True, limit=LIMIT)
-    args = data.get("args")
-    if (data.get("version") != 1 or type(data.get("original")) is not bool
-            or not isinstance(args, list) or not isinstance(data.get("until"), str)
-            or not all(isinstance(a, str) and "\0" not in a for a in args)
-            or not isinstance(data.get("boot"), str) or not re.fullmatch("[0-9a-f]{64}", data["boot"])
-            or data["boot"] == boot() or home.stat().st_mode & 0o077):
+    if not valid_plan(data) or data["boot"] == boot() or home.stat().st_mode & 0o077:
         return None
     return data
+
+
+def update_slot(text, end, dual, jitter):
+    """Parse the existing supervisor's published wait, including pre-update v1 jobs."""
+    if text == "已完成最后一轮，等待计划结束" and end != "持续运行":
+        return "4", None
+    if re.fullmatch(r"(?:IPv[46] )?本轮执行中", text):
+        return None
+    match = re.fullmatch(
+        r"下次启动 (?:IPv([46]) )?([0-9-]{10}T[0-9:]{8}\+00:00)，本次额外等待 ([0-9]{1,4}) 秒", text)
+    if not match or bool(match[1]) != dual or int(match[3]) > jitter:
+        raise ValueError("无法核实下一轮计划")
+    when = datetime.fromisoformat(match[2])
+    if end != "持续运行" and when > datetime.fromisoformat(end):
+        raise ValueError("下次时间超过原截止时间")
+    return match[1] or "4", when.timestamp()
 
 
 def remaining(end):
