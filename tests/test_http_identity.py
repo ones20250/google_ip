@@ -95,6 +95,17 @@ class HttpIdentityTest(unittest.TestCase):
             factory.return_value.open.return_value = data
             self.assertEqual(worker.Transport(body_limit=3).get(url)[2], "abcd")
 
+    def test_urllib_refusal_keeps_protective_stop_even_when_body_would_time_out(self):
+        data = BytesIO(b"")
+        data.code, data.headers = 429, Message()
+        with (patch.object(worker, "HAVE_CFFI", False), patch.object(worker.urllib.request, "build_opener") as factory,
+              patch.object(data, "read", side_effect=TimeoutError) as read, patch.object(sys, "stderr", StringIO())):
+            factory.return_value.open.return_value = data
+            with self.assertRaises(SystemExit) as stopped:
+                worker.fetch_trending(self.regions["US-Los_Angeles"])
+            self.assertEqual(stopped.exception.code, 3)
+            read.assert_not_called()
+
     def test_in_memory_cookies_respect_origin_path_deletion_and_lifetime(self):
         transport = worker.Transport()
         url = "https://a.example.org/account/profile"

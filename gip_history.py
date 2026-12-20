@@ -71,8 +71,8 @@ def records(state):
                         stamp = datetime.fromisoformat(value["ts"])
                         if stamp.tzinfo is None:
                             raise ValueError
-                        yield value, stamp
-                    except (ValueError, TypeError, KeyError, RecursionError):
+                        yield value, stamp.astimezone(timezone.utc)
+                    except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
                         yield {}, None
         except OSError:
             yield {}, None
@@ -215,11 +215,14 @@ def _show_requests(row):
     labels = {"done": "已完成", "partial": "部分完成", "blocked": "受限停止",
               "failed": "失败", "no_keywords": "无可用词库", "probe": "仅探测"}
     session = row.get("session")
-    if isinstance(session, str) and session in labels:
-        print("常规请求状态", labels[session])
     summary = row.get("requests")
     if not isinstance(summary, dict):
-        print("常规请求", "未执行（单次探测）" if row.get("session") == "probe" else "没有分项统计")
+        if session == "done":
+            print("旧版仅确认至少一次请求成功，完整率未知。")
+        elif session == "probe":
+            print("常规请求未执行（单次探测）")
+        else:
+            print("常规请求没有分项统计")
         return
     source = summary.get("source")
     sources = {"trends-live": "在线热搜", "trends+seed": "热搜与种子混合", "seed": "本地种子",
@@ -230,6 +233,8 @@ def _show_requests(row):
     if not all(type(n) is int for n in (ok, tried, plan)) or not 0 <= ok <= tried <= plan:
         print("常规请求统计无效")
         return
+    if isinstance(session, str) and session in labels:
+        print("常规请求状态", labels[session])
     if not plan:
         print("常规请求未执行")
         return
@@ -263,7 +268,7 @@ def quality(state):
     print("以下为各线路最近写入历史的样本，失败或跳过的轮次请看上方状态。")
     for (family, manual), (stamp, row) in sorted(samples.items()):
         route = "默认出口" if family == "any" else "IPv" + family
-        print("\n" + route, "单次探测" if manual else "运行", stamp.astimezone(timezone.utc).isoformat(timespec="seconds"))
+        print("\n" + route, "单次探测" if manual else "运行", stamp.isoformat(timespec="seconds"))
         _show_requests(row)
         codes = [_country(v) for v in reading(row)[:3]]
         print(f"地区读数 {3 - codes.count('-')}/3  Google / YouTube Premium / YouTube Music",

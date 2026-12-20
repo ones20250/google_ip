@@ -166,7 +166,8 @@ class Transport:
             with response:
                 status, fields = response.code, response.headers
                 size = -1 if self.body_limit is None else self.body_limit + 1
-                text = response.read(size).decode("utf-8", "replace")
+                # A timeout reading a refusal body must not hide its status code.
+                text = "" if status in (401, 403, 429) else response.read(size).decode("utf-8", "replace")
         if jar is not None:
             jar.extract_cookies(SimpleNamespace(info=lambda: fields), req)
         public = {k.lower(): v for k, v in fields.items() if k.lower() not in ("set-cookie", "set-cookie2")}
@@ -277,7 +278,7 @@ def fetch_trending(region, ip_version=None, interface=None):
         root = ET.fromstring(text)
     except (ET.ParseError, ValueError):
         raise gip_keywords.RefreshError("xml") from None
-    return [title.text or "" for title in root.iterfind("./channel/item/title")]
+    return [(title.text or "").strip(" \t\r\n") for title in root.iterfind("./channel/item/title")]
 
 
 def load_keywords(region, log, ip_version=None, interface=None):

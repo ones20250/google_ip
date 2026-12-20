@@ -117,13 +117,13 @@ class WorkerHealthTest(unittest.TestCase):
         self.assertFalse(self.history.exists())
 
     def test_rss_failure_types_cache_and_protection(self):
-        xml = "<rss><channel><item><title> </title></item><item><title>test</title></item>" \
-              "<item><title>TEST</title></item></channel></rss>"
+        xml = "<rss><channel><item><title> </title></item><item><title>\n  test\u00a0topic \r\n</title></item>" \
+              "<item><title>TEST TOPIC</title></item></channel></rss>"
         self.request.side_effect = [(200, {}, xml), OK] + pages("US")
         self.cli("run", *CITY, "--actions", "1")
         cache = self.state / "kw_US.json"
         snapshot = json.loads(cache.read_text())
-        self.assertEqual((snapshot["duplicates"], snapshot["rejected"], snapshot["words"]), (1, 1, ["test"]))
+        self.assertEqual((snapshot["duplicates"], snapshot["rejected"], snapshot["words"]), (1, 1, ["test topic"]))
         cache.unlink()
         self.request.side_effect = [(429, {}, "x" * (worker.gip_keywords.MAX_RSS_BYTES + 1))]
         self.stopped("run", *CITY)

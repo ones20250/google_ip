@@ -102,6 +102,7 @@ class HistoryTest(unittest.TestCase):
         self.write(ip_version="6", session="no_keywords", verdict="ALIGNED",
                    jump="CN", yt_music="CN", yt_premium="CN", expected_country=None, target=None)
         self.write(ip_version="any", session="probe", legacy=True, requests={"planned": "private"})
+        self.write(ts="0001-01-01T00:00:00+01:00")
         out = StringIO()
         with redirect_stdout(out), patch("socket.socket", side_effect=AssertionError):
             history.quality(self.root)
@@ -111,3 +112,5 @@ class HistoryTest(unittest.TestCase):
             self.assertIn(expected, text)
         self.assertNotIn("private", text)
         self.assertNotIn("CN 达标", text)
+        self.assertIn("完整率未知", text)
+        self.assertNotIn("常规请求状态 已完成", text)

@@ -47,7 +47,11 @@ def _clean(raw):
     words, seen = [], set()
     duplicates = rejected = 0
     for item in raw:
-        if not isinstance(item, str) or len(item) > MAX_LENGTH or not item.isprintable() or not item.strip():
+        if not isinstance(item, str) or len(item) > MAX_LENGTH or not item.strip():
+            rejected += 1
+            continue
+        # Accept typographic spaces (e.g. non-breaking spaces) but never embedded controls.
+        if not item.isprintable() and any(not c.isprintable() and unicodedata.category(c) != "Zs" for c in item):
             rejected += 1
             continue
         word = " ".join(item.split())
