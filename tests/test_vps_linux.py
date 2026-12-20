@@ -33,7 +33,7 @@ class VpsLinuxTest(unittest.TestCase):
         self.project = self.home / "project"
         self.project.mkdir()
         for filename in ("vps.sh", "vps.py", "vps_children.py", "vps_source.py", "vps_menu.py",
-                         "vps_launcher.py", "vps_libs.py", "identity_state.py"):
+                         "vps_launcher.py", "vps_libs.py", "identity_state.py", "gip_history.py"):
             shutil.copyfile(ROOT / filename, self.project / filename)
         (self.project / "regions.json").write_text('{"regions":[{"code":"JP-Tokyo"}]}')
         (self.project / "reanchor.py").write_text(WORKER)
@@ -100,6 +100,43 @@ class VpsLinuxTest(unittest.TestCase):
         (self.legacy / "probe_history.jsonl").write_text('{"region":"legacy"}\n')
         (self.data / "state/probe_history.jsonl").write_text('{"region":"JP-Tokyo"}\n')
         self.assertEqual(self.cli("history").strip(), '{"region":"JP-Tokyo"}')
+
+    def test_sensitive_options_absent_from_supervisor_and_worker_argv(self):
+        worker = self.project / "reanchor.py"
+        worker.write_text("""
+import os,sys,time,json
+from pathlib import Path
+cmdlines = [(Path('/proc') / str(pid) / 'cmdline').read_bytes().decode()
+            for pid in (os.getpid(), os.getppid())]
+Path(__file__).with_name('sample').write_text(json.dumps([sys.argv[1:], cmdlines]))
+time.sleep(30)
+""")
+        args = ["--lat", "34.0522", "--lon=-118.2437", "--gl", "US",
+                "--expect-ip", "192.0.2.13", "--expect-country", "US"]
+        sample = self.project / "sample"
+        try:
+            self.cli("start", *args)
+            deadline = time.monotonic() + 5
+            while not (sample.exists() and sample.stat().st_size):
+                if time.monotonic() > deadline:
+                    self.fail(self.cli("logs"))
+                time.sleep(0.05)
+            actual, lines = json.loads(sample.read_text())
+            self.assertEqual(actual, ["run", *args])
+            for value in ("34.0522", "-118.2437", "192.0.2.13"):
+                for line in lines:
+                    self.assertNotIn(value, line)
+            self.assertIn("暂无可比较", self.cli("report"))
+        finally:
+            self.cli("stop")
+
+    def test_menu_private_input_never_dispatches_management_actions(self):
+        for payload in (["uninstall"], ["upstream", "uninstall"], ["setup"], ["probe", 42], []):
+            result = subprocess.run(["bash", self.project / "vps.sh", "--private"],
+                                    cwd=self.home, env=self.env, timeout=15, text=True,
+                                    input=json.dumps(payload), capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue((self.data / ".owner").is_file())
 
     def test_continuous_schedule_reports_wait_and_stops_immediately(self):
         (self.project / "reanchor.py").write_text(

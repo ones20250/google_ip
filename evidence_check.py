@@ -7,20 +7,39 @@ from html.parser import HTMLParser
 
 # 只在定位来源旁识别国家/地区标签。城市重名，不能单凭城市推断国家。
 _LABELS = {
-    "AE": "United Arab Emirates|阿联酋|阿聯酋", "AU": "Australia|澳大利亚|澳洲|澳大利亞",
+    "AE": "United Arab Emirates|الإمارات العربية المتحدة|阿联酋|阿聯酋", "AR": "Argentina|阿根廷",
+    "AT": "Austria|Österreich|奥地利|奧地利", "AU": "Australia|澳大利亚|澳洲|澳大利亞",
+    "AZ": "Azerbaijan|Azərbaycan|阿塞拜疆|亞塞拜然",
     "BD": "Bangladesh|孟加拉国|孟加拉國", "BG": "Bulgaria|保加利亚|保加利亞",
-    "CA": "Canada|加拿大", "CN": "China|Mainland China|中国|中國|中国大陆|中國大陸",
-    "DE": "Germany|德国|德國", "ES": "Spain|西班牙", "FR": "France|法国|法國",
-    "GB": "United Kingdom|UK|英国|英國", "HK": "Hong Kong|Hong Kong SAR|香港|香港特别行政区|香港特別行政區",
-    "ID": "Indonesia|印度尼西亚|印尼", "IN": "India|印度", "JP": "Japan|日本",
-    "KH": "Cambodia|柬埔寨", "KR": "South Korea|韩国|韓國|南韓", "LA": "Laos|老挝|寮國",
+    "BE": "Belgium|Belgique|België|Belgien|比利时|比利時", "BR": "Brazil|Brasil|巴西",
+    "CA": "Canada|加拿大", "CH": "Switzerland|Schweiz|Suisse|Svizzera|瑞士", "CL": "Chile|智利",
+    "CN": "China|Mainland China|中国|中國|中国大陆|中國大陸", "CO": "Colombia|哥伦比亚|哥倫比亞",
+    "CZ": "Czechia|Czech Republic|Česko|Česká republika|捷克",
+    "DE": "Germany|Deutschland|德国|德國", "DK": "Denmark|Danmark|丹麦|丹麥",
+    "EE": "Estonia|Eesti|爱沙尼亚|愛沙尼亞", "EG": "Egypt|مصر|埃及",
+    "ES": "Spain|España|西班牙", "FI": "Finland|Suomi|芬兰|芬蘭", "FR": "France|法国|法國",
+    "GB": "United Kingdom|UK|英国|英國", "GR": "Greece|Ελλάδα|希腊|希臘",
+    "HK": "Hong Kong|Hong Kong SAR|香港|香港特别行政区|香港特別行政區",
+    "HR": "Croatia|Hrvatska|克罗地亚|克羅埃西亞", "HU": "Hungary|Magyarország|匈牙利",
+    "ID": "Indonesia|印度尼西亚|印尼", "IE": "Ireland|Éire|爱尔兰|愛爾蘭",
+    "IL": "Israel|ישראל|以色列", "IN": "India|भारत|印度", "IS": "Iceland|Ísland|冰岛|冰島",
+    "IT": "Italy|Italia|意大利|義大利", "JP": "Japan|日本", "KE": "Kenya|肯尼亚|肯亞",
+    "KH": "Cambodia|柬埔寨", "KR": "South Korea|대한민국|韩国|韓國|南韓", "LA": "Laos|老挝|寮國",
+    "LT": "Lithuania|Lietuva|立陶宛", "LV": "Latvia|Latvija|拉脱维亚|拉脫維亞",
     "MM": "Myanmar|缅甸|緬甸", "MN": "Mongolia|蒙古", "MO": "Macao|Macau|澳门|澳門",
+    "MX": "Mexico|México|墨西哥",
     "MY": "Malaysia|马来西亚|馬來西亞", "NG": "Nigeria|尼日利亚|奈及利亞",
-    "NL": "Netherlands|荷兰|荷蘭", "NP": "Nepal|尼泊尔|尼泊爾",
-    "PH": "Philippines|菲律宾|菲律賓", "SA": "Saudi Arabia|沙特阿拉伯|沙烏地阿拉伯",
-    "SG": "Singapore|新加坡", "TH": "Thailand|泰国|泰國", "TR": "Turkey|Türkiye|土耳其",
-    "TW": "Taiwan|台湾|台灣|臺灣|臺湾", "US": "United States|United States of America|USA|美国|美國",
-    "VN": "Vietnam|越南",
+    "NL": "Netherlands|Nederland|荷兰|荷蘭", "NO": "Norway|Norge|Noreg|挪威", "NP": "Nepal|尼泊尔|尼泊爾",
+    "NZ": "New Zealand|Aotearoa|新西兰|紐西蘭", "PE": "Peru|Perú|秘鲁|秘魯",
+    "PH": "Philippines|菲律宾|菲律賓", "PK": "Pakistan|پاکستان|巴基斯坦",
+    "PL": "Poland|Polska|波兰|波蘭", "PT": "Portugal|葡萄牙", "RO": "Romania|România|罗马尼亚|羅馬尼亞",
+    "RS": "Serbia|Србија|Srbija|塞尔维亚|塞爾維亞", "RU": "Russia|Россия|俄罗斯|俄羅斯",
+    "SA": "Saudi Arabia|المملكة العربية السعودية|沙特阿拉伯|沙烏地阿拉伯",
+    "SE": "Sweden|Sverige|瑞典", "SG": "Singapore|新加坡",
+    "SI": "Slovenia|Slovenija|斯洛文尼亚|斯洛維尼亞", "SK": "Slovakia|Slovensko|斯洛伐克",
+    "TH": "Thailand|泰国|泰國", "TR": "Turkey|Türkiye|土耳其", "TW": "Taiwan|台湾|台灣|臺灣|臺湾",
+    "UA": "Ukraine|Україна|乌克兰|烏克蘭", "US": "United States|United States of America|USA|美国|美國",
+    "UY": "Uruguay|乌拉圭|烏拉圭", "VN": "Vietnam|越南", "ZA": "South Africa|南非",
 }
 _COUNTRY = {label.casefold(): code for code, labels in _LABELS.items() for label in labels.split("|")}
 _STATES = set("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT "
@@ -28,7 +47,12 @@ _STATES = set("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA
 _SOURCE = re.compile(
     r"(?P<ip>\b(?:(?:from|based on) your (?:internet|IP) address|based on your IP)\b"
     r"|(?:是?根[据據]|[来來]自|依[据據])\s*[您你]?的?\s*IP\s*(?:地址|位址)"
-    r"|IP\s*アドレスに基づく)"
+    r"|IP\s*アドレスに基づく|IP\s*주소(?:\s*기반|를 기반으로)"
+    r"|\b(?:(?:in base al|dal) tuo indirizzo IP|(?:anhand|von) (?:deiner|Ihrer) IP[-‐‑ ]Adresse"
+    r"|(?:según|de|basado en) (?:tu|su) dirección IP|(?:d['’]après|selon|à partir de) votre adresse IP"
+    r"|(?:com base no|do) seu endereço IP|op basis van (?:je|uw) IP[-‐‑ ]adres"
+    r"|na podstawie (?:twojego )?adresu IP|по (?:вашему )?IP[-‐‑ ]адресу"
+    r"|на основе (?:вашего )?IP[-‐‑ ]адреса|за (?:вашою )?IP[-‐‑ ]адресою)\b)"
     r"|(?P<device>\b(?:from|based on) your (?:device|precise location)\b"
     r"|(?:是?根[据據]|[来來]自|依[据據])\s*[您你]?的?\s*(?:设备|設備|装置|裝置))"
     r"|(?P<activity>\b(?:from|based on) your (?:past activity|recent activity|search history)\b"
@@ -37,7 +61,7 @@ _SOURCE = re.compile(
 )
 
 
-def _location_code(place: str) -> str:
+def _location_codes(place: str) -> set[str]:
     # Hong Kong SAR, China 等复合名称不能被末尾的 China 覆盖。
     place = re.sub(r"\b(Hong Kong|Macao|Macau|Taiwan)(?: SAR)?(?: *, *| +)(?:Province of )?China$",
                    r"\1", place, flags=re.I)
@@ -45,26 +69,33 @@ def _location_code(place: str) -> str:
     # 「China, Maine」的首段是地名，不能当国家。
     _, comma, last = place.rpartition(",")
     last = last.strip()
-    if comma and (last in _STATES or last == "California"):
-        return "US"
-    return _COUNTRY.get(last.casefold(), "")
+    if comma and last in _STATES:
+        # DE、IN、CA 等既可能是美国州缩写，也可能是国家码。须有独立的国家标签。
+        return {"US", last}
+    if comma and last == "California":
+        return {"US"}
+    code = _COUNTRY.get(last.casefold())
+    return {code} if code else set()
 
 
 def _location(before: str, source: str) -> dict:
     before = before.rstrip(" \n-–—·•|")
     lines = [s.strip() for s in re.split(r"[\n·•|]+|\s+[-–—]\s+", before) if s.strip()]
     place = lines[-1] if lines else ""
-    codes = {_COUNTRY.get(lines[-2].casefold(), "")} if len(lines) > 1 else set()
+    heading = _COUNTRY.get(lines[-2].casefold()) if len(lines) > 1 else None
     normalized = re.sub(r"^中[国國]\s*(?=香港|澳[门門]|[台臺][湾灣])", "", place)
     # 同一行的中文地址只有带行政区划才拆开国家和地点。
     match = re.fullmatch(r"(美[国國]|中[国國]|日本|香港|[台臺][湾灣]|澳[门門])\s*"
                          r"([\u3400-\u9fff]{1,12}[省州市都縣县區区][\u3400-\u9fff ]{0,32})", normalized)
     if match and normalized not in _COUNTRY:
-        codes.add(_COUNTRY[match[1]])
+        codes = {_COUNTRY[match[1]]}
         place = match[2]
     else:
-        codes.add(_location_code(normalized))
-    codes.discard("")
+        codes = _location_codes(normalized)
+    if heading:
+        if codes and heading not in codes:
+            return {"source": "conflict" if source == "ip" else source, "country": "", "place": ""}
+        codes = {heading}
     # 不输出原始 IP、坐标、URL 或超长段落。
     if len(place) > 80 or any(not (c.isalpha() or c in " ,.'’-") for c in place):
         place = ""
@@ -86,9 +117,15 @@ def _footer_locations(text: str) -> list[dict]:
 def parse_footer(text: str) -> dict:
     """输入已经提取的可见页脚。设备和活动位置仅供展示，不能视作 IP 地区。"""
     locations = _footer_locations(text)
-    if len(locations) != 1:
-        return {"source": "unknown", "country": "", "place": ""}
-    return locations[0]
+    ip = [item for item in locations if item["source"] == "ip"]
+    known = [item for item in ip if item["country"]]
+    if any(item["source"] == "conflict" for item in locations) or len({item["country"] for item in known}) > 1:
+        return {"source": "conflict", "country": "", "place": ""}
+    if ip:
+        return (known or ip)[0]
+    if len(locations) == 1:
+        return locations[0]
+    return {"source": "unknown", "country": "", "place": ""}
 
 
 class _Page(HTMLParser):
@@ -175,11 +212,15 @@ def _resolve(readings: list[tuple[str, str]]) -> dict:
 def google_signal(html: str) -> dict:
     """仅使用专用定位字段和明确注明 IP 来源的页脚。"""
     page = _Page(html)
-    readings = _fields(page, ("userLocationCountryCode",))
+    readings = []
     for footer in page.footers:
-        for location in _footer_locations(" ".join(footer)):
-            if location["source"] == "ip" and location["country"]:
-                readings.append(("footer_ip", location["country"]))
+        location = parse_footer(" ".join(footer))
+        if location["source"] == "conflict":
+            return {"country": "", "source": "conflict"}
+        if location["source"] == "ip" and location["country"]:
+            readings.append(("footer_ip", location["country"]))
+    # 读数一致时保留明确标注的 IP 来源，字段与页脚不一致仍由 _resolve 报冲突。
+    readings.extend(_fields(page, ("userLocationCountryCode",)))
     return _resolve(readings)
 
 
@@ -191,13 +232,15 @@ def youtube_signal(html: str) -> dict:
     return _resolve(_fields(page, ("INNERTUBE_CONTEXT_GL", "contentRegion")))
 
 
-def verdict(target: str, google: str, premium: str, music: str) -> str:
+def verdict(target: str | None, google: str, premium: str, music: str) -> str:
     readings = [code for code in (google, premium, music) if code]
     if not readings:
         return "UNKNOWN"
     if len(set(readings)) > 1:
         return "CONFLICT"
-    if len(readings) >= 2 and readings[0] == "CN" and target != "CN":
+    if not target:
+        return "ALIGNED" if len(readings) == 3 else "PARTIAL"
+    if google == "CN" and len(readings) >= 2 and target != "CN":
         return "CN_LOCKED"
     if len(readings) < 3:
         return "PARTIAL"

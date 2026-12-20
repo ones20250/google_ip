@@ -47,6 +47,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 import evidence_check
 import ip_location
+import gip_history as history
 STATE_DIR = Path(os.environ.get("REANCHOR_HOME", Path.home() / ".ip-reanchor"))
 TIMEOUT = 15
 HTTP_USER_AGENT = "Google-IP-Checker/1.0 (+https://github.com/ones20250/google_ip)"
@@ -262,8 +263,11 @@ def load_keywords(region, log, ip_version=None, interface=None):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     cache = STATE_DIR / f"kw_{region['country']}.json"
     if cache.exists() and time.time() - cache.stat().st_mtime < 24 * 3600:
-        words = json.loads(cache.read_text(encoding="utf-8"))
-        if words:
+        try:
+            words = json.loads(cache.read_text(encoding="utf-8"))
+        except (ValueError, OSError, RecursionError):
+            words = []
+        if isinstance(words, list) and words and all(isinstance(w, str) and w.strip() for w in words):
             return words, "cache"
     words = fetch_trending(region, ip_version, interface)
     if words:
@@ -272,7 +276,7 @@ def load_keywords(region, log, ip_version=None, interface=None):
         if seed_file.exists():
             seed = [l.strip() for l in seed_file.read_text(encoding="utf-8").splitlines() if l.strip()]
         merged = words + [w for w in seed if w not in words]
-        cache.write_text(json.dumps(merged[:100], ensure_ascii=False), encoding="utf-8")
+        history.save_json(cache, merged[:100])
         return merged[:100], "trends-live"
     seed_file = BASE_DIR / "seed_keywords" / f"kw_{region['country']}.txt"
     if seed_file.exists():
@@ -294,6 +298,7 @@ def make_logger(region_code):
             print(line, flush=True)
         except BrokenPipeError:
             pass
+        history.rotate(log_file)
         with open(log_file, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     return log
@@ -356,13 +361,17 @@ PROBES = (
 
 
 def is_blocked(status, url, text, headers=None):
-    if status in (401, 403, 429) or urllib.parse.urlsplit(url).path.startswith("/sorry"):
+    def restricted(target):
+        parts = urllib.parse.urlsplit(target)
+        return parts.path.startswith("/sorry") or parts.hostname in ("consent.google.com", "consent.youtube.com")
+
+    if status in (401, 403, 429) or restricted(url):
         return True
     if 300 <= status < 400 and headers:
         for key, value in headers.items():
             if key.lower() == "location":
                 target = urllib.parse.urljoin(url, value)
-                if urllib.parse.urlsplit(target).path.startswith("/sorry"):
+                if restricted(target):
                     return True
     return ("unusual traffic from your computer network" in text.lower()
             or "检测到您的计算机网络发出了不寻常的流量" in text
@@ -393,7 +402,10 @@ def browser_evidence(args, ip, region):
     marker = STATE_DIR / f"browser_{args.exit_id}_{geo_code(region)}.time"
     if args.cmd == "run":
         if marker.exists() and time.time() - marker.stat().st_mtime < 86400:
-            return {"status": "not_due"}
+            previous = marker.stat().st_mtime
+            return {"status": "not_due",
+                    "last_check": datetime.fromtimestamp(previous, timezone.utc).isoformat(),
+                    "next_check": datetime.fromtimestamp(previous + 86400, timezone.utc).isoformat()}
     position = (region["lat"], region["lon"]) if args.allow_location else None
     result = verify(ip, allow_location=args.allow_location, position=position)
     if args.cmd == "run" and result["status"] in ("ok", "no_footer"):
@@ -405,6 +417,9 @@ def browser_evidence(args, ip, region):
 
 
 def _log_browser(log, result):
+    if result.get("status") == "not_due":
+        log("BROWSER", f"距上次检查不足 24 小时，上次 {result['last_check']}，下次最早 {result['next_check']}")
+        return
     footer = result.get("footer") or {}
     log("BROWSER", f"浏览器={result['status']} 页脚来源={footer.get('source', 'unknown')} "
         f"地区={footer.get('country') or '未知'} 定位操作={result.get('location', 'off')} "
@@ -412,9 +427,13 @@ def _log_browser(log, result):
         f"{result.get('error', '')}".strip())
 
 
+def expected_country(region):
+    return region.get("expected_country", None if region.get("location_source") == "ip" else geo_code(region))
+
+
 def run_probe(region, args, ip, log, *, blocked=False):
     t = Transport(args.bind, args.ip_version)
-    target = geo_code(region)
+    target = expected_country(region)
     signals = {}
     for name, url, parser in PROBES:
         if blocked:
@@ -428,6 +447,8 @@ def run_probe(region, args, ip, log, *, blocked=False):
     if args.browser and not blocked:
         browser = browser_evidence(args, ip, region)
         footer = browser.get("footer") or {}
+        if footer.get("source") == "conflict":
+            conflict = True
         if browser["status"] == "ok" and footer.get("source") == "ip" and footer.get("country"):
             original = signals["google"]["country"]
             if original and original != footer["country"]:
@@ -444,24 +465,39 @@ def run_probe(region, args, ip, log, *, blocked=False):
         result = "CONFLICT"
     else:
         result = evidence_check.verdict(target, google, prem, music)
-        if result == "OK" and browser_failed:
+        if browser_failed and result != "UNKNOWN":
             result = "PARTIAL"
+    unavailable = all(s["source"] in ("http_error", "error", "redirect") for s in signals.values())
+    if not (blocked or browser_failed or unavailable):
+        # A route change during collection invalidates this sample for the initial exit.
+        observed = public_ip(args.bind, args.ip_version)
+        if observed != ip:
+            log("WARN", "采集后无法确认同一出口，本轮不计入历史，已停止。")
+            args.failure_reason = "采集后出口改变或无法核对"
+            sys.exit(3)
     rec = {"ts": datetime.now(timezone.utc).isoformat(), "region": region["code"],
+           "expected_country": target,
+           "ip_country": geo_code(region) if region.get("location_source") == "ip" else None,
+           "session": getattr(args, "session_status", "probe"),
            "target": target, "ip_version": args.ip_version or "any", "exit_id": args.exit_id,
            "jump": google, "yt_premium": prem, "yt_music": music, "verdict": result,
            "location_source": region.get("location_source", "city"),
            "signals": signals, "browser": browser}
-    stop = blocked or browser_failed
+    stop = blocked or browser_failed or unavailable
+    if stop:
+        args.failure_reason = ("访问受限" if blocked else "浏览器检查失败" if browser_failed else "所有探针请求失败")
     try:
-        with open(STATE_DIR / "probe_history.jsonl", "a", encoding="utf-8") as f:
+        path = STATE_DIR / history.HISTORY
+        history.rotate(path, history.HISTORY_LIMIT)
+        with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        if browser and browser["status"] != "not_due":
+        if browser:
             _log_browser(log, browser)
         detail = " ".join(f"{name}={item['country'] or '-'}({item['source']})"
                           for name, item in signals.items())
-        log("PROBE", f"{result} 目标={target} 出口={args.exit_id} {detail}")
+        log("PROBE", f"{result} 期望={target or '未设置'} 出口={args.exit_id} {detail}")
         if stop:
-            log("WARN", "检测受限、浏览器出错或出口无法核实，已停止。请人工检查。")
+            log("WARN", args.failure_reason + "，已停止。请人工检查。")
     finally:
         # The supervisor must receive the protective exit code even if logging failed.
         if stop:
@@ -485,43 +521,35 @@ MAINTAIN_LIGHT_ACTIONS = 2
 
 
 def _maintain_key(region, args):
-    return f"{region['code']}|{geo_code(region)}|{args.ip_version or 'any'}|{args.exit_id}"
+    return f"{region['code']}|{expected_country(region) or '-'}|{args.ip_version or 'any'}|{args.exit_id}"
 
 
 def _ok_streak(region, args):
     """Require recent, continuous evidence from the same exit, country and IP family."""
-    path = STATE_DIR / "probe_history.jsonl"
-    if not path.exists():
-        return 0, None
-    last = start = None
+    last = start = reading = None
     count = 0
-    try:
-        with path.open(encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                try:
-                    rec = json.loads(line)
-                    stamp = datetime.fromisoformat(rec["ts"])
-                    if stamp.tzinfo is None:
-                        raise ValueError("missing time zone")
-                except (ValueError, TypeError, KeyError):
-                    last = start = None
-                    count = 0
-                    continue
-                if (rec.get("region"), rec.get("target"), rec.get("ip_version"), rec.get("exit_id")) != (
-                        region["code"], geo_code(region), args.ip_version or "any", args.exit_id):
-                    continue
-                if last is not None and not 0 <= (stamp - last).total_seconds() <= 12 * 3600:
-                    start, count = None, 0
-                last = stamp
-                if rec.get("verdict") == "OK":
-                    start = start or stamp
-                    count += 1
-                else:
-                    start, count = None, 0
-        if last and 0 <= (datetime.now(timezone.utc) - last).total_seconds() <= 12 * 3600:
-            return count, start
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        pass
+    for rec, stamp in history.records(STATE_DIR):
+        if stamp is None:
+            last = start = None
+            count = 0
+            continue
+        if (rec.get("region"), rec.get("target"), rec.get("ip_version"), rec.get("exit_id")) != (
+                region["code"], expected_country(region), args.ip_version or "any", args.exit_id):
+            continue
+        if region.get("location_source") == "ip" and "expected_country" not in rec:
+            continue
+        sample = history.reading(rec)
+        if sample != reading or (last is not None and not 0 <= (stamp - last).total_seconds() <= 12 * 3600):
+            start, count = None, 0
+        reading = sample
+        last = stamp
+        if rec.get("verdict") in ("OK", "ALIGNED"):
+            start = start or stamp
+            count += 1
+        else:
+            start, count = None, 0
+    if last and 0 <= (datetime.now(timezone.utc) - last).total_seconds() <= 12 * 3600:
+        return count, start
     return 0, None
 
 
@@ -536,15 +564,10 @@ def decide_maintain(region, args, log):
     ok_days = (datetime.now(timezone.utc) - start).total_seconds() / 86400
     if ok_days < MAINTAIN_OK_DAYS:
         return None
-    state_file = STATE_DIR / "maintain_state.json"
-    state = {}
-    if state_file.exists():
-        try:
-            state = json.loads(state_file.read_text(encoding="utf-8"))
-        except Exception:
-            state = {}
-    key = _maintain_key(region, args)
-    mine = state.get(key, {})
+    state = history.read_json(STATE_DIR / "maintain_state.json")
+    mine = state.get(_maintain_key(region, args), {})
+    if not isinstance(mine, dict):
+        mine = {}
     now = datetime.now(timezone.utc)
 
     def _hours_ago(field):
@@ -552,7 +575,8 @@ def decide_maintain(region, args, log):
         if not raw:
             return None
         try:
-            return (now - datetime.fromisoformat(raw)).total_seconds() / 3600
+            hours = (now - datetime.fromisoformat(raw)).total_seconds() / 3600
+            return hours if hours >= 0 else None
         except Exception:
             return None
 
@@ -560,20 +584,30 @@ def decide_maintain(region, args, log):
     since_light = _hours_ago("last_light")
     if since_full is None or since_full >= MAINTAIN_FULL_HOURS:
         mode = "full"
-        mine["last_full"] = now.isoformat()
     elif since_light is None or since_light >= MAINTAIN_LIGHT_HOURS:
         mode = "light"
-        mine["last_light"] = now.isoformat()
     else:
         mode = "skip"
-    if mode != "skip":
-        state[key] = mine
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        state_file.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-    log("INFO", f"保养模式：探针已连续 OK {ok_days:.1f} 天（{count} 条），本轮={mode}"
+    log("INFO", f"保养模式：探针连续一致 {ok_days:.1f} 天（{count} 条），本轮={mode}"
                 + ("（每天一次全量压舱）" if mode == "full" else
                    "（轻动作）" if mode == "light" else "（距上次保养动作不足 6 小时）"))
     return mode
+
+
+def complete_maintenance(region, args, mode):
+    if mode not in ("full", "light"):
+        return
+    path = STATE_DIR / "maintain_state.json"
+    state = history.read_json(path)
+    key = _maintain_key(region, args)
+    mine = state.get(key)
+    if not isinstance(mine, dict):
+        mine = {}
+    mine["last_light"] = history.now()
+    if mode == "full":
+        mine["last_full"] = mine["last_light"]
+    state[key] = mine
+    history.save_json(path, state)
 
 
 # --------------------------------------------------------------------------
@@ -612,14 +646,15 @@ def pick_kind():
     return random.choice(("search", "news", "maps", "eco", "netprobe"))
 
 
-def build_action(kind, region, kw, lang_qs):
+def build_action(kind, region, kw, lang_qs, *, share_coordinates=False):
     q = urllib.parse.quote_plus(kw)
     if kind == "search":
         return f"https://www.google.com/search?q={q}&{lang_qs}"
     if kind == "news":
         return f"https://news.google.com/home?{lang_qs}"
     if kind == "maps":
-        return f"https://www.google.com/maps/search/{q}/@{region['lat']},{region['lon']},17z?{lang_qs}"
+        point = f"/@{region['lat']},{region['lon']},17z" if share_coordinates else ""
+        return f"https://www.google.com/maps/search/{q}{point}?{lang_qs}"
     if kind == "eco":
         return random.choice(ECO_URLS).format(hl=region["hl"])
     return CONNECTIVITY_URL
@@ -638,9 +673,10 @@ def run_session(region, args, log, ip):
     else:
         keywords, src = load_keywords(region, log, ipv, args.bind)
     if not keywords:
-        return False
+        log("WARN", "无可用词库，已跳过常规请求。")
+        return None
     log("INFO", f"词库: {len(keywords)} 条（来源 {src}）")
-
+    succeeded = 0
     lang_qs = urllib.parse.urlencode({"hl": region["hl"], "gl": region["gl"]})
     total = args.actions if args.actions else random.randint(5, 8)
     headers = {"Accept-Language": accept_language(region)}
@@ -652,7 +688,8 @@ def run_session(region, args, log, ip):
             kw = map_local_term(region)
         else:
             kw = random.choice(keywords)
-        url = build_action(kind, region, kw, lang_qs)
+        url = build_action(kind, region, kw, lang_qs,
+                           share_coordinates=getattr(args, "share_coordinates", False))
         if args.dry_run:
             log("DRY", f"动作[{i}/{total}] {kind:<8} 主机 {urllib.parse.urlsplit(url).hostname}")
             continue
@@ -666,6 +703,8 @@ def run_session(region, args, log, ip):
                         run_probe(region, args, ip, log, blocked=True)
                 finally:
                     sys.exit(3)
+            if 200 <= code < 300:
+                succeeded += 1
             log("EXEC", f"动作[{i}/{total}] {kind:<8} HTTP {code}")
         except Exception as e:
             log("WARN", f"动作[{i}/{total}] {kind} 失败: {type(e).__name__}")
@@ -674,7 +713,7 @@ def run_session(region, args, log, ip):
             log("WAIT", f"请求间隔 {wait}s")
             time.sleep(wait)
 
-    return True
+    return args.dry_run or succeeded > 0
 
 
 def region_from_point(point, regions):
@@ -712,6 +751,7 @@ def main():
         p = sub.add_parser(name, allow_abbrev=False)
         p.add_argument("--auto-location", action="store_true", help="按出口 IP 估算经纬度（默认）")
         p.add_argument("--expect-ip", type=ipaddress.ip_address, help="核验完整公网 IP，不符即停止")
+        p.add_argument("--expect-country", help="固定预期国家，两位代码，如 US。独立于出口定位")
         p.add_argument("--browser", action="store_true", help="使用独立 Chromium 核实搜索页脚")
         p.add_argument("--allow-location", action="store_true", help="仅在核实页脚后临时允许地图读取位置")
         add_ip_version(p)
@@ -722,6 +762,7 @@ def main():
         p.add_argument("--hl", default=None, help="手动坐标的内容语言，如 en-US，留空按本国预设选择")
         p.add_argument("--bind", default=None, help="绑定出口 IP 或网卡名（多 IP 机器用）")
         if name == "run":
+            p.add_argument("--share-coordinates", action="store_true", help="允许普通地图请求包含目标坐标")
             p.add_argument("--actions", type=int, default=0, help="本轮动作数，默认随机 5-8")
             p.add_argument("--dry-run", action="store_true")
             p.add_argument("--fast", action="store_true", help="仅调试，停留缩到 1-3 秒")
@@ -760,6 +801,12 @@ def main():
             print("未装 curl_cffi，无法做指纹自查")
         return
 
+    if args.expect_country is not None:
+        if not re.fullmatch(r"[A-Za-z]{2}", args.expect_country):
+            ap.error("--expect-country 需要两位国家代码")
+        args.expect_country = "GB" if args.expect_country.upper() == "UK" else args.expect_country.upper()
+    if getattr(args, "actions", 0) < 0:
+        ap.error("--actions 不能为负数")
     if args.allow_location and not args.browser:
         ap.error("--allow-location 必须同时使用 --browser")
     if args.browser and (args.bind or getattr(args, "no_probe", False)):
@@ -775,6 +822,24 @@ def main():
     if (args.lat is None) != (args.lon is None):
         print("--lat 和 --lon 必须成对给")
         sys.exit(2)
+    if getattr(args, "dry_run", False):
+        return execute(args, ap, regions)
+    history.health(STATE_DIR, "开始")
+    try:
+        return execute(args, ap, regions)
+    except (SystemExit, Exception) as error:
+        if isinstance(error, SystemExit) and error.code == 143:
+            history.health(STATE_DIR, "已停止", reason="本轮中断")
+            raise
+        reason = getattr(args, "failure_reason", None)
+        if reason is None:
+            reason = ("出口、定位或访问受限" if isinstance(error, SystemExit) and error.code == 3
+                      else "参数或运行异常，请查日志")
+        history.health(STATE_DIR, "失败", reason=reason)
+        raise
+
+
+def execute(args, ap, regions):
     ip = None
     if args.lat is not None:
         try:
@@ -793,21 +858,25 @@ def main():
             ap.error("离线预览请指定 --region US-Los_Angeles 或手动经纬度")
         ip = confirm_exit(args)
         region = region_from_exit(args, ip, regions)
+    region["expected_country"] = args.expect_country or (None if region.get("location_source") == "ip"
+                                                         else geo_code(region))
     log = make_logger(region["code"])
     source = {"manual": "手动", "ip": "出口 IP 估算"}.get(region.get("location_source"), "预设城市")
-    log("INFO", f"定位来源 {source}，目标 {geo_code(region)}")
+    log("INFO", f"定位来源 {source}，定位国家 {geo_code(region)}，固定期望 {expected_country(region) or '未设置'}")
     if args.cmd == "run" and args.dry_run:
         args.exit_id = "offline"
         run_session(region, args, log, "unknown")
         return
     if ip is None:
         ip = confirm_exit(args)
+    mode = None
     if args.cmd == "run":
         if os.environ.get("REANCHOR_MANAGED") == "1":
             from identity_state import publish
             publish(STATE_DIR, region, args.exit_id, args.ip_version)
         mode = decide_maintain(region, args, log)
         if mode == "skip":
+            history.health(STATE_DIR, "降频跳过", reason="尚未到下一次检查时间")
             return
         if mode == "light":
             args.actions = MAINTAIN_LIGHT_ACTIONS
@@ -818,12 +887,29 @@ def main():
         log("INFO", f"后台唤醒，随机错峰休眠 {jitter}s")
         time.sleep(jitter)
     if args.cmd == "run":
-        if not run_session(region, args, log, ip) or args.no_probe:
+        done = run_session(region, args, log, ip)
+        args.session_status = "done" if done else "no_keywords" if done is None else "failed"
+        if done is False or (not done and args.no_probe):
+            args.failure_reason = "常规请求全部失败" if done is False else "无可用词库且未启用探针"
+            log("ERROR", args.failure_reason + "，已停止。")
+            sys.exit(3)
+        if args.no_probe:
+            history.health(STATE_DIR, "完成", reason="已关闭探针")
             return
         if confirm_exit(args) != ip:
+            args.failure_reason = "探测前出口发生变化"
             log("WARN", "本轮出口发生变化，不将结果写入原出口历史")
             sys.exit(3)
-    run_probe(region, args, ip, log)
+    rec = run_probe(region, args, ip, log)
+    count = sum(bool(rec[key]) for key in ("jump", "yt_premium", "yt_music"))
+    missing = rec["session"] == "no_keywords"
+    if not missing and rec["verdict"] in ("OK", "ALIGNED"):
+        complete_maintenance(region, args, mode)
+    reason = "无词库，仅完成探测" if missing else ""
+    if count < 3:
+        reason = (reason + " " if reason else "") + f"取得 {count}/3 路国家读数"
+    history.health(STATE_DIR, "部分完成" if reason else "完成", reason=reason,
+                   verdict=rec["verdict"], evidence=count > 0)
 
 
 if __name__ == "__main__":

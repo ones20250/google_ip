@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stdout
 from io import StringIO
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -17,6 +18,11 @@ REGIONS = '{"regions":[{"code":"US-Los_Angeles"}]}'
 
 def command(*args):
     return call(["bash", str(BASE / "vps.sh"), *args], check=False)
+
+
+def private_command(*args):
+    return call(["bash", str(BASE / "vps.sh"), "--private"], input=json.dumps(args),
+                text=True, check=False)
 
 
 class MenuTest(unittest.TestCase):
@@ -47,9 +53,9 @@ class MenuTest(unittest.TestCase):
                 self.assertEqual(self.interact(answer), [])
 
     def test_shortcuts_forward_only_the_selected_commands(self):
-        self.assertEqual(self.interact("1", "4", "5", "6", "7", "8", "10", "0"), [
+        self.assertEqual(self.interact("1", "4", "5", "6", "7", "8", "10", "11", "0"), [
             command("exits"), command("status"), command("logs"), command("history"),
-            command("stop"), command("install", "--browser"), command("identity"),
+            command("stop"), command("install", "--browser"), command("identity"), command("report"),
         ])
 
     def test_identity_discloses_network_and_offline_option_before_selection(self):
@@ -69,19 +75,30 @@ class MenuTest(unittest.TestCase):
         for warning in ("ipify", "ipwho.is", "城市级估计"):
             self.assertIn(warning, self.output)
 
+    def test_expectation_is_optional_for_auto_mode_and_not_reused(self):
+        self.assertEqual(self.interact("2", "4", "USA", "ＵＳ", "us", "2", "", "0"), [
+            command("probe", "--auto-location", "--expect-country", "US"),
+            command("probe", "--auto-location"),
+        ])
+        self.assertEqual(self.interact("3", "4", "ca", "", "", "1", "0"), [
+            command("start", "--auto-location", "--expect-country", "CA"),
+        ])
+        self.assertIn("期望国家 CA", self.prompts[-2])
+        self.assertEqual(self.interact("3", "4", "0", "0"), [])
+
     def test_coordinates_must_be_finite_in_range_and_country_required(self):
         actions = self.interact("2", "2", "oops", "nan", "-91", "34.0522", "inf", "181",
                                 "-118.2437", "12", "USA", "us", "2", "2", "-90", "180", "", "au", "0")
         self.assertEqual(actions, [
-            command("probe", "--lat", "34.0522", "--lon", "-118.2437", "--gl", "US"),
-            command("probe", "--lat", "-90.0", "--lon", "180.0", "--gl", "AU"),
+            private_command("probe", "--lat", "34.0522", "--lon", "-118.2437", "--gl", "US"),
+            private_command("probe", "--lat", "-90.0", "--lon", "180.0", "--gl", "AU"),
         ])
 
     def test_manual_country_does_not_default_across_borders_or_echo_coordinates(self):
         coords = ("49.28", "-123.12")
         self.assertEqual(self.interact("2", "2", *coords, "", "0", "0"), [])
         self.assertEqual(self.interact("2", "2", *coords, "", "ＣＡ", "ca", "2", "1", "0", ready=True), [
-            command("probe", "--lat", coords[0], "--lon", coords[1], "--gl", "CA", "--browser"),
+            private_command("probe", "--lat", coords[0], "--lon", coords[1], "--gl", "CA", "--browser"),
         ])
         self.assertIn("手动坐标（CA）", self.prompts[-2])
         for coord in coords:
@@ -121,12 +138,20 @@ class MenuTest(unittest.TestCase):
         actions = self.interact("3", "2", "34.0522", "-118.2437", "US", "7", "", "3", "1",
                                 "2", "1", "", "0", ready=True)
         self.assertEqual(actions, [
-            command("start", "7", "--lat", "34.0522", "--lon", "-118.2437", "--gl", "US",
-                    "--browser", "--allow-location"),
+            private_command("start", "7", "--lat", "34.0522", "--lon", "-118.2437", "--gl", "US",
+                            "--browser", "--allow-location"),
             command("probe", "--auto-location"),
         ])
         self.assertIn("模拟选定坐标", self.output)
         self.assertIn("家庭住址", self.output)
+
+    def test_http_coordinate_consent_is_separate_and_not_reused(self):
+        self.assertEqual(self.interact("3", "", "", "", "2", "3", "", "", "", "1", "0"), [
+            command("start", "--auto-location", "--share-coordinates"),
+            command("start", "--auto-location"),
+        ])
+        self.assertIn("发送坐标", self.output)
+        self.assertEqual(self.interact("2", "", "3", "2", "0", ready=True), [])
 
     def test_cancel_or_interrupt_before_confirmation_runs_nothing(self):
         for replies in (("2", "0"), ("2", "3", "0"), ("2", "2", ""), ("2", "2", "34", ""),

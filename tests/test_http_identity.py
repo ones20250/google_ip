@@ -126,10 +126,10 @@ class HttpIdentityTest(unittest.TestCase):
     def test_manual_coordinates_and_queries_are_not_logged(self):
         point = ("34.0522", "-118.2437")
         argv = ["cli", "run", "--lat", point[0], "--lon", point[1], "--gl", "US",
-                "--actions", "2", "--fast", "--no-maintain", "--no-probe"]
+                "--actions", "2", "--fast", "--no-maintain", "--no-probe", "--share-coordinates"]
         for dry in (True, False):
             with self.subTest(dry=dry), patch.object(sys, "argv", argv + (["--dry-run"] if dry else [])), \
-                    patch.object(worker, "make_logger") as logger, \
+                    patch.object(worker, "make_logger") as logger, patch.object(worker.history, "health"), \
                     patch.object(worker, "public_ip", return_value="192.0.2.1"), \
                     patch.object(worker, "load_keywords", return_value=(["secretword"], "seed")), \
                     patch.object(worker, "pick_kind", return_value="maps"), \

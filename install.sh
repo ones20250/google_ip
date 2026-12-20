@@ -4,14 +4,20 @@ install_google_ip() (
     set -euo pipefail
     umask 077
     local repo=https://github.com/ones20250/google_ip.git dest="${HOME:-}/google-ip"
-    local mode=--browser menu=yes action=setup
+    local mode=--browser menu=yes action=setup revision= explicit=no
     local -a missing=() elevate=(/usr/bin/sudo)
-    for arg in "$@"; do
-        case "$arg" in
+    while (( $# )); do
+        case "$1" in
             --light) mode=--light ;;
             --no-menu) menu=no ;;
-            *) echo '可选参数为 --light 和 --no-menu。' >&2; exit 2 ;;
+            --revision)
+                [[ ${2:-} =~ ^[0-9a-f]{40}$ ]] || { echo '请指定完整的 40 位小写提交编号。' >&2; exit 2; }
+                revision=$2
+                explicit=yes
+                shift ;;
+            *) echo '可选参数为 --light、--no-menu 和 --revision 提交编号。' >&2; exit 2 ;;
         esac
+        shift
     done
     if [[ "$OSTYPE" != linux* || ! -d /proc/self ]]; then
         echo '请在 Linux VPS 终端执行安装。' >&2
@@ -34,8 +40,9 @@ install_google_ip() (
     elif [[ ! -d "$HOME" || "$HOME" != /* || -L "$dest" ]]; then
         echo '家目录或目标路径异常，未修改。' >&2
         exit 1
-    elif [[ -e "$dest" && ! -f "$dest/vps_launcher.py" ]]; then
-        echo '已有 ~/google-ip 目录。为避免覆盖，请先备份并按旧版说明卸载，再安装。' >&2
+    elif [[ -e "$dest" && ( ! -f "$dest/vps_launcher.py" || -L "$dest/.google-ip-vps" ||
+            ! -f "$dest/.google-ip-vps/checkout.json" || -L "$dest/.google-ip-vps/checkout.json" ) ]]; then
+        echo '已有未登记的 ~/google-ip，已保留。手动副本请在该目录执行 bash vps.sh install，或先备份并移走目录。' >&2
         exit 1
     elif command -v gip >/dev/null && [[ ! -f "$dest/.google-ip-vps/launcher.json" ]]; then
         echo '已存在同名 gip，未覆盖。请先检查 command -v gip。' >&2
@@ -64,20 +71,26 @@ install_google_ip() (
         echo '需要 CPython 3.10 或更新版本、venv 和 ensurepip。' >&2
         exit 1
     fi
+    if [[ -z "$revision" && ( $EUID == 0 || ! -e "$dest" ) ]]; then
+        local remote
+        remote=$(GIT_TERMINAL_PROMPT=0 git -c credential.helper= ls-remote --exit-code "$repo" refs/heads/main </dev/null)
+        revision=${remote%%[[:space:]]*}
+        [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo '无法核实当前发布版本，已停止。' >&2; exit 1; }
+    fi
     if (( EUID == 0 )); then
         echo '2/3 下载并校验 root 管理入口'
-        local digest=2f8ef43c54ce0d684619b0f8ae69cdf9d931b31d8163b8c9afaa00633755103b work
+        local digest=5674d3785c4b82e86a33931dbd0a5629b37188192c25a9dff112a07d78e75041 work
         work=$(mktemp -d /tmp/gip-install.XXXXXXXX)
         trap 'rm -f -- "$work/gip_root.py"; rmdir -- "$work"' EXIT
         /usr/bin/curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 \
-            "https://raw.githubusercontent.com/ones20250/google_ip/main/gip_root.py?sha=$digest" \
+            "https://raw.githubusercontent.com/ones20250/google_ip/$revision/gip_root.py" \
             -o "$work/gip_root.py"
         if ! printf '%s  %s\n' "$digest" "$work/gip_root.py" | sha256sum --check --status; then
             echo '管理入口校验失败，未执行。请稍后再运行安装命令。' >&2
             exit 1
         fi
         echo '3/3 准备专用账号、运行环境与 gip'
-        /usr/bin/python3 -I -B "$work/gip_root.py" --provision "$mode" </dev/null
+        /usr/bin/python3 -I -B "$work/gip_root.py" --provision "$mode" "$revision" "$explicit" </dev/null
         echo '安装完成。用 root 输入 gip 管理，输入 gip uninstall 卸载。'
         if ! (PATH="$original_path"; hash -r; type -P gip >/dev/null); then
             echo '当前 PATH 缺少命令目录。请直接输入上面显示的管理命令完整路径。'
@@ -89,15 +102,40 @@ install_google_ip() (
     fi
     echo '2/3 准备公开仓库副本'
     if [[ ! -e "$dest" ]]; then
-        GIT_TERMINAL_PROMPT=0 git -c credential.helper= clone --quiet --depth 1 --no-tags "$repo" "$dest" </dev/null
+        # A failed fetch must not strand an unregistered ~/google-ip or claim an existing copy.
+        GIT_TERMINAL_PROMPT=0 python3 -I -B - "$repo" "$revision" "$dest" <<'PY'
+from pathlib import Path
+import subprocess, sys, tempfile
+repo, revision, dest = sys.argv[1:]
+with tempfile.TemporaryDirectory(dir=Path(dest).parent, prefix=".gip-download-") as scratch:
+    target = Path(scratch) / "checkout"
+    target.mkdir(mode=0o700)
+    def git(*args):
+        subprocess.run(["git", "-C", target, "-c", "credential.helper=", *args],
+                       stdin=subprocess.DEVNULL, check=True)
+    git("init", "--quiet", "-b", "main")
+    git("remote", "add", "origin", repo)
+    git("fetch", "--quiet", "--depth", "1", "--no-tags", "origin", revision + ":refs/remotes/origin/main")
+    git("checkout", "--quiet", "--track", "-b", "main", "origin/main")
+    subprocess.run(["mv", "-Tn", "--", target, dest], check=True)
+    if target.exists():
+        sys.exit("已有安装目录，未覆盖。")
+PY
     elif [[ ! -O "$dest" || ! -d "$dest/.git" || -L "$dest/.git" ]] ||
          [[ "$(git -C "$dest" config --get remote.origin.url)" != "$repo" ]]; then
         echo '目录不属于本安装器，已保留。' >&2
         exit 1
-    elif [[ -e "$dest/.google-ip-vps" ]]; then
-        [[ -f "$dest/.google-ip-vps/checkout.json" ]] || { echo '请在手动安装的目录内运行 bash vps.sh install。' >&2; exit 1; }
+    else
+        [[ -f "$dest/.google-ip-vps/checkout.json" ]] || { echo '未登记的副本，已保留。' >&2; exit 1; }
         action=install
     fi
+    local actual
+    actual=$(git --no-optional-locks -C "$dest" rev-parse HEAD)
+    if [[ ( $action == setup || $explicit == yes ) && $actual != "$revision" ]]; then
+        echo '当前源码与请求版本不同，未执行。已安装的副本请先备份并卸载。' >&2
+        exit 1
+    fi
+    echo "源码版本 $actual"
     echo '3/3 安装独立运行环境并注册 gip'
     if ! bash "$dest/vps.sh" "$action" "$mode" --gip </dev/null; then
         echo '安装未完成，请检查上方提示。可再次运行安装命令，或用 ~/google-ip/vps.sh uninstall 清理。' >&2

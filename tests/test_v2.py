@@ -48,7 +48,8 @@ class WorkerTest(unittest.TestCase):
         self.verify.return_value = {"status": status, "location": "clicked", "permission": "granted",
                                     "reading": "unavailable", "footer": {
                                         "source": source, "country": country, "place": "Private district"}}
-        return worker.run_probe(REGION, self.args, IP, self.log)
+        with patch.object(worker, "public_ip", return_value=IP):
+            return worker.run_probe(REGION, self.args, IP, self.log)
 
     def test_browser_ip_footer_fills_only_missing_google(self):
         rec = self.probe()
@@ -74,7 +75,10 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(failed.exception.code, 3)
         self.assertEqual(json.loads(self.history.read_text(encoding="utf-8"))["verdict"], "PARTIAL")
         self.assertEqual(self.probe()["verdict"], "OK")
-        self.assertEqual(self.probe()["browser"], {"status": "not_due"})
+        skipped = self.probe()["browser"]
+        self.assertEqual(skipped["status"], "not_due")
+        self.assertEqual(datetime.fromisoformat(skipped["next_check"]) -
+                         datetime.fromisoformat(skipped["last_check"]), timedelta(days=1))
         self.args.cmd = "probe"
         self.assertEqual(self.probe()["browser"]["status"], "ok")
         self.assertEqual(self.verify.call_count, 3)
@@ -91,7 +95,8 @@ class WorkerTest(unittest.TestCase):
     def test_transport_error_does_not_invent_us_or_drop_other_signals(self):
         self.args.browser = False
         self.get.side_effect = [OSError("network"), (200, {}, YOUTUBE, {}), (200, {}, YOUTUBE, {})]
-        result = worker.run_probe(REGION, self.args, IP, self.log)
+        with patch.object(worker, "public_ip", return_value=IP):
+            result = worker.run_probe(REGION, self.args, IP, self.log)
         self.assertEqual((result["jump"], result["yt_music"], result["verdict"]), ("", "JP", "PARTIAL"))
         self.verify.assert_not_called()
 

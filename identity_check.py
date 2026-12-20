@@ -187,7 +187,7 @@ def _system_locale():
         return raw, ""
 
 
-def _exit_region(family):
+def _exit_region(family, checks=None):
     address = reanchor.public_ip(ip_version=family)
     if address == "unknown":
         print("未测通当前出口，未执行 IP 定位。")
@@ -198,6 +198,8 @@ def _exit_region(family):
         point = ip_location.lookup(reanchor.Transport(ip_version=version), address)
     except ip_location.LocationError as error:
         print("出口位置      ", error)
+        if isinstance(error, ip_location.ExitMismatch) and checks is not None:
+            checks.compare("两个查询服务的出口", False)
         return address, None
     return address, reanchor.region_from_point(point, reanchor.load_regions())
 
@@ -254,11 +256,12 @@ def main(argv=()) -> int:
     system_locale, local_tag = _system_locale()
     print("1  当前运行环境与出口")
     print("运行时区域设置", system_locale, "  系统时区", system_tz or "未知")
+    print("地区核对范围为国家或地区，未核实城市或手动坐标。")
     if args.offline:
         print("离线自检，仅访问本机回环地址，未核对公网出口或实际地区。")
     else:
         print("查询 ipify、ipwho.is，不访问 Google，不显示完整 IP 或坐标。")
-        address, region = _exit_region(args.family)
+        address, region = _exit_region(args.family, checks)
         if region:
             print("出口国家 / 时区", region["gl"], "/", region["timezone"] or "未知")
             print("出口语言参考  ", reanchor.accept_language(region), "·", _SOURCES[region["language_source"]])
@@ -270,7 +273,9 @@ def main(argv=()) -> int:
     if task:
         mode_name = {"ip": "按 IP 定位", "manual": "手动坐标", "preset": "预设城市"}[task["mode"]]
         print("最近解析时间  ", task["observed"], mode_name, "IPv" + task["family"])
-        print("任务目标国家  ", task["country"])
+        print("任务定位国家  " if task["mode"] == "ip" else "任务配置国家  ", task["country"])
+        expected = task.get("expected_country")
+        print("任务期望国家  ", expected or ("未指定" if "expected_country" in task else "旧版摘要未记录"))
         language = task["language"]
         source = task["source"]
         if not args.offline:
@@ -279,6 +284,9 @@ def main(argv=()) -> int:
             if same is False:
                 print("任务可能绑定了其他线路，当前出口的定位结果不可代表该任务。")
             checks.compare("任务国家与当前出口国家", task["country"] == region["gl"] if region else None)
+            if expected:
+                checks.compare("期望国家与当前出口国家",
+                               expected == region["gl"] if same and region else None)
     else:
         if active:
             print("后台任务尚无可用的增强版摘要，不推断任务配置。")
@@ -294,7 +302,7 @@ def main(argv=()) -> int:
     content_tag = preferred_language(language)
     tag_country = _language_country(content_tag)
     if tag_country and target:
-        checks.compare("内容语言标签地区与目标国家", tag_country == target)
+        checks.compare("内容语言标签地区与配置国家", tag_country == target)
     try:
         actual = _http_identity(language)
         print("配置 UA       ", reanchor.HTTP_USER_AGENT)

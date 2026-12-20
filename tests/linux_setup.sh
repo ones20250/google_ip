@@ -10,7 +10,18 @@ unset XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME
 export RECORD_PIDS="$work/processes"
 curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$GITHUB_SHA/install.sh" > "$work/bootstrap"
 cmp "$src/install.sh" "$work/bootstrap"
-cat "$work/bootstrap" | bash -s -- --no-menu
+# Even an otherwise pristine single-commit checkout can contain private Git state.
+git clone --quiet --depth 1 --no-tags "file://$src" "$HOME/google-ip"
+git -C "$HOME/google-ip" remote set-url origin https://github.com/ones20250/google_ip.git
+printf 'private fixture\n' > "$HOME/google-ip/.git/hooks/local-only"
+if bash "$work/bootstrap" --no-menu --revision "$GITHUB_SHA"; then
+  echo 'Bootstrap adopted an unregistered checkout'
+  exit 1
+fi
+test ! -e "$HOME/google-ip/.google-ip-vps"
+grep -q 'private fixture' "$HOME/google-ip/.git/hooks/local-only"
+mv "$HOME/google-ip" "$work/manual"
+cat "$work/bootstrap" | bash -s -- --no-menu --revision "$GITHUB_SHA"
 test "$(command -v gip)" = "$HOME/.local/bin/gip"
 test "$(git --no-optional-locks -C "$HOME/google-ip" rev-parse HEAD)" = "$GITHUB_SHA"
 gip status

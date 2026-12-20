@@ -11,11 +11,19 @@ import tempfile
 NAME = "active-identity.json"
 
 
+def _valid_expected(value):
+    return value is None or (isinstance(value, str) and re.fullmatch(r"[A-Z]{2}", value) is not None)
+
+
 def publish(directory: Path, region, exit_id, family):
     import reanchor
+    expected = region.get("expected_country")
+    if not _valid_expected(expected):
+        raise ValueError("期望国家代码无效")
     record = {
         "observed": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "country": reanchor.geo_code(region),
+        "expected_country": expected,
         "mode": region.get("location_source", "preset"),
         "language": reanchor.accept_language(region),
         "source": region["language_source"],
@@ -53,6 +61,7 @@ def read(directory: Path):
                 or data["mode"] not in ("manual", "preset", "ip")
                 or data["source"] not in ("manual", "country", "preset", "fallback")
                 or not re.fullmatch(r"[A-Z]{2}", data["country"])
+                or not _valid_expected(data.get("expected_country"))
                 or not re.fullmatch(r"[a-f0-9]{16}", data["exit_id"])
                 or not re.fullmatch(r"[a-zA-Z0-9,.;=\-]{1,128}", data["language"])
                 or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", data["observed"])):

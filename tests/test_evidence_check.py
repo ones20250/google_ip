@@ -61,10 +61,65 @@ class FooterTest(unittest.TestCase):
         for text in ("San Jose", "China", "China travel guide - From your IP address",
                      "San Jose - From your IP address", "Beijing - From your IP address",
                      "China, Maine - Based on your IP",
-                     "China\nSan Jose, CA - Based on your IP",
-                     "Japan - From your IP address • China - From your device", ""):
+                     "China\nSan Jose, CA - Based on your IP", ""):
             with self.subTest(text=text):
                 self.assertEqual(check.parse_footer(text)["country"], "")
+
+    def test_state_or_country_abbreviation_needs_context(self):
+        for place, code in (("Berlin, DE", ""), ("Mumbai, IN", ""), ("San Jose, CA", ""),
+                            ("Germany\nBerlin, DE", "DE"), ("India\nMumbai, IN", "IN"),
+                            ("United States\nBerlin, DE", "US"), ("Canada\nOttawa, ON", "CA")):
+            with self.subTest(place=place):
+                text = f"{place} - From your IP address"
+                self.assertEqual(check.parse_footer(text)["country"], code)
+                self.assertEqual(check.google_signal(f"<footer>{text}</footer>")["country"], code)
+
+    def test_country_language_table_has_explicit_country_names(self):
+        names = ("AR Argentina|AT Austria|AZ Azerbaijan|BE Belgium|BR Brazil|CH Switzerland|CL Chile|"
+                 "CN China|CO Colombia|CZ Czechia|DK Denmark|EE Estonia|EG Egypt|FI Finland|GR Greece|"
+                 "HR Croatia|HU Hungary|IE Ireland|IL Israel|IS Iceland|IT Italy|KE Kenya|LT Lithuania|"
+                 "LV Latvia|MX Mexico|NO Norway|NZ New Zealand|PE Peru|PK Pakistan|PL Poland|PT Portugal|"
+                 "RO Romania|RS Serbia|RU Russia|SE Sweden|SI Slovenia|SK Slovakia|UA Ukraine|UY Uruguay|"
+                 "ZA South Africa")
+        for pair in names.split("|"):
+            code, name = pair.split(" ", 1)
+            with self.subTest(name=name):
+                text = f"City, {name} - From your IP address"
+                self.assertEqual(check.parse_footer(text)["country"], code)
+
+    def test_localized_markers(self):
+        for text, expected in (
+            ("Roma, Italia - In base al tuo indirizzo IP", "IT"),
+            ("Berlin, Deutschland - Anhand deiner IP-Adresse", "DE"),
+            ("Ciudad de México, México - Según tu dirección IP", "MX"),
+            ("Genève, Suisse - D’après votre adresse IP", "CH"),
+            ("Lisboa, Portugal - Com base no seu endereço IP", "PT"),
+            ("Amsterdam, Nederland - Op basis van je IP-adres", "NL"),
+            ("Warszawa, Polska - Na podstawie Twojego adresu IP", "PL"),
+            ("Москва, Россия - По IP-адресу", "RU"),
+            ("Київ, Україна - За вашою IP-адресою", "UA"),
+            ("서울, 대한민국 - IP 주소 기반", "KR"),
+            ("Rome, Italy - IP address settings", ""),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(check.parse_footer(text)["country"], expected)
+                self.assertEqual(check.google_signal(f"<footer>{text}</footer>")["country"], expected)
+
+    def test_multiple_sources_have_the_same_scope_in_html_and_visible_text(self):
+        for text, expected, source in (
+            ("Japan - From your IP address • China - From your device", "JP", "ip"),
+            ("China - From your past activity • Japan - From your IP address", "JP", "ip"),
+            ("Japan - From your IP address • Japan - Based on your IP", "JP", "ip"),
+            ("Japan - From your IP address • China - Based on your IP", "", "conflict"),
+            ("Japan - From your device • China - From your past activity", "", "unknown"),
+            ("Japan\nRome, Italy - From your IP address", "", "conflict"),
+        ):
+            with self.subTest(text=text):
+                location = check.parse_footer(text)
+                self.assertEqual((location["country"], location["source"]), (expected, source))
+                html = f"<footer>{text}</footer>"
+                self.assertEqual(check.google_signal(html),
+                                 {"country": expected, "source": "footer_ip" if source == "ip" else source})
 
     def test_does_not_echo_ip_or_coordinates(self):
         for value in ("198.51.100.42", "2001:db8::1", "35.685, 139.76", "A" * 81):
@@ -103,6 +158,11 @@ class SignalTest(unittest.TestCase):
         for value in ("123", "1A", "ZZ", "XX"):
             self.assertEqual(check.google_signal('{"userLocationCountryCode":"' + value + '"}')["country"], "")
 
+    def test_explicit_ip_source_survives_agreeing_script(self):
+        script = '<script>{"userLocationCountryCode":"JP"}</script>'
+        footer = '<footer>Japan - From your IP address</footer>'
+        self.assertEqual(check.google_signal(script + footer), {"country": "JP", "source": "footer_ip"})
+
     def test_conflicting_evidence(self):
         for parse, html in (
             (check.google_signal, '{"userLocationCountryCode":"US","userLocationCountryCode":"CN"}'),
@@ -140,7 +200,6 @@ class VerdictTest(unittest.TestCase):
             (("JP", "JP", ""), "PARTIAL"),
             (("JP", "JP", "JP"), "OK"),
             (("US", "US", "US"), "DRIFT"),
-            (("CN", "CN", ""), "CN_LOCKED"),
             (("CN", "CN", "CN"), "CN_LOCKED"),
             (("CN", "CN", "JP"), "CONFLICT"),
             (("US", "JP", ""), "CONFLICT"),
@@ -150,3 +209,16 @@ class VerdictTest(unittest.TestCase):
                     self.assertEqual(check.verdict("JP", *order), expected)
         self.assertEqual(check.verdict("CN", "CN", "CN", ""), "PARTIAL")
         self.assertEqual(check.verdict("CN", "CN", "CN", "CN"), "OK")
+
+    def test_two_youtube_signals_cannot_speak_for_google(self):
+        self.assertEqual(check.verdict("US", "", "CN", "CN"), "PARTIAL")
+        self.assertEqual(check.verdict("US", "CN", "", "CN"), "CN_LOCKED")
+        self.assertEqual(check.verdict("US", "CN", "CN", ""), "CN_LOCKED")
+
+    def test_no_target_reports_only_agreement(self):
+        for target in ("", None):
+            self.assertEqual(check.verdict(target, "CN", "CN", "CN"), "ALIGNED")
+            self.assertEqual(check.verdict(target, "US", "US", "US"), "ALIGNED")
+            self.assertEqual(check.verdict(target, "CN", "CN", ""), "PARTIAL")
+            self.assertEqual(check.verdict(target, "CN", "", "US"), "CONFLICT")
+            self.assertEqual(check.verdict(target, "", "", ""), "UNKNOWN")

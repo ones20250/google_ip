@@ -15,6 +15,7 @@ Google IP 地区检查
   4  查看运行状态            5  运行日志       6  探测历史
   7  停止运行并保留数据      8  安装或修复 Chromium
   9  卸载                   10  核对当前出口与运行环境（联网）
+ 11  查看地区变化报告（本机）
   0  退出菜单（后台继续运行）
 
 选项 10 会查询 ipify 和 ipwho.is。仅检查本机请在终端输入 gip identity --offline。"""
@@ -22,6 +23,7 @@ Google IP 地区检查
 _COMMANDS = {
     "1": ["exits"], "4": ["status"], "5": ["logs"], "6": ["history"],
     "7": ["stop"], "8": ["install", "--browser"], "10": ["identity"],
+    "11": ["report"],
 }
 
 
@@ -56,8 +58,19 @@ def _coordinate(label: str, limit: int, example: str) -> str | None:
         print(f"{label}必须是 -{limit} 到 {limit} 之间的有限数字。")
 
 
+def _country(label: str) -> str | None:
+    while True:
+        code = input(f"{label}代码（如 US，0 返回）> ").strip()
+        if code == "0":
+            return None
+        if len(code) == 2 and code.isascii() and code.isalpha():
+            return "GB" if code.upper() == "UK" else code.upper()
+        print("请填写两位英文字母。")
+
+
 def _target(base: Path) -> tuple[str, list[str]] | None:
-    print("1 按出口 IP 自动定位（默认）   2 手动输入坐标   3 选择城市   0 返回")
+    print("1 按出口 IP 自动定位（默认）   2 手动输入坐标   3 选择城市")
+    print("4 自动定位并固定期望国家（例如美国 US）   0 返回")
     print("自动定位会查询 ipify 和 ipwho.is，结果仅为城市级估计。")
     while True:
         source = input("选择定位来源 > ").strip() or "1"
@@ -70,7 +83,12 @@ def _target(base: Path) -> tuple[str, list[str]] | None:
         if source == "3":
             code = _region(base)
             return (code, ["--region", code]) if code else None
-        print("请输入 0、1、2 或 3。")
+        if source == "4":
+            country = _country("期望国家或地区")
+            if not country:
+                return None
+            return f"出口 IP 自动定位，期望国家 {country}", ["--auto-location", "--expect-country", country]
+        print("请输入 0 到 4 之间的数字。")
 
     print("建议使用城市中心坐标，请勿填写家庭住址。以下示例为美国洛杉矶。")
     lat = _coordinate("纬度", 90, "34.0522")
@@ -79,14 +97,10 @@ def _target(base: Path) -> tuple[str, list[str]] | None:
     lon = _coordinate("经度", 180, "-118.2437")
     if lon is None:
         return None
-    while True:
-        gl = input("目标国家或地区代码（必填，如 US，0 返回）> ").strip()
-        if gl == "0":
-            return None
-        if len(gl) == 2 and gl.isascii() and gl.isalpha():
-            gl = gl.upper()
-            return f"手动坐标（{gl}）", ["--lat", lat, "--lon", lon, "--gl", gl]
-        print("请明确填写两位英文字母，不能根据附近城市推断国家或地区。")
+    gl = _country("手动坐标所属国家或地区")
+    if not gl:
+        return None
+    return f"手动坐标（{gl}）", ["--lat", lat, "--lon", lon, "--gl", gl]
 
 
 def _number(prompt: str, low: int, high: int, default: int | None) -> int | None:
@@ -161,10 +175,18 @@ def _check_args(base: Path, background: bool) -> list[str] | None:
         args.append("--allow-location")
         print("浏览器会模拟选定坐标并将其提供给 Google 地图，不读取设备实际位置。请勿使用家庭住址。")
     if background or mode != "1":
-        if background:
-            print("运行期间地图请求可能向 Google 发送目标区域坐标。")
         print("自动搜索可能触发验证码或限流，也可能影响同一出口的其他用户。")
-        if input(f"{region} {action}，确认有权运行请输入 1，其他键取消 > ").strip() != "1":
+        if background:
+            print("1 运行，普通 HTTP 地图请求不发送坐标（推荐）")
+            print("2 运行，同意普通 HTTP 地图请求向 Google 发送坐标。请勿使用家庭住址。")
+            if mode == "3":
+                print("两种选项都会保留刚才选择的浏览器临时定位授权。")
+            choice = input(f"{region} {action}，确认有权运行请选择 1 或 2，其他键取消 > ").strip()
+            if choice == "2":
+                args.append("--share-coordinates")
+            elif choice != "1":
+                return None
+        elif input(f"{region} {action}，确认有权运行请输入 1，其他键取消 > ").strip() != "1":
             return None
     return args
 
@@ -193,7 +215,12 @@ def menu(base: Path) -> None:
             else:
                 print("请输入菜单中的数字。")
                 continue
-            result = subprocess.run(["bash", str(base / "vps.sh"), *args], check=False)
+            command = ["bash", str(base / "vps.sh")]
+            if any(arg.split("=", 1)[0] in ("--lat", "--lon", "--expect-ip") for arg in args):
+                # Keep coordinates and addresses out of the shell and worker command lines.
+                result = subprocess.run([*command, "--private"], input=json.dumps(args), text=True, check=False)
+            else:
+                result = subprocess.run([*command, *args], check=False)
             if choice == "10" and result.returncode in (3, 4):
                 print("请参考上方核对结果，检查不会更改系统或后台任务。")
             elif result.returncode:

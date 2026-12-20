@@ -147,6 +147,36 @@ class IdentityTest(unittest.TestCase):
             self.assertEqual(identity._exit_region(None), (None, None))
             lookup.assert_not_called()
 
+    def test_known_exit_conflict_is_a_difference_even_if_country_is_unknown(self):
+        mismatch = identity.ip_location.ExitMismatch("定位服务看到的出口 IP 与预期地址不符。")
+        self.assertEqual(self.report(("129.0", HEADERS, PAGE), point=mismatch), 3)
+        self.assertIn("两个查询服务的出口    有差异", self.output)
+        self.assertIn("出口地区    无法确定", self.output)
+        self.assertIn("配置语言       未指定", self.output)
+        unavailable = identity.ip_location.LocationError("IP 定位服务已限流。")
+        self.assertEqual(self.report(("129.0", HEADERS, PAGE), point=unavailable), 4)
+        self.assertNotIn("存在差异", self.output)
+
+    def test_expected_country_distinct_from_resolved_country_and_content(self):
+        task = {"mode": "ip", "family": "4", "observed": "2026-12-20T08:00:00+00:00",
+                "country": "US", "language": "en-US,en;q=0.9", "source": "preset",
+                "exit_id": identity.hashlib.sha256(b"192.0.2.8").hexdigest()[:16]}
+        for expected, status in (("CA", 3), ("US", 0), (None, 0)):
+            with self.subTest(expected=expected):
+                current = dict(task, expected_country=expected)
+                self.assertEqual(self.report(("129.0", HEADERS, PAGE), task=current), status)
+                self.assertIn("任务定位国家   US", self.output)
+                self.assertIn("任务期望国家   " + (expected or "未指定"), self.output)
+                self.assertIn("未核实城市或手动坐标", self.output)
+                if expected == "CA":
+                    self.assertIn("期望国家与当前出口国家    有差异", self.output)
+                    self.assertIn("配置语言       en-US", self.output)
+        self.assertEqual(self.report(("129.0", HEADERS, PAGE), task=task), 0)
+        self.assertIn("旧版摘要未记录", self.output)
+        self.assertEqual(self.report(("129.0", HEADERS, PAGE), task=dict(task, expected_country="CA"),
+                                     argv=["--offline"]), 0)
+        self.assertNotIn("期望国家与当前出口国家", self.output)
+
     def test_offline_uses_no_network_and_no_fixed_region(self):
         self.assertEqual(self.report(("129.0", HEADERS, PAGE), argv=["--offline"]), 0)
         self.assertIn("离线自检", self.output)

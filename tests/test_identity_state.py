@@ -13,6 +13,23 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
 
 
 class SummaryTests(unittest.TestCase):
+    def test_expected_country_is_optional_and_independently_validated(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            region = dict(reanchor.load_regions()["US-Los_Angeles"], expected_country="CA")
+            identity_state.publish(folder, region, "a"*16, "6")
+            record = identity_state.read(folder)
+            self.assertEqual((record["country"], record["expected_country"]), ("US", "CA"))
+            path = folder / identity_state.NAME
+            del record["expected_country"]
+            path.write_text(json.dumps(record), encoding="utf-8")
+            self.assertEqual(identity_state.read(folder), record)
+            for bad in ("USA", "cn", "", "US\n", 1, ["CA"]):
+                with self.assertRaises(ValueError):
+                    identity_state.publish(folder, dict(region, expected_country=bad), "a"*16, "6")
+                path.write_text(json.dumps(dict(record, expected_country=bad)), encoding="utf-8")
+                self.assertIsNone(identity_state.read(folder))
+
     def test_summary_does_not_contain_coordinates_or_raw_parameters(self):
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import stat
 import subprocess
 import sys
@@ -189,7 +190,7 @@ def verify():
     return record
 
 
-def run_as_worker(record, args, interactive=False):
+def run_as_worker(record, args, interactive=False, *, capture=False):
     uid, gid = record["ids"]
     env = {"HOME": str(HOME), "USER": ACCOUNT, "LOGNAME": ACCOUNT, "PATH": "/usr/bin:/bin",
            "LANG": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0", "GIP_ROOT_MENU": "1"}
@@ -197,8 +198,13 @@ def run_as_worker(record, args, interactive=False):
                "--no-new-privs", *args]
     # Close inherited descriptors and detach from the root controlling terminal.
     with subprocess.Popen(command, env=env, cwd=HOME, start_new_session=True,
+                          stdout=subprocess.PIPE if capture else None,
                           stdin=None if interactive else subprocess.DEVNULL) as child:
         try:
+            if capture:
+                stdout, _ = child.communicate()
+                require(child.returncode == 0, "无法核实源码版本，请检查当前安装。")
+                return stdout.strip().decode("ascii")
             return child.wait()
         except KeyboardInterrupt:
             child.send_signal(2)
@@ -210,17 +216,50 @@ def checked_source(record):
     require(identity(SRC) == record["source"], f"源码目录未登记或已替换，已保留 {SRC}")
 
 
-def setup(record, mode):
-    if record["phase"] == "empty":
-        require(not exists(SRC), f"发现未登记的源码，已保留 {SRC}，请核对后移走。")
-        code = run_as_worker(record, ["/usr/bin/git", "-c", "credential.helper=", "clone", "--quiet",
-                                     "--depth", "1", "--no-tags", REPO, str(SRC)])
-        require(code == 0, "下载失败。可重试安装或运行 gip uninstall。")
-        directory(SRC, record["ids"][0])
-        record.update(source=identity(SRC), phase="cloned")
-        save(record)
-    require(record["phase"] in ("cloned", "installed"), "已进入卸载流程，请继续执行 gip uninstall。")
+def fetch_source(record):
+    # Reuse only the originally registered directory. Never reset an existing tree.
     checked_source(record)
+    git = ["/usr/bin/git", "--no-optional-locks", "-C", str(SRC), "-c", "credential.helper="]
+
+    def run(*args):
+        return run_as_worker(record, [*git, *args])
+
+    if not exists(SRC / ".git"):
+        require(not any(SRC.iterdir()), f"源码目录已有额外文件，已保留 {SRC}")
+        require(run("init", "--quiet", "-b", "main") == 0, "无法初始化源码目录。")
+    directory(SRC / ".git", record["ids"][0])
+    if run("config", "--get", "remote.origin.url", "^https://github[.]com/ones20250/google_ip[.]git$") != 0:
+        require(run("remote", "add", "origin", REPO) == 0, "无法核实源码地址，已保留目录。")
+    if run("show-ref", "--verify", "--quiet", "refs/heads/main") != 0:
+        require(all(item.name == ".git" for item in SRC.iterdir()), f"发现未登记内容，已保留 {SRC}")
+        require(run("fetch", "--quiet", "--depth", "1", "--no-tags", "origin",
+                    record["revision"] + ":refs/remotes/origin/main") == 0,
+                "下载失败。可重试原安装命令。")
+        require(run("checkout", "--quiet", "--track", "-b", "main", "origin/main") == 0,
+                "检出源码失败。请检查安装目录。")
+
+
+def setup(record, mode, revision=None, pinned=False):
+    if record["phase"] == "empty":
+        require(revision, "请重新执行一键安装命令，以核实源码版本。")
+        require(not exists(SRC), f"发现未登记的源码，已保留 {SRC}，请核对后移走。")
+        SRC.mkdir(mode=0o700)
+        os.chown(SRC, *record["ids"])
+        record.update(source=identity(SRC), phase="cloning", revision=revision)
+        save(record)
+    require(record["phase"] in ("cloning", "cloned", "installed"), "已进入卸载流程，请继续执行 gip uninstall。")
+    checked_source(record)
+    if record["phase"] == "cloning":
+        require(not pinned or record["revision"] == revision, "已有未完成的安装，请使用原提交编号重试。")
+        fetch_source(record)
+    actual = run_as_worker(record, ["/usr/bin/git", "--no-optional-locks", "-C", str(SRC),
+                                   "rev-parse", "HEAD"], capture=True)
+    require(re.fullmatch("[a-f0-9]{40}", actual) and actual == record.get("revision", actual)
+            and (not pinned or actual == revision), "源码与指定版本不一致，未执行。请先备份并卸载旧版。")
+    print(f"源码版本 {actual}", flush=True)
+    if record["phase"] == "cloning":
+        record["phase"] = "cloned"
+        save(record)
     marker = str(SRC / ".google-ip-vps/checkout.json")
     has_record = run_as_worker(record, ["/usr/bin/test", "-f", marker]) == 0
     require(has_record or record["phase"] == "cloned", "安装记录缺失，保留源码。请先核对后再卸载。")
@@ -258,7 +297,10 @@ def manage(args):
     os.chdir("/")
     COMMAND = select_command()
     check_paths()
-    installing = args in (["--provision", "--light"], ["--provision", "--browser"])
+    installing = args[:2] in (["--provision", "--light"], ["--provision", "--browser"])
+    if installing:
+        require(len(args) == 2 or (len(args) == 4 and re.fullmatch("[a-f0-9]{40}", args[2])
+                                   and args[3] in ("yes", "no")), "提交编号或安装参数无效。")
     # Use a stable, trusted directory descriptor across creation and removal of BASE.
     with ExitStack() as stack:
         lock = os.open(BASE.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -274,7 +316,7 @@ def manage(args):
                 raise SystemExit("已完成上次卸载，如需安装请重新执行安装命令。")
             return 0
         if installing:
-            setup(record, args[1])
+            setup(record, args[1], args[2] if len(args) == 4 else None, args[-1] == "yes")
             print(f"管理命令已就绪 {COMMAND}")
             return 0
         if args == ["uninstall"] and (record["phase"] == "removing" or not exists(SRC)):
@@ -282,6 +324,12 @@ def manage(args):
             return 0
         require(record["phase"] != "removing", "请继续执行 gip uninstall。")
         checked_source(record)
+        if record["phase"] == "cloning":
+            if args == ["uninstall"] and not any(SRC.iterdir()):
+                SRC.rmdir()
+                finalize(record)
+                return 0
+            raise SystemExit(f"源码下载尚未完成。请重新执行安装命令，或先将 {SRC} 移至专属家目录外再卸载。")
         args = args or ["menu"]
         code = run_as_worker(record, ["/bin/bash", str(SRC / "vps.sh"), *args], interactive=True)
         if (args == ["uninstall"] and code == 0) or (args == ["menu"] and code == MENU_REMOVED):

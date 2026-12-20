@@ -59,8 +59,9 @@ class LocationTest(unittest.TestCase):
 
     def test_mismatched_address_is_never_used(self):
         for address in ("192.0.2.25", "2001:db8::2", "::ffff:192.0.2.24"):
-            with self.subTest(address=address), self.assertRaisesRegex(LocationError, "不符") as error:
+            with self.subTest(address=address), self.assertRaisesRegex(ip_location.ExitMismatch, "不符") as error:
                 self.query(ip=address)
+            self.assertIsInstance(error.exception, LocationError)
             self.assertNotIn(IP, str(error.exception))
             self.assertNotIn(address, str(error.exception))
 
@@ -95,6 +96,7 @@ class LocationTest(unittest.TestCase):
                 self.transport.get.return_value = (status, {}, text, {})
                 with self.assertRaisesRegex(LocationError, reason) as error:
                     lookup(self.transport, IP)
+                self.assertNotIsInstance(error.exception, ip_location.ExitMismatch)
                 self.transport.get.assert_called_once_with("https://ipwho.is/", allow_redirects=False)
                 self.assertNotIn(private, str(error.exception))
 

@@ -24,6 +24,11 @@ with patch.object(sys, "path", [str(BASE), *sys.path]):
 
 
 class EnhancedTest(unittest.TestCase):
+    def setUp(self):
+        health = patch.object(reanchor.history, "health")
+        health.start()
+        self.addCleanup(health.stop)
+
     def test_root_bootstrap_pins_exact_standalone_manager(self):
         bootstrap = (BASE / "install.sh").read_text(encoding="utf-8")
         manager = (BASE / "gip_root.py").read_bytes()
@@ -50,7 +55,9 @@ class EnhancedTest(unittest.TestCase):
                               ("manual", ["--lat", "34.0522", "--lon", "-118.2437", "--gl", "US"]),
                               ("city", ["--region", "US-Los_Angeles"])]:
             with self.subTest(source=source), patch.object(sys, "argv", ["cli", "probe", *flags]), \
-                    patch.object(reanchor, "make_logger"), patch.object(reanchor, "run_probe") as probe, \
+                    patch.object(reanchor, "make_logger"), patch.object(reanchor, "run_probe", return_value={
+                        "jump": "", "yt_premium": "", "yt_music": "", "session": "", "verdict": "UNKNOWN",
+                    }) as probe, \
                     patch.object(reanchor, "public_ip", return_value="192.0.2.1") as exit_ip, \
                     patch.object(reanchor.ip_location, "lookup", return_value=la) as lookup:
                 reanchor.main()
@@ -93,8 +100,8 @@ class EnhancedTest(unittest.TestCase):
         args = SimpleNamespace(ip_version="4", exit_id="test")
         row = json.dumps(dict(region=region["code"], target="US", ip_version="4", exit_id="test",
                               ts=datetime.now(timezone.utc).isoformat(), verdict="OK"))
-        stream = StringIO("\n".join([row, "{", row, row]))
-        with patch.object(Path, "exists", return_value=True), patch.object(Path, "open", return_value=stream):
+        with TemporaryDirectory() as tmp, patch.object(reanchor, "STATE_DIR", Path(tmp)):
+            (Path(tmp) / "probe_history.jsonl").write_text("\n".join([row, "{", row, row]))
             self.assertEqual(reanchor._ok_streak(region, args)[0], 2)
 
     def test_mount_guard_with_escaped_space_and_path_boundary(self):
@@ -115,7 +122,8 @@ class SourceTest(unittest.TestCase):
         self.project = self.home / "google-ip"
         self.project.mkdir(mode=0o700)
         self.state = self.project / ".google-ip-vps"
-        for name in ("vps.sh", "vps_source.py", "vps_children.py", "vps_launcher.py", "vps_libs.py", "vps.py", "identity_state.py"):
+        for name in ("vps.sh", "vps_source.py", "vps_children.py", "vps_launcher.py", "vps_libs.py",
+                     "vps.py", "identity_state.py", "gip_history.py"):
             (self.project / name).write_bytes((BASE / name).read_bytes())
         self.env = dict(os.environ, HOME=str(self.home))
 
@@ -151,6 +159,64 @@ class SourceTest(unittest.TestCase):
     def test_unmodified_checkout_and_runtime_are_removed(self):
         self.provision()
         result = self.call("uninstall")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_unknown_runtime_item_preserves_everything_until_moved(self):
+        self.provision()
+        backup = self.state / "my-backup"
+        backup.write_text("keep")
+        cache = self.state / "browsers"
+        cache.mkdir()
+        self.assertNotEqual(self.call("uninstall").returncode, 0)
+        self.assertEqual(backup.read_text(), "keep")
+        self.assertTrue(cache.exists())
+        backup.rename(self.home / "saved")
+        self.assertEqual(self.call("uninstall").returncode, 0)
+        self.assertEqual((self.home / "saved").read_text(), "keep")
+        self.assertFalse(self.project.exists())
+
+    def test_uninstall_failures_keep_manager_and_allow_second_uninstall(self):
+        # Exercise the real cleanup paths and the unprivileged launcher. No sudo.
+        if os.getuid() == 0:
+            self.skipTest("ordinary launcher requires an unprivileged account")
+        import vps_launcher
+        source_data = self.project / "data"
+        source_data.mkdir()
+        (source_data / "seed").write_text("example")
+        self.provision()
+        cache = self.state / "browsers"
+        cache.mkdir()
+        launcher = self.home / ".local/bin/gip"
+        with patch.dict(os.environ, HOME=str(self.home), PATH=str(launcher.parent)), \
+                patch.multiple(vps, BASE=self.project, HOME=self.state, OWNER=self.state / ".owner"):
+            vps_launcher.install(self.project, self.state)
+            original = Path.rmdir
+            rmtree = vps.shutil.rmtree
+            for failed in (cache, source_data, self.state, self.project):
+                def remove(path):
+                    if path == failed:
+                        raise PermissionError("simulated I/O failure")
+                    return original(path)
+
+                def clear(path):
+                    if path == failed:
+                        raise PermissionError("simulated I/O failure")
+                    return rmtree(path)
+
+                with self.subTest(failed=failed), patch.object(Path, "rmdir", remove), \
+                        patch.object(vps.shutil, "rmtree", clear), \
+                        self.assertRaises(PermissionError):
+                    vps_source.uninstall(self.project, self.state, vps.clear_runtime)
+                for path in (launcher, self.project / "vps.sh", self.project / "vps.py",
+                             self.state / ".owner", self.state / "checkout.json", self.state / "launcher.json"):
+                    self.assertTrue(path.is_file(), path.name)
+            with patch.object(vps_launcher, "_remove", side_effect=SystemExit("sudo declined")), \
+                    self.assertRaises(SystemExit):
+                vps_source.uninstall(self.project, self.state, vps.clear_runtime)
+        self.assertTrue(launcher.is_file())
+        result = subprocess.run([launcher, "uninstall"], env=self.env, capture_output=True, text=True,
+                                cwd=self.home, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(list(self.home.iterdir()), [])
 

@@ -31,6 +31,7 @@ jobs:
         run: |
           bash vps.sh install --light
           bash vps.sh status
+          bash vps.sh report | grep -F '暂无可比较'
           bash vps.sh regions > "$RUNNER_TEMP/regions.txt"
           grep -F 'US-Los_Angeles' "$RUNNER_TEMP/regions.txt"
           bash vps.sh run --region US-Los_Angeles --dry-run --actions 1
@@ -62,7 +63,7 @@ jobs:
         run: |
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$GITHUB_SHA/install.sh" > "$RUNNER_TEMP/root-bootstrap"
           cmp install.sh "$RUNNER_TEMP/root-bootstrap"
-          sudo -n /bin/bash -s -- --no-menu < "$RUNNER_TEMP/root-bootstrap"
+          sudo -n /bin/bash -s -- --no-menu --revision "$GITHUB_SHA" < "$RUNNER_TEMP/root-bootstrap"
           manager=$(sudo -n /usr/bin/python3 -I -B -c 'import json; print(json.load(open("/var/lib/google-ip/owner.json"))["command"])')
           [[ "$manager" == /usr/local/bin/gip || "$manager" == /usr/local/sbin/gip ]]
           # Live lookup on the disposable runner only. Missing evidence is distinct

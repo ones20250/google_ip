@@ -18,7 +18,7 @@ account=gip-runner
 base=/var/lib/google-ip
 src="$base/home/google-ip"
 launcher=/usr/local/bin/gip
-install_app() { cat /tmp/bootstrap | bash -s -- --light --no-menu; }
+install_app() { cat /tmp/bootstrap | bash -s -- --light --no-menu --revision "$REV"; }
 check_clean() {
     hash -r
     if command -v gip || getent passwd "$account" || getent group "$account"; then
@@ -59,7 +59,18 @@ test "$(getent passwd "$account" | cut -d: -f7)" = /usr/sbin/nologin
 test "$(runuser -u "$account" -- git --no-optional-locks -C "$src" rev-parse HEAD)" = "$REV"
 if command -v sudo; then echo 'Unexpected sudo dependency'; exit 1; fi
 identity=$(getent passwd "$account")
-printf '0\n' | script -qec 'cat /tmp/bootstrap | bash -s -- --light' /dev/null > /tmp/gip-tty
+# Simulate loss of the post-checkout checkpoint. The same registered inode must resume.
+source_identity=$(stat -c '%d:%i' "$src")
+python3 -I -B - <<'PY'
+import json
+from pathlib import Path
+marker = Path("/var/lib/google-ip/owner.json")
+data = json.loads(marker.read_text())
+data["phase"] = "cloning"
+marker.write_text(json.dumps(data))
+PY
+printf '0\n' | script -qec 'cat /tmp/bootstrap | bash -s -- --light --revision "$REV"' /dev/null > /tmp/gip-tty
+test "$(stat -c '%d:%i' "$src")" = "$source_identity"
 grep -F 'Google IP 地区检查' /tmp/gip-tty
 test "$identity" = "$(getent passwd "$account")"
 gip status

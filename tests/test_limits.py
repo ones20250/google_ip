@@ -19,6 +19,7 @@ class LimitTest(unittest.TestCase):
         self.log = Mock()
         self.transport = Mock(final_url="https://www.google.com/")
         for item in (patch.object(worker, "Transport", return_value=self.transport),
+                     patch.object(worker.history, "rotate"),
                      patch.object(worker, "STATE_DIR", MagicMock()),
                      patch.object(worker, "load_keywords", return_value=(["demo"], "seed")),
                      patch.object(worker.time, "sleep")):

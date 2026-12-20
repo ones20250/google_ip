@@ -80,6 +80,10 @@ class LocationError(RuntimeError):
     """仅包含可以直接展示的错误信息。"""
 
 
+class ExitMismatch(LocationError):
+    """两个服务均返回合法的 IP 地址，但实际地址不同。"""
+
+
 def _address(value):
     if isinstance(value, str) and "%" not in value:
         try:
@@ -115,7 +119,7 @@ def lookup(transport, expected_ip: str) -> dict:
     if not isinstance(data, dict) or data.get("success") is not True:
         raise LocationError("IP 定位服务未能确定出口位置。")
     if _address(data.get("ip")) != expected:
-        raise LocationError("定位服务看到的出口 IP 与预期地址不符。")
+        raise ExitMismatch("定位服务看到的出口 IP 与预期地址不符。")
     country = data.get("country_code")
     if not (isinstance(country, str) and len(country) == 2 and country.isascii() and country.isalpha()):
         raise LocationError("IP 定位服务返回的国家代码无效。")

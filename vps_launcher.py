@@ -56,7 +56,7 @@ def system_command(action, *identity):
     helper = _SYSTEM_HELPER.replace("CONTENT", repr(launcher(os.getuid())))
     try:
         subprocess.run([sudo, "/usr/bin/python3", "-I", "-B", "-c", helper, action,
-                        *map(str, identity)], check=True)
+                        *map(str, identity)], check=True, cwd="/")
     except (OSError, subprocess.CalledProcessError):
         if action == "add":
             raise SystemExit('系统目录注册失败。请执行 export PATH="$HOME/.local/bin:$PATH" 后重新安装。') from None
@@ -163,7 +163,18 @@ def _remove(home, record):
     print("短命令已清除。")
 
 
-def uninstall(runtime):
+def prepare_uninstall(runtime):
+    """Read our record before teardown, then recheck the command itself at the very end."""
     marker = runtime / RECORD
-    if os.path.lexists(marker):
-        _remove(Path.home(), _load(marker))
+    record = _load(marker) if os.path.lexists(marker) else None
+    home = Path.home()
+
+    def finish():
+        if record is not None:
+            _remove(home, record)
+
+    return finish
+
+
+def uninstall(runtime):
+    prepare_uninstall(runtime)()

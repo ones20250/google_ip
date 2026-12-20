@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
@@ -23,6 +24,7 @@ from identity_state import NAME as IDENTITY_NAME
 import vps_launcher
 import vps_libs
 import vps_source
+import gip_history as history
 
 HOME = BASE / ".google-ip-vps"
 OWNER = HOME / ".owner"
@@ -41,6 +43,8 @@ HELP = """gip                                     打开中文菜单
 gip identity                            核对当前出口、后台目标和本机环境（联网）
 gip identity --offline                  仅在本机检查，不查询出口
 gip identity --ipv4 或 --ipv6           指定 HTTP 协议族，浏览器沿用系统路由
+gip report                              查看本地地区变化和最近运行结果（离线）
+gip probe --expect-country US           按出口定位，与固定期望美国对照
 bash vps.sh setup                       首次安装专用副本，卸载时核对并清除未改源码
 bash vps.sh install                     默认安装独立 Chromium，不启动任务
 bash vps.sh install --light             只安装轻量环境
@@ -61,6 +65,8 @@ bash vps.sh stop                        停止后台任务，保留数据
 bash vps.sh uninstall                   停止并清除运行环境和数据
 默认从每轮开始计时，间隔 20 分钟并额外等待 0–180 秒。设 --jitter-seconds 0 关闭随机等待。
 probe、run、start 可加 --expect-ip 地址、--browser 和 --allow-location。
+run、start 可选 --share-coordinates 同意在普通地图请求中传送经纬度，默认关闭。
+手动坐标建议在菜单中输入，避免保留在 Shell 历史。
 浏览器仅用系统路由，不能配合 --bind。定位需显式开启，每次临时授权。
 """
 
@@ -113,7 +119,7 @@ def active_file():
     return os.fdopen(fd, "r+b")
 
 
-def clear_runtime():
+def clear_runtime(*, keep_metadata=False):
     vps_source.reject_mounts(HOME)
     if not managed() or HOME.is_mount():
         raise SystemExit("无法确认运行目录归属")
@@ -123,12 +129,17 @@ def clear_runtime():
     # Keep ownership and checkout verification data until all other removal succeeds.
     checkout = HOME / "checkout.json"
     manifest = checkout.read_bytes() if checkout.is_file() and not checkout.is_symlink() else None
-    for item in HOME.iterdir():
-        if item not in (OWNER, checkout):
+    keep = {OWNER, checkout}
+    if keep_metadata:
+        keep.update(HOME / name for name in ("active.lock", "launcher.json", ".uninstalling"))
+    for item in vps_source.runtime_entries(HOME):
+        if item not in keep:
             if not item.is_symlink() and item.is_dir():
                 shutil.rmtree(item)
             else:
                 item.unlink()
+    if keep_metadata:
+        return
     try:
         checkout.unlink(missing_ok=True)
         OWNER.unlink()
@@ -213,6 +224,8 @@ def schedule(args, original=False):
     target.add_argument("--lat", type=float)
     if not original:
         target.add_argument("--auto-location", action="store_true")
+        parser.add_argument("--expect-country")
+        parser.add_argument("--share-coordinates", action="store_true")
     parser.add_argument("--lon", type=float)
     parser.add_argument("--gl")
     parser.add_argument("--hl")
@@ -225,6 +238,10 @@ def schedule(args, original=False):
     ip.add_argument("--ipv4", action="store_true")
     ip.add_argument("--ipv6", action="store_true")
     opts = parser.parse_args(args)
+    if not original and opts.expect_country is not None:
+        code = opts.expect_country
+        if not (len(code) == 2 and code.isascii() and code.isalpha()):
+            parser.error("--expect-country 需要两位国家代码")
     if original and (opts.browser or opts.allow_location or opts.expect_ip):
         parser.error("上游原版不支持浏览器或出口锁定参数")
     if opts.allow_location and not opts.browser:
@@ -273,6 +290,37 @@ def command(args, original=False):
     return [PYTHON, "-I", "-B", BASE / script, *args]
 
 
+def sensitive(args):
+    return any(value.partition("=")[0] in ("--lat", "--lon", "--expect-ip", "--bind") for value in args)
+
+
+def private_pipe(args):
+    # One bounded, anonymous pipe per process. No arguments in environment or on disk.
+    payload = json.dumps(args).encode("ascii")
+    if len(payload) > 4096:
+        raise SystemExit("参数过长")
+    reader, writer = os.pipe()
+    try:
+        with os.fdopen(writer, "wb") as stream:
+            stream.write(payload)
+    except BaseException:
+        os.close(reader)
+        raise
+    return os.fdopen(reader, "rb")
+
+
+@contextmanager
+def worker_command(args, original):
+    if not sensitive(args):
+        yield command(args, original), None
+        return
+    script = command([], original)[-1]
+    bootstrap = ("import json,runpy,sys; path=sys.argv[1]; "
+                 "sys.argv=[path,*json.load(sys.stdin)]; runpy.run_path(path,run_name='__main__')")
+    with private_pipe(args) as stream:
+        yield [PYTHON, "-I", "-B", "-c", bootstrap, script], stream
+
+
 def next_slot(started, finished, interval_minutes, jitter_seconds):
     """Use one nonnegative offset per round. A slow job never triggers catch-up jobs."""
     extra = random.randint(0, jitter_seconds) if jitter_seconds else 0
@@ -291,8 +339,9 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
         if publish:
             publish("本轮执行中")
         started = time.monotonic()
-        with child_guard(), subprocess.Popen(command(["run", *args], original), pass_fds=(active,),
-                                             stdout=subprocess.DEVNULL, env=env) as job:
+        with child_guard(), worker_command(["run", *args], original) as (cmd, stream), \
+                subprocess.Popen(cmd, pass_fds=(active,), stdin=stream,
+                                 stdout=subprocess.DEVNULL, env=env) as job:
             if on_start:
                 on_start()
                 on_start = None
@@ -352,6 +401,7 @@ def launch(args, active, control, original=False):
     STOP.unlink(missing_ok=True)
     HALTED.unlink(missing_ok=True)
     UNTIL.write_text(end, encoding="utf-8")
+    history.rotate(HOME / "worker.log")
     with open(os.devnull, "r+") as null, (HOME / "worker.log").open("a") as errors:
         reader, writer = os.pipe()
         pid = os.fork()
@@ -409,6 +459,8 @@ def tail(path):
 
 
 def dispatch(action, args, control, original=False):
+    if action not in ("uninstall", "stop", "status") and os.path.lexists(HOME / ".uninstalling"):
+        raise SystemExit("上次卸载未完成，请继续执行 gip uninstall。")
     first = action == "setup"
     adding_browser = action in ("setup", "install") and "--light" not in args
     if (adding_browser or "--browser" in args or action == "identity") and os.geteuid() == 0:
@@ -431,6 +483,8 @@ def dispatch(action, args, control, original=False):
             raise SystemExit("拒绝访问链接文件 " + path.name)
     if action == "history":
         return tail(state / "probe_history.jsonl")
+    if action == "report":
+        return history.report(state)
     if action == "logs":
         tail(state / "reanchor.log")
         return tail(HOME / "worker.log")
@@ -439,14 +493,7 @@ def dispatch(action, args, control, original=False):
         if action in ("stop", "uninstall"):
             stop(active)
             if action == "uninstall":
-                plan = vps_source.cleanup_plan(BASE, HOME)
-                vps_source.reject_mounts(HOME)
-                vps_launcher.uninstall(HOME)
-                clear_runtime()
-                if plan is not None:
-                    vps_source.remove_checkout(BASE, HOME, plan)
-                else:
-                    print("卸载检查通过。后台已停止，运行目录已清除，源码保留。")
+                vps_source.uninstall(BASE, HOME, clear_runtime)
             else:
                 print("已停止，数据保留。")
             return
@@ -464,6 +511,9 @@ def dispatch(action, args, control, original=False):
                 if PLAN.is_file():
                     print(PLAN.read_text(encoding="utf-8"))
             print("浏览器已安装。" if BROWSER_READY.is_file() else "浏览器未安装。")
+            history.show_health(STATE)
+            if os.path.lexists(HOME / ".uninstalling"):
+                print("上次卸载未完成，请继续执行 gip uninstall。")
             return
         if not idle and action != "identity":
             raise SystemExit("已有后台任务，先用 stop 停止。")
@@ -485,11 +535,26 @@ def dispatch(action, args, control, original=False):
                 raise SystemExit(subprocess.call(
                     [PYTHON, "-I", "-B", BASE / "identity_check.py", *args],
                     env=dict(os.environ, GIP_ACTIVE="0" if idle else "1"), pass_fds=(active,)))
-            raise SystemExit(subprocess.call(command([action, *args], original), pass_fds=(active,)))
+            with worker_command([action, *args], original) as (cmd, stream):
+                raise SystemExit(subprocess.call(cmd, stdin=stream, pass_fds=(active,)))
 
 
 def main(argv):
     os.umask(0o077)
+    if argv == ["--private"]:
+        try:
+            argv = json.loads(sys.stdin.buffer.read(4097))
+        except (ValueError, RecursionError):
+            raise SystemExit("无法读取任务参数") from None
+        if (not isinstance(argv, list) or not argv or not all(isinstance(a, str) and "\0" not in a for a in argv)
+                or argv[0] not in ("start", "probe", "run", "upstream")
+                or (argv[0] == "upstream" and argv[1:2] not in (["run"], ["start"], ["probe"]))):
+            raise SystemExit("无效任务参数")
+    elif argv and sensitive(argv) and argv[0] in ("start", "probe", "run", "upstream"):
+        # Replace the original argv before forking the long-lived supervisor.
+        with private_pipe(argv) as stream:
+            os.dup2(stream.fileno(), 0, inheritable=True)
+            os.execv(sys.executable, [sys.executable, "-I", "-B", str(BASE / "vps.py"), "--private"])
     if (not argv and sys.stdin.isatty()) or argv == ["menu"]:
         from vps_menu import menu
         return menu(BASE)
@@ -510,7 +575,7 @@ def main(argv):
         if args not in ([], ["--offline"], ["--ipv4"], ["--ipv6"]):
             raise SystemExit("用法：gip identity [--offline | --ipv4 | --ipv6]")
     elif action not in ("start", "regions", "probe", "exits", "fingerprint", "run"):
-        if args or action not in ("stop", "uninstall", "status", "logs", "history"):
+        if args or action not in ("stop", "uninstall", "status", "logs", "history", "report"):
             raise SystemExit(HELP)
     # A menu action spawns its own manager. Never keep this lock or its private HOME in the menu.
     previous = dict(os.environ)
