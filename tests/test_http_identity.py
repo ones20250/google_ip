@@ -76,6 +76,25 @@ class HttpIdentityTest(unittest.TestCase):
             self.assertEqual(call.kwargs["headers"], {"User-Agent": worker.HTTP_USER_AGENT})
             self.assertNotIn("impersonate", call.kwargs)
 
+    def test_body_cap_for_rss_does_not_truncate_ordinary_requests(self):
+        def chunks(url, **kwargs):
+            for chunk in (b"ab", b"cdef", b"gone"):
+                kwargs["content_callback"](chunk)
+            return response(status=429)
+
+        self.curl.get.side_effect = chunks
+        url = "https://example.org/"
+        self.assertEqual(worker.Transport(body_limit=3).get(url), (429, {}, "abcd", {}))
+        self.curl.get.side_effect = None
+        self.curl.get.return_value = response(text="abcdef")
+        self.assertEqual(worker.Transport().get(url)[2], "abcdef")
+        self.assertNotIn("content_callback", self.curl.get.call_args.kwargs)
+        data = BytesIO(b"abcdef")
+        data.code, data.headers = 200, Message()
+        with patch.object(worker, "HAVE_CFFI", False), patch.object(worker.urllib.request, "build_opener") as factory:
+            factory.return_value.open.return_value = data
+            self.assertEqual(worker.Transport(body_limit=3).get(url)[2], "abcd")
+
     def test_in_memory_cookies_respect_origin_path_deletion_and_lifetime(self):
         transport = worker.Transport()
         url = "https://a.example.org/account/profile"

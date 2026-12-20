@@ -56,10 +56,16 @@ class BrowserCheckTest(unittest.TestCase):
         return result
 
     def test_default_only_reads_footer_after_matching_the_exit(self):
-        result = self.verify()
+        runtime = {"HOME": "/tmp/profile", "PATH": "/usr/bin", "TMPDIR": "/tmp/private",
+                   "TZ": "UTC", "LANG": "fr_CA.UTF-8", "LC_MESSAGES": "fr_CA.UTF-8",
+                   "XDG_CACHE_HOME": "/tmp/profile/.cache", "LD_LIBRARY_PATH": "/tmp/native"}
+        private = {"HTTPS_PROXY": "private", "ALL_PROXY": "private", "GITHUB_TOKEN": "private",
+                   "LC_PRIVATE": "private", "XDG_TOKEN": "private", "LD_PRELOAD": "private"}
+        with patch.dict(os.environ, {**runtime, **private}, clear=True):
+            result = self.verify()
         self.assertEqual(result, {"status": "ok", "location": "off", "footer": PARSED,
                                   "permission": "off", "reading": "not_requested"})
-        self.launch.assert_called_once_with(headless=True, chromium_sandbox=True)
+        self.launch.assert_called_once_with(headless=True, chromium_sandbox=True, env=runtime)
         self.browser.new_context.assert_called_once_with(service_workers="block")
         self.assertEqual(self.urls, ["https://api64.ipify.org/", "https://www.google.com/search?q=calendar"])
         self.footer.scroll_into_view_if_needed.assert_called_once()

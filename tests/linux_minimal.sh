@@ -29,7 +29,12 @@ test "$(stat -c %u /usr/local/bin/gip)" = 0
 test "$(git --no-optional-locks -C google-ip rev-parse HEAD)" = "$REV"
 gip status
 test ! -e "$HOME/google-ip/.google-ip-vps/browsers"
-gip identity --offline | grep -F '仅检查 HTTP，未启动浏览器'
+rc=0
+offline=$(gip identity --offline) || rc=$?
+[[ "$rc" == 0 || ( "$rc" == 4 && "$offline" == *'HTTP 语言与配置    无法确定'* ) ]]
+[[ "$offline" == *'仅检查 HTTP，未启动浏览器'* ]]
+gip keywords US | grep -F '国家 US 本地种子 100'
+gip quality | grep -F '暂无地区采样记录'
 "$HOME/google-ip/.google-ip-vps/venv/bin/python" -I -B "$HOME/google-ip/tests/linux_dual.py"
 # Exercise real apt download, architecture verification and private extraction.
 python3 -I -B - <<'PY'

@@ -18,16 +18,19 @@ Google IP 地区检查
  11  查看地区变化报告（本机）
  12  双栈后台运行（IPv4 和 IPv6 轮流检查，仅 HTTP）
  13  HTTP 和 Chromium 联合自检（联网）    14  单独卸载 Chromium
+ 15  查看词库状态（离线）                 16  查看运行质量（离线）
   0  退出菜单（后台继续运行）
 
 选项 10 和 13 会查询 ipify 和 ipwho.is。仅检查本机可用 gip identity --offline。
 选项 3、10、12 不启动浏览器。按 8 安装 Chromium 后，可在 2 或 13 手动使用。
-后台运行时可直接选 10。要使用 2、8、13、14，请先按 7 停止后台。"""
+后台运行时可直接选 10、11、15、16。要使用 2、8、13、14，请先按 7 停止后台。
+按国家或地区查看词库状态，可在终端输入 gip keywords US（以美国为例）。"""
 
 _COMMANDS = {
     "1": ["exits"], "4": ["status"], "5": ["logs"], "6": ["history"],
     "7": ["stop"], "8": ["install", "--browser"], "10": ["identity"],
     "11": ["report"], "13": ["identity", "--browser"],
+    "15": ["keywords"], "16": ["quality"],
 }
 
 

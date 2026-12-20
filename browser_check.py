@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager
 from ipaddress import ip_address
+import os
 import re
 from urllib.parse import urlsplit
 
@@ -40,10 +41,22 @@ class _Stop(Exception):
     """Only fixed status codes may be reported to the caller."""
 
 
+def chromium_environment():
+    """Both browser checks inherit the native locale and runtime, without shell credentials."""
+    fields = {
+        "PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH", "TZ", "TZDIR", "LANG", "LANGUAGE",
+        "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_TIME", "LC_COLLATE", "LC_NUMERIC", "LC_MONETARY",
+        "LC_ADDRESS", "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_NAME", "LC_PAPER", "LC_TELEPHONE",
+        "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+        "XDG_DATA_DIRS", "XDG_CONFIG_DIRS",
+    }
+    return {name: value for name, value in os.environ.items() if name in fields}
+
+
 @contextmanager
 def _session():
     with sync_playwright() as engine, closing(
-        engine.chromium.launch(headless=True, chromium_sandbox=True)
+        engine.chromium.launch(headless=True, chromium_sandbox=True, env=chromium_environment())
     ) as browser, closing(browser.new_context(service_workers="block")) as context:
         context.set_default_navigation_timeout(20_000)
         context.set_default_timeout(5_000)

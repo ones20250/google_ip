@@ -46,11 +46,11 @@ def loopback(family):
         thread.start()
         literal = host if family == "4" else "[::1]"
         url = f"http://{literal}:{server.server_port}/"
-        status, _, body, _ = worker.Transport(ip_version=family, trust_env=False).get(url)
-        assert (status, body) == (200, "local")
+        status, _, body, _ = worker.Transport(ip_version=family, trust_env=False, body_limit=3).get(url)
+        assert (status, body) == (200, "loca")  # Retain only limit + 1 to detect an oversized RSS body.
         thread.join(timeout=10)
         assert not thread.is_alive()
-        print("Verified local curl IPv" + family)
+        print("Verified local curl IPv" + family + " and bounded response callback")
 
 
 def main():
@@ -77,7 +77,14 @@ def main():
             assert 0 < resource.getrlimit(resource.RLIMIT_AS)[0] <= vps_memory.MAX_WORKER_BYTES
         results = history.read_json(state / history.HEALTH)["dual"]
         assert [results[f]["verdict"] for f in ("4", "6")] == ["OK", "OK"]
-        assert [r["ip_version"] for r, _ in history.records(state)] == ["4", "6"]
+        records = [r for r, _ in history.records(state)]
+        assert [r["ip_version"] for r in records] == ["4", "6"]
+        assert all(r["requests"]["succeeded"] == 1 for r in records)
+        with redirect_stdout(StringIO()) as out:
+            history.quality(state)
+        assert out.getvalue().count("常规请求成功 1/1") == 2
+        assert "IPv4" in out.getvalue() and "IPv6" in out.getvalue()
+        assert ip not in out.getvalue() and "example" not in out.getvalue()
         assert "playwright" not in sys.modules
         assert ip not in json.dumps(results)
     print("Verified HTTP only and independent families. Process peak RSS KiB",

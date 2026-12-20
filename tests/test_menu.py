@@ -58,6 +58,19 @@ class MenuTest(unittest.TestCase):
             command("stop"), command("install", "--browser"), command("identity"), command("report"),
         ])
 
+    def test_offline_reports_need_no_prompts_or_browser_in_either_menu(self):
+        for managed in ("0", "1"):
+            with patch.dict("os.environ", GIP_ROOT_MENU=managed):
+                for ready in (False, True):
+                    with self.subTest(managed=managed, ready=ready):
+                        self.assertEqual(self.interact("15", "16", "4", "0", ready=ready), [
+                            command("keywords"), command("quality"), command("status"),
+                        ])
+                        self.assertEqual(self.prompts, ["请选择 > "] * 4)
+        for label in ("15  查看词库状态（离线）", "16  查看运行质量（离线）",
+                      "后台运行时可直接选 10、11、15、16", "gip keywords US"):
+            self.assertIn(label, self.output)
+
     def test_identity_discloses_network_and_offline_option_before_selection(self):
         self.assertEqual(self.interact("0"), [])
         for label in ("10  HTTP 核对当前出口与运行环境（联网）", "13  HTTP 和 Chromium 联合自检（联网）",

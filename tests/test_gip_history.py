@@ -95,3 +95,19 @@ class HistoryTest(unittest.TestCase):
         self.assertIn("出口变化", output.getvalue())
         self.assertIn("连续失败 1", output.getvalue())
         self.assertNotIn("最近取得地区读数 -", output.getvalue())
+
+    def test_quality_keeps_routes_and_manual_samples_separate_and_never_assumes_target(self):
+        self.write(verdict="OK", session="done")
+        self.write(verdict="CN_LOCKED", jump="CN", yt_music="CN", yt_premium="CN", session="probe")
+        self.write(ip_version="6", session="no_keywords", verdict="ALIGNED",
+                   jump="CN", yt_music="CN", yt_premium="CN", expected_country=None, target=None)
+        self.write(ip_version="any", session="probe", legacy=True, requests={"planned": "private"})
+        out = StringIO()
+        with redirect_stdout(out), patch("socket.socket", side_effect=AssertionError):
+            history.quality(self.root)
+        text = out.getvalue()
+        for expected in ("IPv4 运行", "IPv4 单次探测", "IPv6 运行", "默认出口 单次探测", "US 达标",
+                         "US 未达标", "未设置固定期望", "旧版记录", "统计无效"):
+            self.assertIn(expected, text)
+        self.assertNotIn("private", text)
+        self.assertNotIn("CN 达标", text)

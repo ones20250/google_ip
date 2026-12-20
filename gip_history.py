@@ -193,6 +193,92 @@ def reading(row):
     return row.get("jump"), row.get("yt_premium"), row.get("yt_music"), source or "unknown"
 
 
+def _country(value):
+    return value if isinstance(value, str) and len(value) == 2 and value.isascii() and value.isalpha() else "-"
+
+
+def _target_result(row):
+    if "expected_country" not in row:
+        return "旧版记录，未核实固定期望"
+    target = _country(row["expected_country"])
+    if target == "-":
+        return "未设置固定期望，读数一致也不代表达标"
+    verdict = row.get("verdict")
+    if verdict == "OK" and all(code == target for code in reading(row)[:3]):
+        return f"{target} 达标"
+    if verdict in ("CN_LOCKED", "DRIFT"):
+        return f"{target} 未达标"
+    return f"{target} 无法确定"
+
+
+def _show_requests(row):
+    labels = {"done": "已完成", "partial": "部分完成", "blocked": "受限停止",
+              "failed": "失败", "no_keywords": "无可用词库", "probe": "仅探测"}
+    session = row.get("session")
+    if isinstance(session, str) and session in labels:
+        print("常规请求状态", labels[session])
+    summary = row.get("requests")
+    if not isinstance(summary, dict):
+        print("常规请求", "未执行（单次探测）" if row.get("session") == "probe" else "没有分项统计")
+        return
+    source = summary.get("source")
+    sources = {"trends-live": "在线热搜", "trends+seed": "热搜与种子混合", "seed": "本地种子",
+               "none": "无可用词库", "cache": "缓存", "cache-legacy": "旧版混合缓存"}
+    if isinstance(source, str) and source in sources and type(summary.get("keywords")) is int:
+        print("本轮词库", sources[source], summary["keywords"], "条")
+    ok, tried, plan = (summary.get(k) for k in ("succeeded", "attempted", "planned"))
+    if not all(type(n) is int for n in (ok, tried, plan)) or not 0 <= ok <= tried <= plan:
+        print("常规请求统计无效")
+        return
+    if not plan:
+        print("常规请求未执行")
+        return
+    print(f"常规请求成功 {ok}/{tried}，计划 {plan}，成功仅表示 HTTP 2xx")
+    kinds = summary.get("kinds")
+    if isinstance(kinds, dict):
+        detail = []
+        for key, label in (("search", "搜索"), ("maps", "地图"), ("news", "新闻"),
+                           ("eco", "其他"), ("netprobe", "连通检查")):
+            counts = kinds.get(key)
+            if isinstance(counts, dict):
+                a, b = counts.get("succeeded"), counts.get("attempted")
+                if type(a) is int and type(b) is int and 0 <= a <= b <= tried:
+                    detail.append(f"{label} {a}/{b}")
+        if detail:
+            print("  ".join(detail))
+
+
+def quality(state):
+    """Keep the last run and the last manual observation separate on each route."""
+    print("运行质量（本机离线，时间为 UTC）")
+    show_health(state)
+    samples = {}
+    for row, stamp in records(state):
+        family = row.get("ip_version")
+        if stamp and family in ("4", "6", "any"):
+            samples[family, row.get("session") == "probe"] = (stamp, row)
+    if not samples:
+        print("暂无地区采样记录。")
+        return
+    print("以下为各线路最近写入历史的样本，失败或跳过的轮次请看上方状态。")
+    for (family, manual), (stamp, row) in sorted(samples.items()):
+        route = "默认出口" if family == "any" else "IPv" + family
+        print("\n" + route, "单次探测" if manual else "运行", stamp.astimezone(timezone.utc).isoformat(timespec="seconds"))
+        _show_requests(row)
+        codes = [_country(v) for v in reading(row)[:3]]
+        print(f"地区读数 {3 - codes.count('-')}/3  Google / YouTube Premium / YouTube Music",
+              "/".join(codes))
+        print("地区判定", _text(row.get("verdict")), "  固定期望", _target_result(row))
+        browser = row.get("browser")
+        if isinstance(browser, dict) and browser:
+            footer = browser.get("footer")
+            source = footer.get("source") if isinstance(footer, dict) else None
+            print("浏览器", _text(browser.get("status")), "页脚来源", _text(source))
+        else:
+            print("浏览器无核验记录")
+    print("请求完成度和页面地区分别统计，无法证明 IP 归属已更改。")
+
+
 def summary(state):
     """Keep evidence separate by route, expectation and source; never merge legacy auto targets."""
     groups = {}
@@ -244,6 +330,8 @@ def report(state):
             print(name, _text(row.get("ts")), "IP 库", _text(row.get("ip_country")),
                   observed, _text(row.get("verdict")))
         row = item["last"]
+        if not legacy:
+            print("最近样本的固定期望", _target_result(row))
         if row.get("verdict") in ("OK", "ALIGNED"):
             minutes = int((item["end"] - item["start"]).total_seconds() // 60)
             print("该组相同读数截至最近样本持续", minutes, "分钟（相邻不超过 12 小时）")

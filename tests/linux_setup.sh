@@ -46,10 +46,18 @@ grep -F '菜单 8' "$work/no-browser"
 rc=0
 gip identity --offline > "$work/offline" || rc=$?
 cat "$work/offline"
-test "$rc" = 0
+[[ "$rc" == 0 || "$rc" == 4 ]]
+if [[ "$rc" == 4 ]]; then grep -F 'HTTP 语言与配置    无法确定' "$work/offline"; fi
 grep -F '离线自检' "$work/offline"
 grep -F '仅检查 HTTP，未启动浏览器' "$work/offline"
 grep -F 'HTTP UA 与配置    一致' "$work/offline"
+gip keywords US | grep -F '国家 US 本地种子 100'
+if gip keywords 'US/../../'; then echo 'Unvalidated country argument'; exit 1; fi
+if gip quality --browser; then echo 'Unexpected browser argument'; exit 1; fi
+printf '15\n16\n0\n' | gip menu > "$work/diagnostics"
+grep -F '词库状态（本机离线' "$work/diagnostics"
+grep -F '暂无地区采样记录' "$work/diagnostics"
+test ! -e "$runtime/state/kw_US.json"
 test ! -e "$runtime/browsers"
 gip upstream regions > "$work/regions"
 cd "$HOME/google-ip"
@@ -62,7 +70,10 @@ test -x "$runtime/venv/bin/playwright"
 # Repairing the HTTP environment must preserve an existing optional installation.
 gip install --light
 test -f "$runtime/.browser-ready"
-gip identity --offline > "$work/http-only"
+rc=0
+gip identity --offline > "$work/http-only" || rc=$?
+[[ "$rc" == 0 || "$rc" == 4 ]]
+if [[ "$rc" == 4 ]]; then grep -F 'HTTP 语言与配置    无法确定' "$work/http-only"; fi
 grep -F '仅检查 HTTP，未启动浏览器' "$work/http-only"
 if grep -F '浏览器请求与页面 UA' "$work/http-only"; then exit 1; fi
 rc=0
@@ -111,6 +122,7 @@ with sync_playwright() as pw:
 PY
 ./vps.sh start --region US-Los_Angeles --browser --interval-minutes 25 --jitter-seconds 90
 ./vps.sh status | grep -F "持续运行"
+gip quality | grep -F '运行质量（本机离线'
 if gip browser-uninstall; then echo 'Removed a busy browser'; exit 1; fi
 test -f "$runtime/.browser-ready"
 for n in {1..150}; do
@@ -124,6 +136,8 @@ if ! test -s "$RECORD_PIDS"; then
 fi
 # Restore the exact original contents before checking clean-checkout removal.
 cat "$src/reanchor.py" > reanchor.py
+gip keywords US | grep -F '国家 US 本地种子 100'
+gip status | grep -F '后台运行中'
 cd "$HOME"
 gip uninstall
 hash -r

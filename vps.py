@@ -46,6 +46,8 @@ gip identity --browser                  另开独立 Chromium 自检，可配合
 gip identity --offline                  仅在本机检查，不查询出口
 gip identity --ipv4 或 --ipv6           指定 HTTP 协议族，浏览器沿用系统路由
 gip report                              查看本地地区变化和最近运行结果（离线）
+gip keywords [US]                       查看最近或指定国家的词库状态（离线）
+gip quality                             分线路查看请求完成率和地区核对结果（离线）
 gip probe --expect-country US           按出口定位，与固定期望美国对照
 gip start --dual-stack                  双栈轻量后台，IPv4、IPv6 按轮次交替
 bash vps.sh setup                       首次安装专用副本，卸载时核对并清除未改源码
@@ -214,9 +216,13 @@ def install(browser=False):
         vps_libs.ensure_chromium(HOME)
         # An empty launch checks shared libraries and sandbox support without network access.
         subprocess.run([PYTHON, "-I", "-B", "-c",
+                        "import sys\n"
+                        "sys.path.insert(0, sys.argv[1])\n"
+                        "from browser_check import chromium_environment\n"
                         "from playwright.sync_api import sync_playwright\n"
                         "with sync_playwright() as pw:\n"
-                        "    pw.chromium.launch(chromium_sandbox=True).close()"], check=True)
+                        "    pw.chromium.launch(chromium_sandbox=True, env=chromium_environment()).close()",
+                        BASE], check=True)
         BROWSER_READY.touch()
         print("独立 Chromium 沙箱已验证。仅在手动选择浏览器时使用。")
     elif BROWSER_READY.is_file():
@@ -606,6 +612,13 @@ def dispatch(action, args, control, original=False):
         return tail(state / "probe_history.jsonl")
     if action == "report":
         return history.report(state)
+    if action == "quality":
+        return history.quality(state)
+    if action == "keywords":
+        import gip_keywords
+        from reanchor import MAP_LOCAL_TERMS, load_regions
+        return gip_keywords.report(BASE, state, args[0] if args else None,
+                                   regions=load_regions(), map_terms=MAP_LOCAL_TERMS)
     if action == "logs":
         tail(state / "reanchor.log")
         return tail(HOME / "worker.log")
@@ -703,8 +716,12 @@ def main(argv):
         modes = [arg for arg in args if arg != "--browser"]
         if args.count("--browser") > 1 or modes not in ([], ["--offline"], ["--ipv4"], ["--ipv6"]):
             raise SystemExit("用法：gip identity [--offline | --ipv4 | --ipv6] [--browser]")
+    elif action == "keywords":
+        if len(args) > 1 or (args and not (len(args[0]) == 2 and args[0].isascii() and args[0].isalpha())):
+            raise SystemExit("用法：gip keywords [US]")
     elif action not in ("start", "regions", "probe", "exits", "fingerprint", "run"):
-        if args or action not in ("stop", "uninstall", "browser-uninstall", "status", "logs", "history", "report"):
+        if args or action not in ("stop", "uninstall", "browser-uninstall", "status", "logs", "history",
+                                  "report", "quality"):
             raise SystemExit(HELP)
     # A menu action spawns its own manager. Never keep this lock or its private HOME in the menu.
     previous = dict(os.environ)

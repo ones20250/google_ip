@@ -53,7 +53,12 @@ check_clean
 install_app
 test ! -e "$src/.google-ip-vps/.browser-ready"
 test ! -e "$src/.google-ip-vps/browsers"
-gip identity --offline | grep -F '仅检查 HTTP，未启动浏览器'
+rc=0
+offline=$(gip identity --offline) || rc=$?
+[[ "$rc" == 0 || ( "$rc" == 4 && "$offline" == *'HTTP 语言与配置    无法确定'* ) ]]
+[[ "$offline" == *'仅检查 HTTP，未启动浏览器'* ]]
+gip keywords us | grep -F '国家 US 本地种子 100'
+gip quality | grep -F '暂无地区采样记录'
 test "$(command -v gip)" = "$launcher"
 test "$(stat -c %u "$launcher" "$base")" = "$(printf '0\n0')"
 test "$(stat -c %U "$src")" = "$account"

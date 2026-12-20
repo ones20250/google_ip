@@ -91,7 +91,12 @@ jobs:
           sudo -n test -f "$runtime/state/browser_fixture.time"
           sudo -n -u gip-runner "$runtime/venv/bin/python" -I -B -c 'from importlib.util import find_spec; from curl_cffi import requests; assert not find_spec("playwright") and not find_spec("greenlet")'
           sudo -n "$manager" status | grep -F '浏览器未安装'
-          sudo -n "$manager" identity --offline | grep -F '仅检查 HTTP，未启动浏览器'
+          rc=0
+          offline=$(sudo -n "$manager" identity --offline) || rc=$?
+          [[ "$rc" == 0 || ( "$rc" == 4 && "$offline" == *'HTTP 语言与配置    无法确定'* ) ]]
+          [[ "$offline" == *'仅检查 HTTP，未启动浏览器'* ]]
+          sudo -n "$manager" keywords US | grep -F '国家 US 本地种子 100'
+          sudo -n "$manager" quality | grep -F '暂无地区采样记录'
           sudo -n "$manager" regions > "$RUNNER_TEMP/after-removal"
           grep -F 'US-Los_Angeles' "$RUNNER_TEMP/after-removal"
           sudo -n test ! -e "$runtime/browsers"

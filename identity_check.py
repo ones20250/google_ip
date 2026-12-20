@@ -109,11 +109,9 @@ def _browser_exit(page, expected):
 
 
 def _browser_identity(expected_ip=None):
+    from browser_check import chromium_environment
     from playwright.sync_api import sync_playwright
 
-    # The browser needs its normal locale, home and runtime, never proxy credentials.
-    fields = {"PATH", "HOME", "LANG", "LANGUAGE", "TZ", "TZDIR", "TMPDIR", "LD_LIBRARY_PATH"}
-    env = {k: v for k, v in os.environ.items() if k in fields or k.startswith(("LC_", "XDG_"))}
     options = {}
     if expected_ip is None:
         options["args"] = [
@@ -121,7 +119,7 @@ def _browser_identity(expected_ip=None):
             "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
         ]
     with _probe_page() as (url, observed), sync_playwright() as pw, closing(
-        pw.chromium.launch(headless=True, chromium_sandbox=True, env=env, **options)
+        pw.chromium.launch(headless=True, chromium_sandbox=True, env=chromium_environment(), **options)
     ) as browser, closing(browser.new_context(service_workers="block")) as context:
         def allowed_request(route):
             request = route.request
@@ -282,7 +280,8 @@ def main(argv=()) -> int:
             checks.compare("任务与本次 HTTP 出口", same)
             if same is False:
                 print("任务可能绑定了其他线路，当前出口的定位结果不可代表该任务。")
-            checks.compare("任务国家与当前出口国家", task["country"] == region["gl"] if region else None)
+            checks.compare("任务国家与当前出口国家",
+                           task["country"] == region["gl"] if same and region else None)
             if expected:
                 checks.compare("期望国家与当前出口国家",
                                expected == region["gl"] if same and region else None)
@@ -310,7 +309,8 @@ def main(argv=()) -> int:
         print("本机实测 UA   ", actual["ua"])
         print("本机实测语言  ", actual["language"] or "未发送")
         checks.compare("HTTP UA 与配置", actual["ua"] == reanchor.HTTP_USER_AGENT)
-        checks.compare("HTTP 语言与配置", actual["language"] == language)
+        observed_tag = preferred_language(actual["language"])
+        checks.compare("HTTP 语言与配置", actual["language"] == language if content_tag and observed_tag else None)
     except Exception:
         print("HTTP 实测未完成，请检查本机回环访问和依赖。")
         return 1

@@ -48,6 +48,7 @@ if str(BASE_DIR) not in sys.path:
 import evidence_check
 import ip_location
 import gip_history as history
+import gip_keywords
 STATE_DIR = Path(os.environ.get("REANCHOR_HOME", Path.home() / ".ip-reanchor"))
 TIMEOUT = 15
 HTTP_USER_AGENT = "Google-IP-Checker/1.0 (+https://github.com/ones20250/google_ip)"
@@ -89,10 +90,11 @@ class Transport:
     """常规 HTTP 客户端。仅显式启用 Cookie 的请求共享本实例内同源的临时状态。"""
 
     def __init__(self, interface: str | None = None, ip_version: str | None = None,
-                 *, trust_env: bool = True):
+                 *, trust_env: bool = True, body_limit=None):
         self.interface = interface
         self.ip_version = ip_version
         self.trust_env = trust_env
+        self.body_limit = body_limit
         self._jars = {}
         self.final_url = ""
 
@@ -135,8 +137,18 @@ class Transport:
                 opts[CurlOpt.PROXY] = b""
             if opts:
                 kw["curl_options"] = opts
+            # For RSS, bound the decompressed body while receiving it. Keep the
+            # response code and headers so even an oversized 429 stops the job.
+            if self.body_limit is not None:
+                data = bytearray()
+
+                def receive(chunk):
+                    data.extend(chunk[:self.body_limit + 1 - len(data)])
+
+                kw["content_callback"] = receive
             response = cffi_requests.get(url, **kw)
-            status, text = response.status_code, response.text
+            status = response.status_code
+            text = data.decode("utf-8", "replace") if self.body_limit is not None and data else response.text
             # 保留独立的 Set-Cookie 字段，让 CookieJar 处理路径、过期与删除。
             fields = Message()
             raw = response.headers
@@ -153,7 +165,8 @@ class Transport:
                 response = error
             with response:
                 status, fields = response.code, response.headers
-                text = response.read().decode("utf-8", "replace")
+                size = -1 if self.body_limit is None else self.body_limit + 1
+                text = response.read(size).decode("utf-8", "replace")
         if jar is not None:
             jar.extract_cookies(SimpleNamespace(info=lambda: fields), req)
         public = {k.lower(): v for k, v in fields.items() if k.lower() not in ("set-cookie", "set-cookie2")}
@@ -243,47 +256,34 @@ def geo_code(region):
 def fetch_trending(region, ip_version=None, interface=None):
     """读取当前地区热搜，使用与常规请求相同的出口设置。"""
     url = f"https://trends.google.com/trending/rss?geo={geo_code(region)}"
+    t = Transport(interface, ip_version, body_limit=gip_keywords.MAX_RSS_BYTES)
     try:
-        t = Transport(interface, ip_version)
         status, headers, text, _ = t.get(url)
-        if is_blocked(status, t.final_url, text, headers):
+    except Exception as error:
+        if getattr(getattr(error, "response", None), "status_code", None) in (401, 403, 429):
             print("热搜请求受限，已停止。", file=sys.stderr)
             sys.exit(3)
-        if status != 200:
-            return []
-        root = ET.fromstring(text.encode())
-        words = [it.find("title").text.strip() for it in root.findall("./channel/item")
-                 if it.find("title") is not None and it.find("title").text]
-        return words
-    except Exception:
-        return []
+        raise gip_keywords.RefreshError("network") from None
+    if is_blocked(status, t.final_url, text, headers):
+        print("热搜请求受限，已停止。", file=sys.stderr)
+        sys.exit(3)
+    if status != 200:
+        raise gip_keywords.RefreshError(f"HTTP {status}")
+    if len(text.encode("utf-8")) > gip_keywords.MAX_RSS_BYTES:
+        raise gip_keywords.RefreshError("oversize")
+    if "<!DOCTYPE" in text or "<!ENTITY" in text:
+        raise gip_keywords.RefreshError("xml")
+    try:
+        root = ET.fromstring(text)
+    except (ET.ParseError, ValueError):
+        raise gip_keywords.RefreshError("xml") from None
+    return [title.text or "" for title in root.iterfind("./channel/item/title")]
 
 
 def load_keywords(region, log, ip_version=None, interface=None):
     """优先读取 24h 缓存，再尝试热搜，网络故障时回退到种子词库。"""
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    cache = STATE_DIR / f"kw_{region['country']}.json"
-    if cache.exists() and time.time() - cache.stat().st_mtime < 24 * 3600:
-        try:
-            words = json.loads(cache.read_text(encoding="utf-8"))
-        except (ValueError, OSError, RecursionError):
-            words = []
-        if isinstance(words, list) and words and all(isinstance(w, str) and w.strip() for w in words):
-            return words, "cache"
-    words = fetch_trending(region, ip_version, interface)
-    if words:
-        seed = []
-        seed_file = BASE_DIR / "seed_keywords" / f"kw_{region['country']}.txt"
-        if seed_file.exists():
-            seed = [l.strip() for l in seed_file.read_text(encoding="utf-8").splitlines() if l.strip()]
-        merged = words + [w for w in seed if w not in words]
-        history.save_json(cache, merged[:100])
-        return merged[:100], "trends-live"
-    seed_file = BASE_DIR / "seed_keywords" / f"kw_{region['country']}.txt"
-    if seed_file.exists():
-        return [l.strip() for l in seed_file.read_text(encoding="utf-8").splitlines() if l.strip()], "seed"
-    log("ERROR", "词库为空（热搜拉取失败且无种子词库）")
-    return [], "none"
+    return gip_keywords.load(BASE_DIR, STATE_DIR, region, log,
+                             lambda: fetch_trending(region, ip_version, interface))
 
 
 # --------------------------------------------------------------------------
@@ -514,6 +514,8 @@ def run_probe(region, args, ip, log, *, blocked=False):
            "jump": google, "yt_premium": prem, "yt_music": music, "verdict": result,
            "location_source": region.get("location_source", "city"),
            "signals": signals, "browser": browser}
+    if hasattr(args, "request_summary"):
+        rec["requests"] = args.request_summary
     stop = blocked or browser_failed or unavailable
     if stop:
         args.failure_reason = ("访问受限" if blocked else "浏览器检查失败" if browser_failed else "所有探针请求失败")
@@ -611,8 +613,13 @@ def decide_maintain(region, args, log):
         except Exception:
             return None
 
-    since_full = _hours_ago("last_full")
-    since_light = _hours_ago("last_light")
+    # A partial attempt must not claim completion or trigger an extra round.
+    def since(kind):
+        ages = (_hours_ago("last_" + kind), _hours_ago("attempt_" + kind))
+        return min((age for age in ages if age is not None), default=None)
+
+    since_full = since("full")
+    since_light = since("light")
     if since_full is None or since_full >= MAINTAIN_FULL_HOURS:
         mode = "full"
     elif since_light is None or since_light >= MAINTAIN_LIGHT_HOURS:
@@ -625,7 +632,7 @@ def decide_maintain(region, args, log):
     return mode
 
 
-def complete_maintenance(region, args, mode):
+def record_maintenance(region, args, mode, *, complete):
     if mode not in ("full", "light"):
         return
     path = STATE_DIR / "maintain_state.json"
@@ -634,9 +641,11 @@ def complete_maintenance(region, args, mode):
     mine = state.get(key)
     if not isinstance(mine, dict):
         mine = {}
-    mine["last_light"] = history.now()
+    prefix = "last_" if complete else "attempt_"
+    stamp = history.now()
+    mine[prefix + "light"] = stamp
     if mode == "full":
-        mine["last_full"] = mine["last_light"]
+        mine[prefix + "full"] = stamp
     state[key] = mine
     history.save_json(path, state)
 
@@ -703,13 +712,15 @@ def run_session(region, args, log, ip):
         src = "offline"
     else:
         keywords, src = load_keywords(region, log, ipv, args.bind)
+    summary = args.request_summary = {"source": src, "keywords": len(keywords), "planned": 0,
+                                      "attempted": 0, "succeeded": 0, "kinds": {}}
     if not keywords:
         log("WARN", "无可用词库，已跳过常规请求。")
         return None
     log("INFO", f"词库: {len(keywords)} 条（来源 {src}）")
-    succeeded = 0
     lang_qs = urllib.parse.urlencode({"hl": region["hl"], "gl": region["gl"]})
     total = args.actions if args.actions else random.randint(5, 8)
+    summary["planned"] = total
     headers = {"Accept-Language": accept_language(region)}
     t = Transport(args.bind, ipv)
 
@@ -724,10 +735,14 @@ def run_session(region, args, log, ip):
         if args.dry_run:
             log("DRY", f"动作[{i}/{total}] {kind:<8} 主机 {urllib.parse.urlsplit(url).hostname}")
             continue
+        summary["attempted"] += 1
+        counts = summary["kinds"].setdefault(kind, {"attempted": 0, "succeeded": 0})
+        counts["attempted"] += 1
         try:
             code, response_headers, text, _ = t.get(
                 url, headers=headers, cookies=True, allow_redirects=False)
             if is_blocked(code, t.final_url, text, response_headers):
+                args.session_status = "blocked"
                 try:
                     log("WARN", f"动作请求返回限制或验证码 (HTTP {code})，停止运行")
                     if not args.no_probe:
@@ -735,7 +750,8 @@ def run_session(region, args, log, ip):
                 finally:
                     sys.exit(3)
             if 200 <= code < 300:
-                succeeded += 1
+                summary["succeeded"] += 1
+                counts["succeeded"] += 1
             log("EXEC", f"动作[{i}/{total}] {kind:<8} HTTP {code}")
         except Exception as e:
             log("WARN", f"动作[{i}/{total}] {kind} 失败: {type(e).__name__}")
@@ -744,7 +760,7 @@ def run_session(region, args, log, ip):
             log("WAIT", f"请求间隔 {wait}s")
             time.sleep(wait)
 
-    return args.dry_run or succeeded > 0
+    return args.dry_run or summary["succeeded"] > 0
 
 
 def region_from_point(point, regions):
@@ -933,12 +949,18 @@ def execute(args, ap, regions):
     if args.cmd == "run":
         done = run_session(region, args, log, ip)
         args.session_status = "done" if done else "no_keywords" if done is None else "failed"
+        stats = getattr(args, "request_summary", None)
+        if done and stats and stats["succeeded"] < stats["planned"]:
+            args.session_status = "partial"
+            log("WARN", f"常规请求仅 {stats['succeeded']}/{stats['planned']} 成功，继续核对地区。")
         if done is False or (not done and args.no_probe):
             args.failure_reason = "常规请求全部失败" if done is False else "无可用词库且未启用探针"
             log("ERROR", args.failure_reason + "，已停止。")
             sys.exit(3)
         if args.no_probe:
-            history.health(STATE_DIR, "完成", reason="已关闭探针")
+            partial = args.session_status == "partial"
+            detail = f"常规请求 {stats['succeeded']}/{stats['planned']}，" if stats else ""
+            history.health(STATE_DIR, "部分完成" if partial else "完成", reason=detail + "已关闭探针")
             return
         if confirm_exit(args) != ip:
             args.failure_reason = "探测前出口发生变化"
@@ -946,10 +968,13 @@ def execute(args, ap, regions):
             sys.exit(3)
     rec = run_probe(region, args, ip, log)
     count = sum(bool(rec[key]) for key in ("jump", "yt_premium", "yt_music"))
-    missing = rec["session"] == "no_keywords"
-    if not missing and rec["verdict"] in ("OK", "ALIGNED"):
-        complete_maintenance(region, args, mode)
-    reason = "无词库，仅完成探测" if missing else ""
+    session = rec["session"]
+    if session in ("done", "partial") and rec["verdict"] in ("OK", "ALIGNED"):
+        record_maintenance(region, args, mode, complete=session == "done")
+    reason = "无词库，仅完成探测" if session == "no_keywords" else ""
+    if session == "partial":
+        stats = rec["requests"]
+        reason = f"常规请求 {stats['succeeded']}/{stats['planned']} 成功"
     if count < 3:
         reason = (reason + " " if reason else "") + f"取得 {count}/3 路国家读数"
     history.health(STATE_DIR, "部分完成" if reason else "完成", reason=reason,

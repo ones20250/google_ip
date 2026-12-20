@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    import browser_check
     import identity_check as identity
 
 
@@ -45,12 +46,18 @@ class IdentityTest(unittest.TestCase):
         page.evaluate.return_value = PAGE
         with patch.object(identity, "_probe_page", return_value=nullcontext((URL, HEADERS))), \
                 patch.dict(sys.modules, {"playwright.sync_api": MagicMock(sync_playwright=driver)}), \
-                patch.dict(os.environ, {"http_proxy": "disabled", "ALL_PROXY": "disabled"}):
+                patch.dict(os.environ, {"http_proxy": "disabled", "ALL_PROXY": "disabled",
+                                       "GITHUB_TOKEN": "private", "XDG_TOKEN": "private",
+                                       "LD_LIBRARY_PATH": "/tmp/native", "LC_ALL": "C.UTF-8"}):
             self.assertEqual(identity._browser_identity(), ("129.0", HEADERS, PAGE))
+            self.assertEqual(launch.call_args.kwargs["env"], browser_check.chromium_environment())
         kwargs = launch.call_args.kwargs
         self.assertTrue(kwargs["headless"] and kwargs["chromium_sandbox"])
         self.assertIn("--no-proxy-server", kwargs["args"])
         self.assertFalse(any(k.lower().endswith("_proxy") for k in kwargs["env"]))
+        self.assertNotIn("private", kwargs["env"].values())
+        self.assertEqual(kwargs["env"]["LD_LIBRARY_PATH"], "/tmp/native")
+        self.assertEqual(kwargs["env"]["LC_ALL"], "C.UTF-8")
         browser.new_context.assert_called_once_with(service_workers="block")
         context.grant_permissions.assert_not_called()
         context.set_geolocation.assert_not_called()
@@ -113,11 +120,11 @@ class IdentityTest(unittest.TestCase):
             runpy.run_path(identity.__file__)
             for argv in ([], ["--offline"], ["--ipv4"], ["--ipv6"]):
                 with self.subTest(argv=argv):
-                    self.assertEqual(self.report(argv=argv), 0, self.output)
+                    self.assertEqual(self.report(argv=argv), 4 if "--offline" in argv else 0, self.output)
                     self.assertIn("HTTP UA 与配置    一致", self.output)
                     self.assertIn("未启动浏览器", self.output)
                     self.assertNotIn("浏览器检查未完成", self.output)
-            self.assertFalse(any(call.args[0].split(".")[0] == "playwright"
+            self.assertFalse(any(call.args[0].split(".")[0] in {"playwright", "browser_check"}
                                  for call in imports.call_args_list))
 
     def test_http_only_keeps_differences_and_incomplete_results(self):
@@ -127,6 +134,18 @@ class IdentityTest(unittest.TestCase):
         self.assertIn("IPv6", self.output)
         self.assertEqual(self.report(point=identity.ip_location.ExitMismatch("出口不符")), 3)
         self.assertEqual(self.report(point=identity.ip_location.LocationError("限流")), 4)
+
+    def test_missing_or_ambiguous_http_language_does_not_certify_agreement(self):
+        for language in ("", "*", "en-US,fr", "en-US;q=0", "en;q=1.5"):
+            with self.subTest(language=language):
+                request = {"ua": identity.reanchor.HTTP_USER_AGENT, "language": language}
+                self.assertEqual(self.report(http=request), 4)
+                self.assertIn("HTTP 语言与配置    无法确定", self.output)
+        self.assertEqual(self.report(http=dict(HEADERS, language="")), 3)
+        self.assertIn("HTTP UA 与配置    有差异", self.output)
+        self.assertIn("HTTP 语言与配置    无法确定", self.output)
+        self.assertEqual(self.report(http={"ua": identity.reanchor.HTTP_USER_AGENT, "language": "fr"}), 3)
+        self.assertIn("HTTP 语言与配置    有差异", self.output)
 
     def test_ipv6_browser_compares_against_ipv6_http_and_task(self):
         task = {"mode": "ip", "family": "6", "observed": "2026-12-20T08:00:00+00:00",
@@ -219,18 +238,26 @@ class IdentityTest(unittest.TestCase):
         self.assertNotIn("期望国家与当前出口国家", self.output)
 
     def test_offline_uses_no_network_and_no_fixed_region(self):
-        self.assertEqual(self.report(("129.0", HEADERS, PAGE), argv=["--offline"]), 0)
+        self.assertEqual(self.report(("129.0", HEADERS, PAGE), argv=["--offline"]), 4)
         self.assertIn("离线自检", self.output)
         self.assertIn("配置语言       未指定", self.output)
+        self.assertIn("HTTP 语言与配置    无法确定", self.output)
+        self.assertNotIn("本次已核对的项目一致", self.output)
 
     def test_running_task_changes_and_missing_snapshot(self):
         task = {"mode": "manual", "family": "4", "observed": "2026-12-20T08:00:00+00:00",
-                "country": "CA", "language": "fr-CA,fr;q=0.9", "source": "manual", "exit_id": "0"*16}
-        self.assertEqual(self.report(("129.0", HEADERS, PAGE), task=task), 3)
+                "country": "CA", "language": "fr-CA,fr;q=0.9", "source": "manual", "exit_id": "0"*16,
+                "expected_country": "CA"}
+        self.assertEqual(self.report(task=task), 3)
         self.assertIn("任务与本次 HTTP 出口    有差异", self.output)
-        self.assertIn("任务国家与当前出口国家    有差异", self.output)
+        self.assertIn("任务国家与当前出口国家    无法确定", self.output)
+        self.assertIn("期望国家与当前出口国家    无法确定", self.output)
         self.assertIn("fr-CA", self.output)
         self.assertNotIn(task["exit_id"], self.output)
+        same = dict(task, exit_id=identity.hashlib.sha256(b"192.0.2.8").hexdigest()[:16])
+        self.assertEqual(self.report(task=same), 3)
+        self.assertIn("任务国家与当前出口国家    有差异", self.output)
+        self.assertIn("期望国家与当前出口国家    有差异", self.output)
         self.assertEqual(self.report(("129.0", HEADERS, PAGE), active=True), 4)
 
     def test_browser_egress_is_checked_without_following_redirects(self):
@@ -253,7 +280,8 @@ class IdentityTest(unittest.TestCase):
             self.assertIn(identity.main(["--offline", "--browser"]), (0, 3, 4), out.getvalue())
         self.assertIn(identity.reanchor.HTTP_USER_AGENT, out.getvalue())
         self.assertIn("浏览器请求与页面 UA    一致", out.getvalue())
-        self.assertIn("HTTP 语言与配置    一致", out.getvalue())
+        available = identity._system_locale()[1]
+        self.assertIn("HTTP 语言与配置    " + ("一致" if available else "无法确定"), out.getvalue())
 
     @unittest.skipUnless(os.environ.get("REANCHOR_BROWSER_TEST") == "1", "optional Chromium fixture")
     def test_real_chromium_online_flow_with_an_intercepted_egress_endpoint(self):
