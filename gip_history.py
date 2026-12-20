@@ -1,5 +1,7 @@
 """Local, bounded diagnostics. No network access or browser dependencies."""
 import json
+import os
+import stat
 import tempfile
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -14,12 +16,23 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def read_json(path):
+def read_json(path, *, limit=1024 * 1024, private=False):
     try:
-        if not path.is_symlink() and path.is_file() and path.stat().st_size <= 1024 * 1024:
-            value = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(value, dict):
-                return value
+        if path.is_symlink() or not path.is_file():
+            return {}
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit
+                    or (hasattr(os, "getuid") and (info.st_uid != os.getuid()
+                                                  or (private and info.st_mode & 0o077)))):
+                return {}
+            raw = handle.read(limit + 1)
+            if len(raw) > limit:
+                return {}
+            value = json.loads(raw)
+        if isinstance(value, dict):
+            return value
     except (OSError, ValueError, RecursionError):
         pass
     return {}
@@ -65,21 +78,85 @@ def records(state):
             yield {}, None
 
 
-def health(state, phase, *, reason="", verdict="", evidence=False):
+def read_health(state):
+    data = read_json(state / HEALTH, limit=8192, private=True)
+    if "dual" not in data:
+        return data
+    routes = data["dual"]
+    if not isinstance(routes, dict) or set(routes) - {"4", "6"}:
+        return {}
+    for row in routes.values():
+        if not isinstance(row, dict) or set(row) - {"phase", "reason", "verdict", "attempt", "evidence", "failures"}:
+            return {}
+        if row.get("phase") not in ("开始", "完成", "部分完成", "降频跳过", "资源等待", "失败",
+                                    "已停止", "线路未通", "未取得结果"):
+            return {}
+        if type(row.get("failures", 0)) is not int or row.get("failures", 0) < 0:
+            return {}
+        if any(not isinstance(v, str) or not v.isprintable() or len(v) > 100
+               for k, v in row.items() if k != "failures"):
+            return {}
+        for key in ("attempt", "evidence"):
+            if key in row:
+                try:
+                    if datetime.fromisoformat(row[key]).tzinfo is None:
+                        return {}
+                except ValueError:
+                    return {}
+    return data
+
+
+def begin_job(state, dual):
     path = state / HEALTH
-    old = read_json(path)
+    if dual:
+        save_json(path, {"dual": {}})
+    elif "dual" in read_json(path):
+        path.unlink(missing_ok=True)
+
+
+def health(state, phase, *, reason="", verdict="", evidence=False, family=None):
+    path = state / HEALTH
+    data = read_health(state)
+    if family is None and os.environ.get("REANCHOR_MANAGED") == "1":
+        family = os.environ.get("GIP_DUAL_FAMILY")
+    routes = data.get("dual")
+    routes = routes if isinstance(routes, dict) else {}
+    dual = family in ("4", "6")
+    old = routes.get(family) if dual else data if "dual" not in data else {}
+    if not isinstance(old, dict):
+        old = {}
     stamp = now()
-    if phase == "开始":
+    if phase in ("开始", "资源等待"):
         old.update(attempt=stamp, reason="", verdict="")
     if evidence:
         old["evidence"] = stamp
-    if phase == "失败":
+    if phase in ("失败", "线路未通"):
         count = old.get("failures")
         old["failures"] = (count if isinstance(count, int) else 0) + 1
-    elif phase in ("完成", "部分完成"):
+    elif phase in ("完成", "部分完成", "降频跳过"):
         old["failures"] = 0
     old.update(phase=phase, reason=reason, verdict=verdict)
-    save_json(path, old)
+    if dual:
+        routes[family] = old
+        save_json(path, {"dual": routes})
+    else:
+        save_json(path, old)
+
+
+def end_turn(state, family, code):
+    """A killed child may leave only the supervisor's initial attempt marker."""
+    routes = read_health(state).get("dual")
+    row = routes.get(family) if isinstance(routes, dict) else None
+    if isinstance(row, dict) and row.get("phase") != "开始":
+        return
+    if code is None:
+        health(state, "已停止", reason="本轮中断", family=family)
+    elif code == 75:
+        health(state, "线路未通", reason="初次出口连接失败", family=family)
+    elif code == 0:
+        health(state, "未取得结果", reason="缺少本轮状态", family=family)
+    else:
+        health(state, "失败", reason=f"运行退出码 {code}", family=family)
 
 
 def _text(value):
@@ -87,12 +164,26 @@ def _text(value):
 
 
 def show_health(state):
-    info = read_json(state / HEALTH)
+    info = read_health(state)
     if not info:
         return
-    print("增强版最近尝试", _text(info.get("attempt")), _text(info.get("phase")),
+    routes = info.get("dual")
+    if isinstance(routes, dict):
+        for family in ("4", "6"):
+            row = routes.get(family)
+            if isinstance(row, dict):
+                _show_one("IPv" + family, row)
+            else:
+                print("IPv" + family, "本次计划尚无记录")
+        return
+    _show_one("增强版", info)
+
+
+def _show_one(label, info):
+    print(label + "最近尝试", _text(info.get("attempt")), _text(info.get("phase")),
           _text(info.get("verdict")), _text(info.get("reason")))
-    print("最近取得地区读数", _text(info.get("evidence")), "连续失败", _text(str(info.get("failures", 0))))
+    count = info.get("failures", 0)
+    print("最近取得地区读数", _text(info.get("evidence")), "连续失败", count if type(count) is int else "-")
 
 
 def reading(row):

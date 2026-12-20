@@ -16,6 +16,7 @@ Google IP 地区检查
   7  停止运行并保留数据      8  安装或修复 Chromium
   9  卸载                   10  核对当前出口与运行环境（联网）
  11  查看地区变化报告（本机）
+ 12  双栈后台运行（IPv4 和 IPv6 轮流检查，仅轻量模式）
   0  退出菜单（后台继续运行）
 
 选项 10 会查询 ipify 和 ipwho.is。仅检查本机请在终端输入 gip identity --offline。"""
@@ -115,7 +116,7 @@ def _number(prompt: str, low: int, high: int, default: int | None) -> int | None
         print(f"请输入 {low} 到 {high} 之间的整数。")
 
 
-def _start_args() -> tuple[str, list[str]] | None:
+def _start_args(*, dual_stack: bool = False) -> tuple[str, list[str]] | None:
     limit = (datetime.max.date() - datetime.now(timezone.utc).date()).days
     days = _number("运行天数（回车持续运行，0 返回）> ", 0, limit, None)
     if days == 0:
@@ -125,6 +126,10 @@ def _start_args() -> tuple[str, list[str]] | None:
     if days is not None:
         args.append(str(days))
         action = f"后台运行 {days} 天"
+    if dual_stack:
+        args.append("--dual-stack")
+        action = "双栈轻量模式，" + action
+        print("下方设置的是每轮间隔。按推荐值，每条线路约 40–46 分钟检查一次。")
     print("1 推荐（每 20 分钟再随机延迟 0–180 秒）   2 自定义   0 返回")
     while True:
         choice = input("运行间隔（回车使用推荐值）> ").strip() or "1"
@@ -143,7 +148,11 @@ def _start_args() -> tuple[str, list[str]] | None:
     return action, args
 
 
-def _check_args(base: Path, background: bool) -> list[str] | None:
+def _check_args(base: Path, background: bool, *, dual_stack: bool = False) -> list[str] | None:
+    if dual_stack:
+        print("每轮只用一条线路，先 IPv4 后 IPv6，轮流检查，不启动浏览器。")
+        print("本轮首次连接不通就跳过，下一轮按原计划检查另一条线路。")
+        print("两条线路接连不通，或任意一条访问受限，整个任务都会停止。")
     target = _target(base)
     if not target:
         return None
@@ -151,14 +160,14 @@ def _check_args(base: Path, background: bool) -> list[str] | None:
     args = ["probe"]
     action = "单次探测"
     if background:
-        schedule = _start_args()
+        schedule = _start_args(dual_stack=dual_stack)
         if not schedule:
             return None
         action, args = schedule
     args.extend(options)
 
     mode = "1"
-    if (base / ".google-ip-vps" / ".browser-ready").is_file():
+    if not dual_stack and (base / ".google-ip-vps" / ".browser-ready").is_file():
         print("1 轻量（默认）   2 浏览器   3 浏览器并临时授权定位   0 返回")
         while True:
             mode = input("选择模式 > ").strip() or "1"
@@ -167,7 +176,7 @@ def _check_args(base: Path, background: bool) -> list[str] | None:
             if mode in ("1", "2", "3"):
                 break
             print("请输入 0、1、2 或 3。")
-    else:
+    elif not dual_stack:
         print("当前使用轻量模式，可从菜单 8 安装浏览器。")
     if mode in ("2", "3"):
         args.append("--browser")
@@ -198,8 +207,8 @@ def menu(base: Path) -> None:
             choice = input("请选择 > ").strip()
             if choice == "0":
                 return
-            if choice in ("2", "3"):
-                args = _check_args(base, background=choice == "3")
+            if choice in ("2", "3", "12"):
+                args = _check_args(base, background=choice != "2", dual_stack=choice == "12")
                 if not args:
                     continue
             elif choice == "9":

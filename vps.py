@@ -20,7 +20,7 @@ from typing import NamedTuple
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 from vps_children import child_guard
-from identity_state import NAME as IDENTITY_NAME
+import identity_state
 import vps_launcher
 import vps_libs
 import vps_source
@@ -45,6 +45,7 @@ gip identity --offline                  仅在本机检查，不查询出口
 gip identity --ipv4 或 --ipv6           指定 HTTP 协议族，浏览器沿用系统路由
 gip report                              查看本地地区变化和最近运行结果（离线）
 gip probe --expect-country US           按出口定位，与固定期望美国对照
+gip start --dual-stack                  双栈轻量后台，IPv4、IPv6 按轮次交替
 bash vps.sh setup                       首次安装专用副本，卸载时核对并清除未改源码
 bash vps.sh install                     默认安装独立 Chromium，不启动任务
 bash vps.sh install --light             只安装轻量环境
@@ -67,6 +68,7 @@ bash vps.sh uninstall                   停止并清除运行环境和数据
 probe、run、start 可加 --expect-ip 地址、--browser 和 --allow-location。
 run、start 可选 --share-coordinates 同意在普通地图请求中传送经纬度，默认关闭。
 手动坐标建议在菜单中输入，避免保留在 Shell 历史。
+双栈仅用于增强版 start，不与指定单栈、绑定、出口锁定或浏览器参数混用。
 浏览器仅用系统路由，不能配合 --bind。定位需显式开启，每次临时授权。
 """
 
@@ -237,7 +239,14 @@ def schedule(args, original=False):
     ip.add_argument("--ip-version", choices=["4", "6"])
     ip.add_argument("--ipv4", action="store_true")
     ip.add_argument("--ipv6", action="store_true")
+    if not original:
+        ip.add_argument("--dual-stack", action="store_true", help="轻量后台交替使用 IPv4、IPv6")
     opts = parser.parse_args(args)
+    if not original and opts.dual_stack:
+        if opts.bind is not None or opts.expect_ip or opts.browser or opts.allow_location:
+            parser.error("双栈轻量模式不能指定 --bind、--expect-ip、--browser 或 --allow-location")
+        if any(os.environ.get(key) for key in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")):
+            parser.error("当前运行环境指定了出站代理，无法确保双栈线路。请检查代理配置或使用原来的默认出口。")
     if not original and opts.expect_country is not None:
         code = opts.expect_country
         if not (len(code) == 2 and code.isascii() and code.isalpha()):
@@ -249,6 +258,14 @@ def schedule(args, original=False):
     if opts.browser and opts.bind:
         parser.error("Chromium 不能使用 --bind")
     family = "4" if opts.ipv4 else "6" if opts.ipv6 else opts.ip_version
+    if not original and family and opts.bind:
+        try:
+            address = ipaddress.ip_address(opts.bind)
+        except ValueError:
+            pass  # An interface name is also accepted.
+        else:
+            if str(address.version) != family or getattr(address, "ipv4_mapped", None):
+                parser.error("绑定地址与指定协议族不一致")
     if opts.expect_ip and family and str(opts.expect_ip.version) != family:
         parser.error("--expect-ip 与指定协议族不一致")
     if not 1 <= clock.interval_minutes <= 1440:
@@ -331,35 +348,71 @@ def next_slot(started, finished, interval_minutes, jitter_seconds):
     return slot, extra
 
 
+def run_child(options, deadline, active, original, env, on_start):
+    # Only the supervisor signals its own child. Never kill a PID read from disk.
+    with child_guard(), worker_command(["run", *options], original) as (cmd, stream), \
+            subprocess.Popen(cmd, pass_fds=(active,), stdin=stream,
+                             stdout=subprocess.DEVNULL, env=env) as job:
+        if on_start:
+            on_start()
+        while job.poll() is None:
+            if STOP.exists() or time.monotonic() >= deadline:
+                job.terminate()
+                try:
+                    job.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    job.kill()
+                    job.wait()
+                return None
+            time.sleep(1)
+        return job.returncode
+
+
 def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAULT_INTERVAL,
               jitter_seconds=DEFAULT_JITTER, publish=None, on_start=None):
-    # Only the supervisor signals its own child. Never kill a PID read from disk.
     env = dict(os.environ, REANCHOR_MANAGED="1")
+    env.pop("GIP_DUAL_FAMILY", None)
+    dual = not original and "--dual-stack" in args
+    family = "4"
+    if dual:
+        from vps_memory import available_mib, RESERVE_MIB
+        args = [arg for arg in args if arg != "--dual-stack"]
+    unavailable = set()
     while time.monotonic() < deadline and not STOP.exists():
+        label = "IPv" + family + " " if dual else ""
         if publish:
-            publish("本轮执行中")
+            publish(label + "本轮执行中")
         started = time.monotonic()
-        with child_guard(), worker_command(["run", *args], original) as (cmd, stream), \
-                subprocess.Popen(cmd, pass_fds=(active,), stdin=stream,
-                                 stdout=subprocess.DEVNULL, env=env) as job:
+        room = available_mib() if dual else None
+        if dual and (room is None or room < RESERVE_MIB):
+            reason = "无法估算可用内存" if room is None else f"可用内存约 {room} MiB，低于 {RESERVE_MIB} MiB"
+            history.health(STATE, "资源等待", reason=reason, family=family)
             if on_start:
                 on_start()
-                on_start = None
-            while job.poll() is None:
-                if STOP.exists() or time.monotonic() >= deadline:
-                    job.terminate()
-                    try:
-                        job.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        job.kill()
-                        job.wait()
-                    return
-                time.sleep(1)
-            if job.returncode:
-                print(f"{datetime.now(timezone.utc).isoformat()} 运行退出码 {job.returncode}，已停止",
-                      file=sys.stderr, flush=True)
-                HALTED.touch()
+        else:
+            if dual:
+                env["GIP_DUAL_FAMILY"] = family
+                identity_state.clear_family(STATE, family)
+                history.health(STATE, "开始", family=family)
+            options = [*args, "--ipv" + family] if dual else args
+            rc = run_child(options, deadline, active, original, env.copy(), on_start)
+            if dual:
+                history.end_turn(STATE, family, rc)
+            if rc is None:
                 return
+            if dual and rc == 75:
+                unavailable.add(family)
+            elif rc == 0:
+                unavailable.discard(family)
+            if len(unavailable) == 2 or (rc and not (dual and rc == 75)):
+                reason = ("IPv4 和 IPv6 初次出口检查均未测通" if len(unavailable) == 2
+                          else f"{label}运行退出码 {rc}")
+                print(f"{datetime.now(timezone.utc).isoformat()} {reason}，已停止", file=sys.stderr, flush=True)
+                HALTED.write_text(reason, encoding="utf-8")
+                return
+            if dual:
+                family = "6" if family == "4" else "4"
+        on_start = None
         finished = time.monotonic()
         next_run, extra = next_slot(started, finished, interval_minutes, jitter_seconds)
         if publish:
@@ -367,7 +420,8 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
                 publish("已完成最后一轮，等待计划结束")
             else:
                 next_utc = datetime.fromtimestamp(time.time() + next_run - finished, timezone.utc)
-                publish(f"下次启动 {next_utc.isoformat(timespec='seconds')}，本次额外等待 {extra} 秒")
+                next_label = "IPv" + family + " " if dual else ""
+                publish(f"下次启动 {next_label}{next_utc.isoformat(timespec='seconds')}，本次额外等待 {extra} 秒")
         wake_at = min(next_run, deadline)
         while not STOP.exists():
             remaining = wake_at - time.monotonic()
@@ -396,8 +450,13 @@ def launch(args, active, control, original=False):
         deadline = time.monotonic() + seconds
         end = datetime.fromtimestamp(time.time() + seconds, timezone.utc).isoformat(timespec="seconds")
     mode = "上游原版，脚本内部等待 0–180 秒" if original else f"增强版，额外随机等待 0–{jitter} 秒"
+    dual = not original and "--dual-stack" in options
+    if dual:
+        mode += "，IPv4 / IPv6 双栈轮流运行（仅轻量 HTTP）"
     description = f"基础间隔 {interval} 分钟，{mode}"
-    (STATE / IDENTITY_NAME).unlink(missing_ok=True)
+    identity_state.clear(STATE)
+    if not original:
+        history.begin_job(STATE, dual)
     STOP.unlink(missing_ok=True)
     HALTED.unlink(missing_ok=True)
     UNTIL.write_text(end, encoding="utf-8")
@@ -424,7 +483,7 @@ def launch(args, active, control, original=False):
                               publish=lambda state: write_plan(f"{description}。{state}"))
                 finally:
                     if not STATE.is_symlink():
-                        (STATE / IDENTITY_NAME).unlink(missing_ok=True)
+                        identity_state.clear(STATE)
             except BaseException:
                 import traceback
                 traceback.print_exc(file=errors)
@@ -477,6 +536,7 @@ def dispatch(action, args, control, original=False):
         (HOME / "checkout.json").write_text(json.dumps(checkout), encoding="utf-8")
     state = HOME / "upstream" if original else STATE
     os.environ["REANCHOR_HOME"] = str(state)
+    os.environ.pop("GIP_DUAL_FAMILY", None)
     for path in (STATE, state, HOME / "venv", HOME / "worker.log", STOP, UNTIL, HALTED, PLAN,
                  BROWSER_READY, HOME / ".ready", state / "reanchor.log", state / "probe_history.jsonl"):
         if path.is_symlink():
@@ -503,6 +563,10 @@ def dispatch(action, args, control, original=False):
                 ready = (HOME / ".ready").is_file() and PYTHON.is_file()
                 if HALTED.exists():
                     print("已保护停止，请查看 logs，核实出口、定位和访问限制。")
+                    if HALTED.is_file() and HALTED.stat().st_size <= 128:
+                        reason = HALTED.read_text(encoding="utf-8", errors="replace").strip()
+                        if reason and reason.isprintable():
+                            print("停止原因", reason)
                 else:
                     print("已安装，后台未运行。" if ready else "安装未完成。")
             else:

@@ -80,13 +80,15 @@ class IdentityTest(unittest.TestCase):
                 patch.object(identity.ip_location, "ZoneInfo"), \
                 patch.object(identity.ip_location, "system_timezone", return_value="UTC"), \
                 patch.object(identity, "_system_locale", return_value=("C.UTF-8", "")), \
-                patch.object(identity.identity_state, "read", return_value=task), \
+                patch.object(identity.identity_state, "read", return_value=task) as task_reader, \
                 patch.dict(os.environ, GIP_ACTIVE="1" if task or active else "0"), \
                 patch.object(identity, "_http_identity", side_effect=http), \
                 patch.object(identity, "_browser_identity", side_effect=[browser]) as inspect, \
                 patch.object(identity, "sync_playwright", True if installed else None), redirect_stdout(out):
             status = identity.main(argv)
         self.output = out.getvalue()
+        if task or active:
+            task_reader.assert_called_once_with(identity.reanchor.STATE_DIR, None if "--offline" in argv else "4")
         self.assertNotIn(address, self.output)
         self.assertNotIn("118.24", self.output)
         if "--offline" in argv:

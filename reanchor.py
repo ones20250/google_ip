@@ -56,11 +56,12 @@ HTTP_USER_AGENT = "Google-IP-Checker/1.0 (+https://github.com/ones20250/google_i
 # 传输层：优先 curl_cffi，未安装时允许普通 urllib 查询
 # --------------------------------------------------------------------------
 try:
-    from curl_cffi import requests as cffi_requests
+    from curl_cffi import CurlError, requests as cffi_requests
     from curl_cffi.const import CurlOpt, CurlIpResolve
     HAVE_CFFI = True
 except ImportError:
     HAVE_CFFI = False
+    CurlError = None
 
 
 def _ipresolve(ip_version):
@@ -304,7 +305,24 @@ def make_logger(region_code):
     return log
 
 
-def public_ip(interface=None, ip_version=None):
+class InitialExitUnreachable(Exception):
+    """仅供受管双栈任务报告首查出口时的连接故障。"""
+
+
+def _connection_failure(error):
+    # 超时也可能发生在服务器已经返回限流或重定向响应之后。
+    if getattr(getattr(error, "response", None), "status_code", None) not in (None, 0):
+        return False
+    if CurlError is not None and isinstance(error, CurlError):
+        return getattr(error, "code", None) in (6, 7, 28)
+    return isinstance(error, (TimeoutError, ConnectionRefusedError))
+
+
+def _matches_family(ip, family):
+    return str(ip.version) == family and getattr(ip, "ipv4_mapped", None) is None
+
+
+def public_ip(interface=None, ip_version=None, *, initial_dual=False):
     """Validate the reply and address family before using an egress identity."""
     url = {"4": "https://api.ipify.org/", "6": "https://api6.ipify.org/"}.get(
         ip_version, "https://api64.ipify.org/")
@@ -313,14 +331,19 @@ def public_ip(interface=None, ip_version=None):
     try:
         status, _, body, _ = Transport(interface, ip_version).get(
             url, allow_redirects=False)
-        if status != 200 or len(body) > 64 or "%" in body:
-            return "unknown"
-        ip = ipaddress.ip_address(body.strip())
-        if ip.is_unspecified or ip.is_multicast or (ip_version and str(ip.version) != ip_version):
-            return "unknown"
-        return str(ip)
-    except Exception:
+    except Exception as error:
+        if initial_dual and _connection_failure(error):
+            raise InitialExitUnreachable from None
         return "unknown"
+    if status != 200 or not isinstance(body, str) or len(body) > 64 or "%" in body:
+        return "unknown"
+    try:
+        ip = ipaddress.ip_address(body.strip())
+    except ValueError:
+        return "unknown"
+    if ip.is_unspecified or ip.is_multicast or (ip_version and not _matches_family(ip, ip_version)):
+        return "unknown"
+    return str(ip)
 
 
 def show_exits(interface):
@@ -334,14 +357,22 @@ def show_exits(interface):
         sys.exit("未能核实出口，请检查网络和绑定参数")
 
 
-def confirm_exit(args):
+def confirm_exit(args, *, initial_dual=False):
     if not HAVE_CFFI and (args.bind or args.ip_version or args.expect_ip or args.browser):
         sys.exit("需要 curl_cffi 才能确保指定的出口生效")
     expected = ipaddress.ip_address(args.expect_ip) if args.expect_ip else None
-    if expected and args.ip_version and str(expected.version) != args.ip_version:
+    if expected and args.ip_version and not _matches_family(expected, args.ip_version):
         sys.exit("--expect-ip 与指定协议族不一致")
     family = args.ip_version or (str(expected.version) if expected else None)
-    ip = public_ip(args.bind, family)
+    if family and args.bind:
+        try:
+            bound = ipaddress.ip_address(args.bind)
+        except ValueError:
+            pass  # 允许使用网卡名。
+        else:
+            if not _matches_family(bound, family):
+                sys.exit("--bind 与指定协议族不一致")
+    ip = public_ip(args.bind, family, initial_dual=initial_dual)
     if ip == "unknown" or (expected and ipaddress.ip_address(ip) != expected):
         print("出口未测通或与登记地址不同，已中止。请运行 exits 复核。", file=sys.stderr)
         sys.exit(3)
@@ -827,6 +858,9 @@ def main():
     history.health(STATE_DIR, "开始")
     try:
         return execute(args, ap, regions)
+    except InitialExitUnreachable:
+        history.health(STATE_DIR, "线路未通", reason="初次出口连接失败")
+        sys.exit(75)
     except (SystemExit, Exception) as error:
         if isinstance(error, SystemExit) and error.code == 143:
             history.health(STATE_DIR, "已停止", reason="本轮中断")
@@ -840,6 +874,16 @@ def main():
 
 
 def execute(args, ap, regions):
+    dual = (args.cmd == "run" and not args.dry_run and os.environ.get("REANCHOR_MANAGED") == "1"
+            and "GIP_DUAL_FAMILY" in os.environ)
+    if dual:
+        if (not HAVE_CFFI or args.ip_version not in ("4", "6")
+                or args.ip_version != os.environ["GIP_DUAL_FAMILY"]
+                or args.browser or args.bind is not None or args.expect_ip is not None):
+            args.failure_reason = "双栈任务需要明确指定同一协议族的独立 HTTP 出口"
+            sys.exit(3)
+        from vps_memory import limit_worker
+        limit_worker()
     ip = None
     if args.lat is not None:
         try:
@@ -856,7 +900,7 @@ def execute(args, ap, regions):
     else:
         if getattr(args, "dry_run", False):
             ap.error("离线预览请指定 --region US-Los_Angeles 或手动经纬度")
-        ip = confirm_exit(args)
+        ip = confirm_exit(args, initial_dual=dual)
         region = region_from_exit(args, ip, regions)
     region["expected_country"] = args.expect_country or (None if region.get("location_source") == "ip"
                                                          else geo_code(region))
@@ -868,7 +912,7 @@ def execute(args, ap, regions):
         run_session(region, args, log, "unknown")
         return
     if ip is None:
-        ip = confirm_exit(args)
+        ip = confirm_exit(args, initial_dual=dual)
     mode = None
     if args.cmd == "run":
         if os.environ.get("REANCHOR_MANAGED") == "1":

@@ -9,6 +9,19 @@ import stat
 import tempfile
 
 NAME = "active-identity.json"
+FAMILIES = {"4": "active-identity-4.json", "6": "active-identity-6.json"}
+
+
+def clear_family(directory, family):
+    (directory / FAMILIES[family]).unlink(missing_ok=True)
+    current = read(directory)
+    if current and current["family"] == family:
+        (directory / NAME).unlink(missing_ok=True)
+
+
+def clear(directory):
+    for name in (NAME, *FAMILIES.values()):
+        (directory / name).unlink(missing_ok=True)
 
 
 def _valid_expected(value):
@@ -34,20 +47,36 @@ def publish(directory: Path, region, exit_id, family):
     if directory.is_symlink():
         raise ValueError("运行目录异常")
     directory.mkdir(mode=0o700, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(record, stream)
-        os.replace(name, directory / NAME)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    names = [NAME]
+    if os.environ.get("REANCHOR_MANAGED") == "1" and os.environ.get("GIP_DUAL_FAMILY") == family:
+        names.insert(0, FAMILIES[family])
+    for target in names:
+        fd, name = tempfile.mkstemp(dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(record, stream)
+            os.replace(name, directory / target)
+        finally:
+            Path(name).unlink(missing_ok=True)
 
 
-def read(directory: Path):
+def read(directory: Path, family=None):
+    if family is not None:
+        if family not in FAMILIES:
+            return None
+        for name in (FAMILIES[family], NAME):
+            record = _read(directory, name)
+            if record and record["family"] == family:
+                return record
+        return None
+    return _read(directory, NAME)
+
+
+def _read(directory, name):
     if directory.is_symlink():
         return None
     try:
-        path = directory / NAME
+        path = directory / name
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         if path.is_symlink():
             return None

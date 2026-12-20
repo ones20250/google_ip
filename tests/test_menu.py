@@ -111,6 +111,38 @@ class MenuTest(unittest.TestCase):
         self.assertIn("自动搜索", self.output)
         self.assertIn("0–180 秒", self.output)
 
+    def test_dual_stack_skips_browser_and_explains_rotation_before_confirmation(self):
+        for ready in (False, True):
+            with self.subTest(ready=ready):
+                self.assertEqual(self.interact("12", "", "", "", "1", "0", ready=ready), [
+                    command("start", "--dual-stack", "--auto-location"),
+                ])
+                self.assertNotIn("选择模式 > ", self.prompts)
+                self.assertIn("双栈", self.prompts[-2])
+                for label in ("IPv4", "IPv6", "40–46 分钟", "跳过", "受限", "停止"):
+                    self.assertIn(label, self.output)
+
+    def test_dual_stack_custom_schedule_and_country_do_not_change_normal_start(self):
+        actions = self.interact("12", "4", "ca", "7", "2", "30", "0", "1",
+                                "3", "", "", "", "2", "1", "0", ready=True)
+        self.assertEqual(actions, [
+            command("start", "7", "--dual-stack", "--interval-minutes", "30", "--jitter-seconds", "0",
+                    "--auto-location", "--expect-country", "CA"),
+            command("start", "--auto-location", "--browser"),
+        ])
+
+    def test_dual_stack_keeps_coordinates_private_and_asks_each_time(self):
+        coords = ("49.28", "-123.12")
+        actions = self.interact("12", "2", *coords, "ca", "", "", "2",
+                                "12", "3", "1", "", "", "1", "0", ready=True)
+        self.assertEqual(actions, [
+            private_command("start", "--dual-stack", "--lat", coords[0], "--lon", coords[1],
+                            "--gl", "CA", "--share-coordinates"),
+            command("start", "--dual-stack", "--region", "US-Los_Angeles"),
+        ])
+        for coord in coords:
+            self.assertNotIn(coord, self.output + "".join(self.prompts))
+
     def test_custom_schedule_defaults_and_bounds(self):
         for days, interval, jitter, expected in [
                 ("", "", "", ["--interval-minutes", "20", "--jitter-seconds", "180"]),
@@ -155,6 +187,7 @@ class MenuTest(unittest.TestCase):
 
     def test_cancel_or_interrupt_before_confirmation_runs_nothing(self):
         for replies in (("2", "0"), ("2", "3", "0"), ("2", "2", ""), ("2", "2", "34", ""),
+                        ("12", "0"), ("12", "", "0"), ("12", "", "", "0"), ("12", "", "", "", ""),
                         ("3", "1", "0"), ("3", "1", "", "0"),
                         ("3", "1", "", "", "", ""), ("2", "1", "2", ""),
                         ("3", "", "", "2", EOFError), ("3", "", "", "2", "30", KeyboardInterrupt),

@@ -33,7 +33,7 @@ class VpsLinuxTest(unittest.TestCase):
         self.project = self.home / "project"
         self.project.mkdir()
         for filename in ("vps.sh", "vps.py", "vps_children.py", "vps_source.py", "vps_menu.py",
-                         "vps_launcher.py", "vps_libs.py", "identity_state.py", "gip_history.py"):
+                         "vps_launcher.py", "vps_libs.py", "identity_state.py", "gip_history.py", "vps_memory.py"):
             shutil.copyfile(ROOT / filename, self.project / filename)
         (self.project / "regions.json").write_text('{"regions":[{"code":"JP-Tokyo"}]}')
         (self.project / "reanchor.py").write_text(WORKER)
@@ -50,6 +50,8 @@ class VpsLinuxTest(unittest.TestCase):
         self.legacy = self.home / ".ip-reanchor"
         self.legacy.mkdir()
         self.env = dict(os.environ, HOME=str(self.home), REANCHOR_HOME=str(self.legacy))
+        for name in ("HTTPS_PROXY", "ALL_PROXY", "https_proxy", "all_proxy"):
+            self.env.pop(name, None)
 
     def cli(self, *args, success=True):
         result = subprocess.run(
@@ -59,6 +61,46 @@ class VpsLinuxTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode == 0, success, (args, result.stdout))
         return result.stdout
+
+    def test_dual_deferral_releases_manager_and_stops_without_worker(self):
+        (self.project / "vps_memory.py").write_text("RESERVE_MIB = 192\ndef available_mib(): return 40\n")
+        try:
+            self.cli("start", "--dual-stack")
+            self.assertIn("资源等待", self.cli("status"))
+            self.assertIn("资源等待", self.cli("report"))
+            self.assertFalse((self.project / "calls.jsonl").exists())
+            self.cli("start", success=False)
+        finally:
+            self.cli("stop")
+        self.assertIn("后台未运行", self.cli("status"))
+        self.cli("uninstall")
+        self.assertFalse(self.data.exists())
+
+    def test_dual_uninstall_in_resource_wait(self):
+        (self.project / "vps_memory.py").write_text("RESERVE_MIB = 192\ndef available_mib(): return None\n")
+        try:
+            self.cli("start", "--dual-stack")
+            self.assertIn("资源等待", self.cli("status"))
+            self.cli("uninstall")
+            self.assertFalse(self.data.exists())
+        finally:
+            self.cli("stop")
+
+    def test_dual_uninstall_while_worker_active(self):
+        (self.project / "vps_memory.py").write_text("RESERVE_MIB = 192\ndef available_mib(): return 450\n")
+        try:
+            self.cli("start", "--dual-stack", "--expect-country", "US")
+            path = self.project / "calls.jsonl"
+            deadline = time.monotonic() + 5
+            while not (path.exists() and path.stat().st_size):
+                if time.monotonic() > deadline:
+                    self.fail(self.cli("logs"))
+                time.sleep(0.05)
+            self.assertEqual(json.loads(path.read_text())[1], ["run", "--expect-country", "US", "--ipv4"])
+            self.cli("uninstall")
+            self.assertFalse(self.data.exists())
+        finally:
+            self.cli("stop")
 
     def test_start_once_and_stop_worker(self):
         import fcntl

@@ -250,7 +250,6 @@ def main(argv=()) -> int:
     args = parser.parse_args(argv)
     checks = Checks()
     active = os.environ.get("GIP_ACTIVE") == "1"
-    task = identity_state.read(reanchor.STATE_DIR) if active else None
     address = region = None
     system_tz = ip_location.system_timezone()
     system_locale, local_tag = _system_locale()
@@ -269,6 +268,8 @@ def main(argv=()) -> int:
         else:
             checks.compare("出口地区", None)
 
+    family = args.family or (str(ip_address(address).version) if address else None)
+    task = identity_state.read(reanchor.STATE_DIR, family) if active else None
     print("\n2  当前后台任务与普通 HTTP 客户端")
     if task:
         mode_name = {"ip": "按 IP 定位", "manual": "手动坐标", "preset": "预设城市"}[task["mode"]]
@@ -289,7 +290,8 @@ def main(argv=()) -> int:
                                expected == region["gl"] if same and region else None)
     else:
         if active:
-            print("后台任务尚无可用的增强版摘要，不推断任务配置。")
+            label = "IPv" + family if family else ""
+            print(f"后台任务尚无可用的{label}增强版摘要，不推断任务配置。")
             checks.compare("后台任务", None)
         else:
             print("无运行中的后台任务。")

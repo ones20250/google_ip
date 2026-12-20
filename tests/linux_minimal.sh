@@ -3,7 +3,8 @@
 set -euo pipefail
 test "$GITHUB_ACTIONS" = true
 test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
-docker run --rm -i -e "REV=$GITHUB_SHA" -e "DIGEST=$(sha256sum install.sh | cut -d' ' -f1)" \
+docker run --rm -i --cpus=1 --memory=1g --memory-swap=1g \
+    -e "REV=$GITHUB_SHA" -e "DIGEST=$(sha256sum install.sh | cut -d' ' -f1)" \
     ubuntu:22.04 bash -se <<'CONTAINER'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -27,6 +28,7 @@ test "$(command -v gip)" = /usr/local/bin/gip
 test "$(stat -c %u /usr/local/bin/gip)" = 0
 test "$(git --no-optional-locks -C google-ip rev-parse HEAD)" = "$REV"
 gip status
+"$HOME/google-ip/.google-ip-vps/venv/bin/python" -I -B "$HOME/google-ip/tests/linux_dual.py"
 # Exercise real apt download, architecture verification and private extraction.
 python3 -I -B - <<'PY'
 import os
