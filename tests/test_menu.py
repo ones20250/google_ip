@@ -87,6 +87,14 @@ class MenuTest(unittest.TestCase):
                          [command("autostart"), command("status")])
         self.assertIn("退出码 1", self.output)
 
+    def test_manual_resume_and_clear_require_confirmation(self):
+        self.assertEqual(self.interact("20", "", "0"), [command("status")])
+        self.assertEqual(self.interact("20", "1", "0"), [command("status"), command("resume")])
+        self.assertIn("坐标授权", self.output)
+        self.assertEqual(self.interact("20", "2", "", "0"), [command("status")])
+        self.assertEqual(self.interact("20", "2", "2", "0"), [command("status"), command("resume", "--forget")])
+        self.assertEqual(self.interact("20", "0", status=1), [command("status")])
+
     def test_background_confirmation_explains_private_resume_settings(self):
         for choice in ("3", "12"):
             with self.subTest(choice=choice):

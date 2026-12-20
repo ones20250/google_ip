@@ -25,6 +25,7 @@ OK = (NEWS, EDITION, 200, "secret-content")
 CONSENT = "https://consent.google.com/m?continue=secret-next"
 MAP = ("www.google.com", "/maps/search/", 200, "ok")
 HK = "https://www.google.com.hk/search?q=secret-query"
+SEARCH_HK = ("www.google.com", "/search", 302, HK)
 
 
 class Reply(BaseHTTPRequestHandler):
@@ -53,8 +54,13 @@ def exercise(server, state, family):
               ("www.youtube.com", "/premium", 200, '<script>{"INNERTUBE_CONTEXT_GL":"US"}</script>'),
               ("music.youtube.com", "/", 200, "Not available in your country"), exit_reply]
 
-    def run(kinds, actions, *, blocked=False):
-        replies = [exit_reply, location, *actions] + ([] if blocked else probes)
+    def run(kinds, actions, *, blocked=False, probe_block=False):
+        replies = [exit_reply, location, *actions]
+        if probe_block:
+            replies.extend([exit_reply, ("www.google.com", "/", 429, "secret-refusal")])
+        elif not blocked:
+            replies.extend(probes)
+        must_stop = blocked or probe_block
         seen = []
 
         def local_get(url, **kwargs):
@@ -85,9 +91,9 @@ def exercise(server, state, family):
             try:
                 worker.main()
             except SystemExit as error:
-                assert blocked and error.code == 3
+                assert must_stop and error.code == 3
             else:
-                assert not blocked
+                assert not must_stop
         # The worker can catch request exceptions. Assert every expected socket
         # transaction separately so a swallowed assertion cannot mask a failure.
         assert seen == [True] * len(replies), (family, len(seen), len(replies))
@@ -95,7 +101,7 @@ def exercise(server, state, family):
         assert len(rows) == before + 1
         row = rows[-1]
         assert (row["route"], row["ip_version"]) == ("dual", family)
-        assert row["verdict"] == ("BLOCKED" if blocked else "PARTIAL")
+        assert row["verdict"] == ("BLOCKED" if must_stop else "PARTIAL")
         if blocked:
             assert (row["requests"]["attempted"], row["requests"]["succeeded"]) == (1, 0)
         return row
@@ -105,7 +111,7 @@ def exercise(server, state, family):
           patch.object(worker, "load_keywords", return_value=(["secret-keyword"], "seed")),
           patch.object(worker.time, "sleep"), redirect_stdout(StringIO()) as output):
         row = run(["search", "news", "news", "news", "news", "maps", "netprobe"], [
-            ("www.google.com", "/search", 302, HK),
+            SEARCH_HK,
             (NEWS, HOME, 302, EDITION + "&token=secret-token"),
             (NEWS, HOME, 302, "https://secret-host.invalid/private"),
             NORMALIZE, OK, OK, MAP, ("connectivitycheck.gstatic.com", "/generate_204", 204, ""),
@@ -149,6 +155,35 @@ def exercise(server, state, family):
         row = run(["news", "news", "maps"], [NORMALIZE, (NEWS, EDITION, 302, EDITION), NORMALIZE, MAP])
         news = row["requests"]["outcomes"]["news"]
         assert (news["checked"], news["verified"], news["unresolved"]) == (1, 0, 2)
+
+        # Reproduce the eight observed actions. A single additional same-origin
+        # news check also returns 302, leaving no confirmed 2xx before probing.
+        kinds = ["search", "search", "news", "search", "search", "news", "search", "search"]
+        actions = [SEARCH_HK, SEARCH_HK, NORMALIZE, (NEWS, EDITION, 302, EDITION),
+                   SEARCH_HK, SEARCH_HK, NORMALIZE, SEARCH_HK, SEARCH_HK]
+        row = run(kinds, actions)
+        assert row["session"] == "redirect_only"
+        assert (row["jump"], row["yt_premium"], row["yt_music"]) == ("", "US", "")
+        summary = row["requests"]
+        assert (summary["attempted"], summary["succeeded"], summary["final_succeeded"]) == (8, 0, 0)
+        assert summary["ordinary_302"] == 8
+        assert [event["kind"] for event in summary["events"]] == kinds
+        assert all(event["http"] == 302 for event in summary["events"])
+        assert summary["outcomes"]["search"]["hk"] == 6
+        news = summary["outcomes"]["news"]
+        assert (news["ceid"], news["checked"], news["verified"], news["unresolved"]) == (2, 1, 0, 2)
+        # The previous logs did not save query values. Also cover a matching
+        # ceid without hl/gl, which can be observed but must not be followed.
+        no_check = (NEWS, HOME, 302, "/home?ceid=US%3Aen")
+        row = run(kinds, [no_check if kind == "news" else SEARCH_HK for kind in kinds])
+        assert row["session"] == "redirect_only"
+        assert row["requests"]["ordinary_302"] == 8
+        assert row["requests"]["outcomes"]["news"]["checked"] == 0
+        # The exception for ordinary redirects must not mask a refusal on the
+        # independent Google probe or send either subsequent YouTube request.
+        row = run(["search"], [SEARCH_HK], probe_block=True)
+        assert row["signals"]["google"]["source"] == "blocked"
+        assert all(row["signals"][name]["source"] == "skipped" for name in ("yt_premium", "yt_music"))
         row = run(["search", "maps"], [("www.google.com", "/search", 302, CONSENT)], blocked=True)
         event, = row["requests"]["events"]
         assert event["result"] == "blocked" and event["redirect"]["reason"] == "consent"
@@ -180,6 +215,7 @@ def loopback(family, state):
             server.shutdown()
             thread.join()
     print(f"Verified local IPv{family} regional redirect, one ceid check, reuse, 429 and consent stop.")
+    print(f"Verified IPv{family} six HK redirects plus two news redirects, 0/8 followed by probes and 429 stop.")
 
 
 if __name__ == "__main__":

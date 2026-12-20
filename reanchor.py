@@ -1113,7 +1113,11 @@ def execute(args, ap, regions):
         if done and stats and confirmed < stats["planned"]:
             args.session_status = "partial"
             log("WARN", f"常规请求最终确认 {confirmed}/{stats['planned']} 成功，继续核对地区。")
-        if done is False or (not done and args.no_probe):
+        if (dual and done is False and not args.no_probe and stats
+                and stats.get("ordinary_302", 0) == stats["attempted"] == stats["planned"] > 0):
+            args.session_status = "redirect_only"
+            log("WARN", f"常规请求 0/{stats['attempted']}，全部为普通 302，继续独立核对地区。")
+        elif done is False or (not done and args.no_probe):
             args.failure_reason = "常规请求全部失败" if done is False else "无可用词库且未启用探针"
             if done is False and stats:
                 redirects = sum(item["redirected"] for item in stats["kinds"].values())
@@ -1143,9 +1147,11 @@ def execute(args, ap, regions):
     rec = run_probe(region, args, ip, log)
     count = sum(bool(rec[key]) for key in ("jump", "yt_premium", "yt_music"))
     session = rec["session"]
-    if session in ("done", "partial") and rec["verdict"] in ("OK", "ALIGNED"):
+    if session in ("done", "partial", "redirect_only") and rec["verdict"] in ("OK", "ALIGNED"):
         record_maintenance(region, args, mode, complete=session == "done")
     reason = "无词库，仅完成探测" if session == "no_keywords" else ""
+    if session == "redirect_only":
+        reason = f"常规请求 0/{rec['requests']['attempted']}，全部为普通 302，已独立探测地区"
     if session == "partial":
         stats = rec["requests"]
         reason = f"常规请求最终确认 {stats.get('final_succeeded', stats['succeeded'])}/{stats['planned']} 成功"
@@ -1155,7 +1161,7 @@ def execute(args, ap, regions):
     if count < 3:
         reason = (reason + " " if reason else "") + f"取得 {count}/3 路国家读数"
     history.health(STATE_DIR, "部分完成" if reason else "完成", reason=reason,
-                   verdict=rec["verdict"], evidence=count > 0)
+                   verdict=rec["verdict"], evidence=count > 0, redirect_only=session == "redirect_only")
 
 
 if __name__ == "__main__":

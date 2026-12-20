@@ -43,7 +43,8 @@ class DualTest(unittest.TestCase):
                 vps.schedule(options)
             self.assertEqual(vps.schedule([]), (None, [], 20, 180))
 
-    def simulate(self, responses, *, rooms=None, durations=None, dual=True, until=None, defaults=False):
+    def simulate(self, responses, *, rooms=None, durations=None, dual=True, until=None, defaults=False,
+                 observe=None):
         starts, states, signals = [], [], []
         clock = [0]
         def advance(seconds):
@@ -54,6 +55,8 @@ class DualTest(unittest.TestCase):
                 on_start()
             index = len(starts)
             starts.append((clock[0], env.get("GIP_DUAL_FAMILY"), args))
+            if observe:
+                observe(index, env["GIP_DUAL_FAMILY"])
             advance(durations[index] if durations else 2)
             return responses[index]
 
@@ -75,6 +78,34 @@ class DualTest(unittest.TestCase):
                                   (180, "4", ["--expect-country", "US", "--ipv4"])])
         self.assertIn("下次启动 IPv6", states[1])
         self.assertFalse(self.halted.exists())
+
+    def test_redirect_cooldown_skips_one_turn_without_stealing_the_other_route(self):
+        for affected in ("4", "6"):
+            history.begin_job(self.root, True)
+            other = "6" if affected == "4" else "4"
+            def observe(i, family):
+                if family == affected and i < 6:
+                    history.health(self.root, "部分完成", family=family, verdict="PARTIAL",
+                                   evidence=True, redirect_only=True)
+                else:
+                    history.health(self.root, "完成", family=family, verdict="OK", evidence=True)
+            starts, _ = self.simulate([0] * 12, observe=observe)
+            times = [t for t, family, _ in starts if family == affected]
+            offset = 0 if affected == "4" else 60
+            self.assertEqual(times, [offset + t for t in (0, 120, 240, 480, 600)])
+            self.assertEqual([t for t, f, _ in starts if f == other], list(range(60-offset, 720, 120)))
+            self.assertNotIn("redirects_only", history.read_health(self.root)["dual"][affected])
+            self.assertFalse(self.halted.exists())
+
+    def test_cooldown_does_not_mask_a_denial_or_pause_a_confirmed_country(self):
+        for family in ("4", "6"):
+            for _ in range(3):
+                history.health(self.root, "部分完成", family=family, redirect_only=True,
+                               verdict="PARTIAL" if family == "4" else "OK")
+        starts, _ = self.simulate([3], until=180)
+        self.assertEqual([(t, f) for t, f, _ in starts], [(60, "6")])
+        self.assertIn("IPv6 运行退出码 3", self.halted.read_text(encoding="utf-8"))
+        self.assertEqual(history.read_health(self.root)["dual"]["4"]["phase"], "跳转暂缓")
 
     def test_route_loss_and_recovery_without_immediate_fallback(self):
         starts, _ = self.simulate([75, 0, 0, 75, 0, 0])

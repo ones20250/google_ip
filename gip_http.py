@@ -85,8 +85,8 @@ def is_hk(info):
             and info.get("host") in ("www.google.com.hk", "google.com.hk"))
 
 
-def news_target(url, headers):
-    """Accept only an observed edition matching this /home request. Rebuild locally."""
+def _news_edition(url, headers, *, observe_only):
+    """Check edition identity. Only a complete new edition can be requested."""
     raw = location(headers)
     if not isinstance(raw, str) or len(raw) > 1024 or not raw.isascii() or "#" in raw:
         return None
@@ -108,8 +108,13 @@ def news_target(url, headers):
     except ValueError:
         return None
     before, after = dict(original), dict(changed)
-    if (len(original) != 2 or set(before) != {"hl", "gl"} or len(changed) != 3
-            or set(after) != {"hl", "gl", "ceid"}):
+    # A repeated 302 can echo an edition we already checked. An observed
+    # edition may omit hl/gl. Neither case grants permission to follow it.
+    required = {"hl", "gl"}
+    fields = required | {"ceid"}
+    if (len(original) != len(before) or len(changed) != len(after)
+            or not required <= before.keys() <= fields or not {"ceid"} <= after.keys() <= fields
+            or (not observe_only and (before.keys() != required or after.keys() != fields))):
         return None
     gl, hl = before["gl"], before["hl"]
     if not re.fullmatch("[A-Z]{2}", gl) or not re.fullmatch(r"[a-zA-Z]{2,3}(?:-[A-Za-z0-9]{2,4}){0,2}", hl):
@@ -120,10 +125,34 @@ def news_target(url, headers):
     if "-" not in hl:
         valid.add(f"{language}-{gl.lower()}")
     edition = f"{gl}:{language}"
-    if after["gl"] != gl or after["hl"].lower() not in valid or after["ceid"] != edition:
+    if (after.get("gl", gl) != gl or after.get("hl", hl).lower() not in valid
+            or after["ceid"] != edition or before.get("ceid", edition) != edition):
         return None
-    params = {"hl": after["hl"], "gl": gl, "ceid": edition}
+    return after
+
+
+def news_target(url, headers):
+    """Accept only an observed edition matching this /home request. Rebuild locally."""
+    edition = _news_edition(url, headers, observe_only=False)
+    if not edition:
+        return None
+    params = {key: edition[key] for key in ("hl", "gl", "ceid")}
     return "https://news.google.com/home?" + urlencode(params, safe=":")
+
+
+def _ordinary_redirect(kind, url, headers, info):
+    """Narrow classification for continuing independent probes. Never follow a search."""
+    if kind == "news" and info["reason"] == "same_path":
+        return _news_edition(url, headers, observe_only=True) is not None
+    if kind != "search" or not is_hk(info):
+        return False
+    target = resolve(url, location(headers))
+    if not target:
+        return False
+    dst = urlsplit(target)
+    host = info["host"]
+    return (dst.scheme == "https" and dst.netloc.lower() in (host, host + ":443")
+            and dst.path in ("", "/", "/search") and not dst.fragment)
 
 
 def redirect_label(info):
@@ -149,6 +178,8 @@ def event(kind, url, status, headers, blocked):
     result = {"kind": kind, "http": status, "result": code}
     if status in REDIRECTS:
         result["redirect"] = redirect_info(url, headers)
+        if status == 302 and not blocked and _ordinary_redirect(kind, url, headers, result["redirect"]):
+            result["ordinary_302"] = True
     return result
 
 
@@ -206,6 +237,10 @@ def count_action(summary, item):
     summary["attempted"] += 1
     summary["succeeded"] += int(first_ok)
     summary["final_succeeded"] += int(done)
+    # The diagnostic event list is truncated. Check every response, including
+    # the optional same-origin verification, before counting this action.
+    if item.get("ordinary_302") and last.get("ordinary_302"):
+        summary["ordinary_302"] = summary.get("ordinary_302", 0) + 1
     totals = summary["outcomes"].setdefault(kind, dict.fromkeys(_TOTALS, 0))
     totals["known_target"] += int(known_response(item))
     totals["final_succeeded"] += int(done)

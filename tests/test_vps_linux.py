@@ -409,6 +409,41 @@ def proxy_settings(): return {}
         self.cli("_resume")
         self.assertIn("后台未运行", self.cli("status"))
 
+    def test_private_manual_resume_preserves_config_and_does_not_grant_boot(self):
+        from datetime import datetime, timezone, timedelta
+        until = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(timespec="seconds")
+        args = ["2", "--lat", "34.0522", "--lon=-118.2437", "--gl", "US", "--share-coordinates",
+                "--expect-country", "US", "--interval-minutes", "31", "--jitter-seconds", "55"]
+        active = self.prepare_boot(args, until=until)
+        saved = self.data / "last-plan.json"
+        try:
+            self.cli("_resume")
+            self.cli("stop")
+            self.assertFalse(active.exists())
+            self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(saved.read_text())["args"], args)
+            self.assertNotIn("已启动", self.cli("_resume"))
+            status = self.cli("status")
+            self.assertIn("可手动恢复", status)
+            self.assertIn("含坐标授权", status)
+            self.assertNotIn("34.0522", status)
+            self.cli("autostart", "off")
+            self.assertIn("已启动", self.cli("resume"))
+            self.assertNotIn("34.0522", self.cli("status") + self.cli("logs"))
+            self.assertEqual(json.loads(active.read_text())["args"], args)
+            self.assertFalse(saved.exists())
+            self.assertEqual((self.data / "until").read_text(), until)
+            self.cli("resume", success=False)
+            self.cli("stop")
+            saved.chmod(0o644)
+            self.cli("resume", success=False)
+            saved.chmod(0o600)
+            self.cli("resume", "--forget")
+            self.assertFalse(saved.exists())
+            self.cli("resume", success=False)
+        finally:
+            self.cli("stop")
+
     def test_stop_or_disable_during_boot_delay_cancels_the_task(self):
         plan = self.prepare_boot()
         self.cli("stop")

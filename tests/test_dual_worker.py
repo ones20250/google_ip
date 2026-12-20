@@ -75,15 +75,92 @@ class DualWorkerTest(unittest.TestCase):
         if code == 75:
             self.assertEqual(health["reason"], "初次出口连接失败")
 
-    def test_all_search_redirects_count_without_region_or_extra_requests(self):
+    def test_unknown_redirects_count_without_region_or_extra_requests(self):
         with (patch.object(worker, "pick_kind", return_value="search"),
               patch.object(worker, "load_keywords", return_value=(["sample"], "seed"))):
-            self.stopped([reply(IP6), reply(status=302, Location="https://www.google.com.hk/search?q=" + PRIVATE)],
+            self.stopped([reply(IP6), reply(status=302, Location="https://unknown.example/search?q=" + PRIVATE)],
                          "--ipv6", *CITY)
         self.assertFalse((self.state / worker.history.HISTORY).exists())
         row, = [r for r, _ in worker.history.dual_records(self.state)]
-        self.assertEqual(row["requests"]["outcomes"]["search"]["hk"], 1)
+        self.assertEqual(row["requests"]["outcomes"]["search"]["hk"], 0)
         self.assertEqual(row["verdict"], "NO_PROBE")
+
+    def test_eight_known_redirects_continue_only_with_independent_probe_evidence(self):
+        ip = reply(IP6)
+        location = reply(json.dumps(dict(success=True, ip=IP6, country_code="US", latitude=34, longitude=-118)))
+        hk = reply(status=302, Location="https://www.google.com.hk/search?q=hidden")
+        # The edition alone is observable, but insufficient for an extra verification.
+        news = reply(status=302, Location="/home?ceid=US%3Aen")
+        actions = [hk, hk, news, hk, hk, news, hk, hk]
+        probes = [ip, hk, reply('{"INNERTUBE_CONTEXT_GL":"US"}'), reply("Not available in your country"), ip]
+        with (patch.object(worker, "pick_kind", side_effect=["news" if a is news else "search" for a in actions]),
+              patch.object(worker, "load_keywords", return_value=(["sample"], "seed")),
+              patch.object(worker.time, "sleep")):
+            self.cli([ip, location, *actions, *probes], "--ipv6", "--actions", "8", "--expect-country", "US")
+        row, = [r for r, _ in worker.history.records(self.state)]
+        self.assertEqual((row["session"], row["verdict"]), ("redirect_only", "PARTIAL"))
+        self.assertEqual((row["jump"], row["yt_premium"], row["yt_music"]), ("", "US", ""))
+        stats = row["requests"]
+        self.assertEqual((stats["attempted"], stats["succeeded"], stats["final_succeeded"]), (8, 0, 0))
+        self.assertEqual((stats["outcomes"]["search"]["hk"], stats["outcomes"]["news"]["checked"]), (6, 0))
+        self.assertFalse((self.state / worker.history.FAILURES).exists())
+        self.assertNotIn("hidden", json.dumps(row))
+        health = worker.history.read_health(self.state)["dual"]["6"]
+        self.assertEqual(health["phase"], "部分完成")
+        self.assertIn("0/8", health["reason"])
+
+    def test_ordinary_redirects_never_grant_independent_probe_exceptions(self):
+        ip = reply(IP6)
+        hk = reply(status=302, Location="https://www.google.com.hk/")
+        with (patch.object(worker, "pick_kind", return_value="search"),
+              patch.object(worker, "load_keywords", return_value=(["sample"], "seed"))):
+            for tail in ([reply(IP4)], [ip, reply(status=429)], [ip, hk, reply(status=503), TimeoutError()]):
+                with self.subTest(tail=tail):
+                    self.stopped([ip, hk, *tail], "--ipv6", *CITY)
+            self.stopped([ip, hk], "--ipv6", *CITY, "--no-probe")
+            del os.environ["GIP_DUAL_FAMILY"]
+            self.stopped([ip, hk], "--ipv6", *CITY)
+
+    def test_redirects_require_every_response_even_beyond_diagnostic_storage(self):
+        ip = reply(IP6)
+        hk = reply(status=302, Location="https://www.google.com.hk/search")
+        news = reply(status=302, Location="/home?hl=en&gl=US&ceid=US:en")
+        with (patch.object(worker, "load_keywords", return_value=(["sample"], "seed")),
+              patch.object(worker.time, "sleep")):
+            with patch.object(worker, "pick_kind", return_value="search"):
+                self.stopped([ip, *([hk] * 32), reply(status=503)], "--ipv6", "--region",
+                             "US-Los_Angeles", "--actions", "33")
+            with patch.object(worker, "pick_kind", return_value="news"):
+                for last in (reply(status=302, Location="//unrelated.example/"), reply(status=429),
+                             reply(status=503), TimeoutError(PRIVATE)):
+                    with self.subTest(last=last):
+                        self.stopped([ip, news, last], "--ipv6", *CITY)
+
+    def test_confirmed_news_during_redirects_is_not_an_empty_round(self):
+        ip = reply(IP6)
+        hk = reply(status=302, Location="https://www.google.com.hk/search")
+        news = reply(status=302, Location="/home?hl=en&gl=US&ceid=US:en")
+        google = reply('{"userLocationCountryCode":"US"}')
+        yt = reply('{"INNERTUBE_CONTEXT_GL":"US"}')
+        with (patch.object(worker, "pick_kind", side_effect=["search", "news"]),
+              patch.object(worker, "load_keywords", return_value=(["sample"], "seed")),
+              patch.object(worker.time, "sleep")):
+            self.cli([ip, hk, news, reply(), ip, google, yt, yt, ip],
+                     "--ipv6", "--region", "US-Los_Angeles", "--actions", "2")
+        row, = [r for r, _ in worker.history.records(self.state)]
+        self.assertEqual((row["session"], row["requests"]["final_succeeded"]), ("partial", 1))
+
+    def test_redirects_never_mark_complete_maintenance_despite_matching_probe_results(self):
+        ip = reply(IP6)
+        hk = reply(status=302, Location="https://www.google.com.hk/search")
+        google = reply('{"userLocationCountryCode":"US"}')
+        yt = reply('{"INNERTUBE_CONTEXT_GL":"US"}')
+        with (patch.object(worker, "pick_kind", return_value="search"),
+              patch.object(worker, "load_keywords", return_value=(["sample"], "seed")),
+              patch.object(worker, "decide_maintain", return_value="full")):
+            self.cli([ip, hk, ip, google, yt, yt, ip], "--ipv6", *CITY)
+        record, = worker.history.read_json(self.state / "maintain_state.json").values()
+        self.assertEqual(set(record), {"attempt_light", "attempt_full"})
 
     def test_only_first_connection_failures_allow_rotation(self):
         for error in (TimeoutError(PRIVATE), ConnectionRefusedError(PRIVATE),

@@ -40,6 +40,36 @@ class UpdateResumeTest(unittest.TestCase):
                                          "--share-coordinates"], original=False, boot="a" * 64, until=stamp(600))
         self.slot = f"下次启动 IPv6 {stamp(90)}，本次额外等待 92 秒"
 
+    def test_legacy_deadline_is_timezone_aware_and_never_starts_a_new_period(self):
+        date = (datetime.now(timezone.utc) + timedelta(days=8)).date().isoformat()
+        for suffix in ("T06:55:30Z", "T06:55:30+00:00", "T14:55:30+08:00"):
+            end, days = resume.explicit_deadline(date + suffix)
+            self.assertEqual(end, date + "T06:55:30+00:00")
+            self.assertIn(int(days), (8, 9))
+        for bad in (date, date + "T12:00:00", date + "T12:00:00+00:60",
+                    "2000-01-01T00:00:00Z", "持续运行", date + "T12:00:00+24:00"):
+            with self.assertRaises(ValueError):
+                resume.explicit_deadline(bad)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux private files")
+    def test_archived_job_is_separate_from_boot_and_cannot_override_expiry(self):
+        last = self.home / resume.LAST
+        data = dict(self.plan, manual=True, slot=self.slot)
+        vps.history.save_json(last, data)
+        self.assertEqual(resume.last(self.home), data)
+        with patch.object(resume, "enabled", return_value=True), patch.object(resume, "boot", return_value="b"*64):
+            self.assertIsNone(resume.candidate(self.home))
+        self.halted.touch()
+        with patch.object(resume, "installation", return_value="user"), patch.object(vps, "launch") as launch, \
+                patch.object(vps, "pending_job", return_value=False):
+            with self.assertRaises(SystemExit):
+                vps.manual_resume(["--until", stamp(7000), "--dual-stack"], 42, 12)
+            vps.history.save_json(last, dict(data, until=stamp(-2)))
+            with self.assertRaises(SystemExit):
+                vps.manual_resume([], 42, 12)
+            self.assertFalse(last.exists())
+            launch.assert_not_called()
+
     def test_waiting_last_round_and_unknown_formats(self):
         self.assertEqual(resume.update_slot(self.slot, self.plan["until"], True, 180)[0], "6")
         self.assertEqual(resume.update_slot("已完成最后一轮，等待计划结束",

@@ -96,6 +96,8 @@ class _Window:
             totals["failed"] += 1
             return
         totals["samples"] += 1
+        if row.get("session") == "redirect_only":
+            totals["redirect_only"] += 1
         if history.consistent(row, target):
             totals["matched"] += 1
         elif verdict in ("PARTIAL", "CONFLICT", "BLOCKED"):
@@ -141,6 +143,8 @@ class _Window:
                   ("mismatch", "未达标"), ("unknown", "未知"), ("failed", "失败未探测"))
         detail = "".join(f"  {text} {r[key]}" for key, text in states if r[key])
         print("  " + label, _ratio(r["matched"], r["samples"]) + detail)
+        if r["redirect_only"]:
+            print(f"  其中仅普通 302 仍继续探测 {r['redirect_only']} 轮")
         trend = "—"
         if self.google_first:
             trend = self.google_first[1]

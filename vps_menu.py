@@ -21,6 +21,7 @@ Google IP 地区检查
  15  查看词库状态（离线）                 16  查看运行质量（离线）
  17  开机自启（默认开启，查看或修改）
  18  检查更新（联网）                     19  一键更新并继续运行
+ 20  手动恢复上次任务（保留原截止时间）
   0  退出菜单（后台继续运行）
 
 选项 10 和 13 会查询 ipify 和 ipwho.is。仅检查本机可用 gip identity --offline。
@@ -166,6 +167,7 @@ def _check_args(base: Path, background: bool, *, dual_stack: bool = False) -> li
         print("每轮只用一条线路，先 IPv4 后 IPv6，轮流检查，不启动浏览器。")
         print("本轮首次连接不通就跳过，下一轮按原计划检查另一条线路。")
         print("两条线路接连不通，或任意一条访问受限，整个任务都会停止。")
+        print("已识别的普通 302 仍会核对地区。连续 3 轮只有这类跳转且地区未达标或待确认，暂缓该线路一次。")
     elif background:
         print("后台使用系统默认出口，仅用轻量 HTTP，不启动浏览器。单次浏览器探测请选菜单 2。")
     target = _target(base)
@@ -202,7 +204,7 @@ def _check_args(base: Path, background: bool, *, dual_stack: bool = False) -> li
     if background or mode != 1:
         print("自动搜索可能触发验证码或限流，也可能影响同一出口的其他用户。")
         if background:
-            print("一键安装版在任务期间将运行参数（含手动坐标）存入本机私有文件。自启开关见 17。")
+            print("一键安装版将运行参数（含手动坐标）存入本机私有文件。停止后可在 20 恢复或清除。自启开关见 17。")
             print("1 运行，普通 HTTP 地图请求不发送坐标（推荐）")
             print("2 运行，同意普通 HTTP 地图请求向 Google 发送坐标。请勿使用家庭住址。")
             choice = input(f"{region} {action}，确认有权运行请选择 1 或 2，其他键取消 > ").strip()
@@ -260,6 +262,17 @@ def menu(base: Path) -> None:
                 if input("1 更新   其他键取消 > ").strip() != "1":
                     continue
                 args = ["update"]
+            elif choice == "20":
+                if subprocess.run([*command, "status"], check=False).returncode:
+                    continue
+                print("请先核实停止原因。恢复沿用原配置及已有坐标授权，停机时间不顺延。")
+                selection = input("1 手动恢复   2 清除手动恢复记录并保留历史   其他键返回 > ").strip()
+                if selection == "1":
+                    args = ["resume"]
+                elif selection == "2" and input("确认清除恢复记录请输入 2 > ").strip() == "2":
+                    args = ["resume", "--forget"]
+                else:
+                    continue
             elif choice in _COMMANDS:
                 args = _COMMANDS[choice]
             else:

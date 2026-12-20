@@ -63,6 +63,9 @@ gip keywords [US]                       查看最近或指定国家的词库状�
 gip quality                             分线路查看请求完成率和地区核对结果（离线）
 gip probe --expect-country US           按出口定位，与固定期望美国对照
 gip start --dual-stack                  双栈轻量后台，IPv4、IPv6 按轮次交替
+gip resume                              手动恢复上次停止的任务，保留原截止时间
+gip resume --forget                     清除上次任务的手动恢复配置，保留历史
+gip resume --until 时间 --dual-stack …    旧版保护停止且无恢复记录时，按原时间和参数重建
 bash vps.sh setup                       首次安装专用副本，卸载时核对并清除未改源码
 bash vps.sh install                     安装轻量 HTTP 环境，兼容 --light，保留已装的浏览器
 gip install --browser                   安装或修复独立 Chromium，验证沙箱，随后关闭
@@ -510,7 +513,13 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
             publish(label + "本轮执行中")
         started = time.monotonic()
         room = available_mib() if dual else None
-        if dual and (room is None or room < RESERVE_MIB):
+        if dual and history.cooldown_due(history.read_health(STATE).get("dual", {}).get(family, {})):
+            history.health(STATE, "跳转暂缓", reason="连续多轮仅普通跳转，本次暂缓，下次轮到该线路再检查",
+                           family=family)
+            if on_start:
+                on_start()
+            family = "6" if family == "4" else "4"
+        elif dual and (room is None or room < RESERVE_MIB):
             reason = "无法估算可用内存" if room is None else f"可用内存约 {room} MiB，低于 {RESERVE_MIB} MiB"
             history.health(STATE, "资源等待", reason=reason, family=family)
             if on_start:
@@ -552,7 +561,7 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
         _wait_for_slot(wake_at)
 
 
-def write_plan(text, *, restart=False):
+def write_plan(text, *, restart=False, manual=False):
     # Even a forced exit before publication must leave only managed scratch files.
     from contextlib import ExitStack
 
@@ -572,15 +581,16 @@ def write_plan(text, *, restart=False):
         cleanup.callback(Path(name).unlink, missing_ok=True)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(text)
-            if restart:
+            if restart or manual:
                 stream.flush()
                 os.fsync(stream.fileno())
-        os.replace(name, resume.PLAN if restart else PLAN.name, dst_dir_fd=home)
-        if restart:
+        destination = resume.LAST if manual else resume.PLAN if restart else PLAN.name
+        os.replace(name, destination, dst_dir_fd=home)
+        if restart or manual:
             os.fsync(home)
 
 
-def launch(args, active, control, original=False, *, resume_until=None, handoff=None):
+def launch(args, active, control, original=False, *, resume_until=None, handoff=None, manual=False):
     if resume_until is None:
         days, options, interval, jitter = schedule(args, original)
     else:
@@ -611,7 +621,7 @@ def launch(args, active, control, original=False, *, resume_until=None, handoff=
     description = f"基础间隔 {interval} 分钟，{mode}"
     if os.fstat(active).st_size and not pending_job(active):
         raise SystemExit("运行锁内容异常，请核对安装目录。")
-    if handoff and resume.interrupted(HOME):
+    if handoff and not manual and resume.interrupted(HOME):
         return False
     resume.forget(HOME)
     try:
@@ -625,7 +635,7 @@ def launch(args, active, control, original=False, *, resume_until=None, handoff=
         raise OSError("写入任务标记失败")
     os.fsync(active)
     identity_state.clear(STATE)
-    if not original and not handoff:
+    if not original and not handoff and not manual:
         history.begin_job(STATE, dual)
     STOP.unlink(missing_ok=True)
     HALTED.unlink(missing_ok=True)
@@ -666,6 +676,7 @@ def launch(args, active, control, original=False, *, resume_until=None, handoff=
                             if handoff:
                                 raise
                             result = b"2"
+                    resume.forget_last(HOME)
                     os.write(writer, result)
                     os.close(writer)
 
@@ -674,6 +685,8 @@ def launch(args, active, control, original=False, *, resume_until=None, handoff=
                               jitter_seconds=jitter, on_start=notify_start, handoff=handoff,
                               publish=lambda state: write_plan(f"{description}。{state}"))
                 finally:
+                    if HALTED.exists():
+                        remember_manual()
                     clear_job(active)
             except BaseException as error:
                 # Never persist arbitrary exception text, command arguments or a stack trace.
@@ -764,6 +777,69 @@ def _read_schedule(path):
                 or info.st_size > 1024):
             raise SystemExit("任务时间记录异常。")
         return stream.read(1025).decode("utf-8")
+
+
+def remember_manual():
+    """Copy only a verified managed plan, never the authorization to run on boot."""
+    plan = history.read_json(HOME / resume.PLAN, private=True, limit=resume.LIMIT)
+    if not resume.valid_plan(plan) or HOME.stat().st_mode & 0o077:
+        return
+    try:
+        remaining = resume.remaining(plan["until"])
+        if remaining is not None and remaining <= 0:
+            return
+        plan["manual"] = True
+        if PLAN.is_file():
+            text = _read_schedule(PLAN).partition("。")[2]
+            if text.startswith(("下次启动 ", "已完成最后一轮")):
+                plan["slot"] = text
+        write_plan(json.dumps(plan, ensure_ascii=True), manual=True)
+    except (OSError, ValueError, OverflowError, SystemExit):
+        # Low disk space must never prevent a stop or leave boot permission behind.
+        print("无法保存手动恢复记录，仍会停止任务。", file=sys.stderr, flush=True)
+
+
+def manual_resume(args, active, control):
+    if args == ["--forget"]:
+        resume.forget_last(HOME)
+        print("已清除手动恢复记录，历史保留。")
+        return
+    if not resume.installation(HOME):
+        raise SystemExit("手动恢复需要一键安装版。")
+    if pending_job(active):
+        raise SystemExit("仍有待核对的开机或中断任务，请先查看 gip status。")
+    try:
+        plan = resume.last(HOME)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    if args:
+        if plan or not HALTED.is_file():
+            raise SystemExit("仅旧版保护停止且没有恢复记录时可补填原计划。已有记录请直接运行 gip resume。")
+        if len(args) < 3 or args[0] != "--until" or "--dual-stack" not in args[2:]:
+            raise SystemExit("用法：gip resume --until 原截止时间 --dual-stack [原启动参数，不含天数]")
+        try:
+            end, days = resume.explicit_deadline(args[1])
+        except (ValueError, OverflowError):
+            raise SystemExit("请提供尚未到期、带时区的原截止时间，如 YYYY-MM-DDTHH:MM:SS+00:00。") from None
+        plan = dict(version=1, args=[days, *args[2:]], original=False, until=end, boot=resume.boot())
+    elif not plan:
+        raise SystemExit("没有可恢复的任务。旧版保护停止已删除原参数和截止时间，请用 gip resume --until 补填原计划。")
+    spec, _ = _update_settings(plan)
+    handoff = None
+    if "slot" in plan:
+        try:
+            slot = resume.update_slot(plan["slot"], plan["until"], "--dual-stack" in spec.options,
+                                      spec.jitter_seconds)
+        except (ValueError, OverflowError):
+            slot = None
+        if not slot:
+            raise SystemExit("无法核实上次任务的下一轮安排，保持停止。")
+        handoff = (plan["slot"], *slot)
+    runtime_environment(browser="--browser" in spec.options)
+    check_env()
+    if not launch(plan["args"], active, control, plan["original"], resume_until=plan["until"],
+                  handoff=handoff, manual=not args):
+        raise SystemExit("原计划已到期，保持停止。")
 
 
 def update_pause(base, *, save=None):
@@ -914,7 +990,7 @@ def dispatch(action, args, control, original=False):
     os.environ["REANCHOR_HOME"] = str(state)
     os.environ.pop("GIP_DUAL_FAMILY", None)
     for path in (STATE, state, HOME / "venv", HOME / "worker.log", STOP, UNTIL, HALTED, PLAN,
-                 HOME / resume.PLAN, HOME / resume.OFF,
+                 HOME / resume.PLAN, HOME / resume.LAST, HOME / resume.OFF,
                  BROWSER_READY, HOME / ".ready", state / "reanchor.log", state / "probe_history.jsonl"):
         if path.is_symlink():
             raise SystemExit("拒绝访问链接文件 " + path.name)
@@ -940,6 +1016,8 @@ def dispatch(action, args, control, original=False):
     with active_file() as file:
         active = file.fileno()
         if action in ("stop", "uninstall"):
+            if action == "stop" and pending_job(active):
+                remember_manual()
             stop(active)
             if action == "uninstall":
                 resume.unregister(HOME)
@@ -947,6 +1025,8 @@ def dispatch(action, args, control, original=False):
             else:
                 clear_job(active)
                 print("已停止，数据保留。")
+                if (HOME / resume.LAST).is_file():
+                    print("可用 gip resume 手动恢复，原截止时间不变。")
             return
         idle = lock(active)
         if action == "_resume":
@@ -977,6 +1057,17 @@ def dispatch(action, args, control, original=False):
                     print("后台未运行。上次任务异常中断（可能是系统重启），请核对后手动启动。")
                 else:
                     print("已安装，后台未运行。" if ready else "安装未完成。")
+                try:
+                    last = resume.last(HOME)
+                except ValueError as exc:
+                    print(str(exc))
+                else:
+                    if last:
+                        mode = "双栈 HTTP" if "--dual-stack" in last["args"] else "上游原版" if last["original"] else "增强版"
+                        sharing = "，含坐标授权" if any(k in last["args"] for k in ("--share-coordinates", "--allow-location")) else ""
+                        print(f"可手动恢复 {mode}{sharing}，原计划 {last['until']}。核实后运行 gip resume 或选择菜单 20。")
+                    elif HALTED.exists():
+                        print("无手动恢复记录。旧版双栈计划可用 gip resume --until 补填原截止时间和参数。")
             else:
                 end = UNTIL.read_text(encoding="utf-8") if UNTIL.is_file() else ""
                 if STOP.exists():
@@ -993,6 +1084,8 @@ def dispatch(action, args, control, original=False):
             return
         if not idle and (action != "identity" or browser):
             raise SystemExit("已有后台任务，请先运行 gip stop 或在菜单选 7 停止。")
+        if action == "resume":
+            return manual_resume(args, active, control)
         if action != "install" and browser and not BROWSER_READY.is_file():
             print("独立 Chromium 未就绪。请先选菜单 8 或运行 gip install --browser。", file=sys.stderr)
             raise SystemExit(4 if action == "identity" else 1)
@@ -1030,10 +1123,10 @@ def main(argv):
         except (ValueError, RecursionError):
             raise SystemExit("无法读取任务参数") from None
         if (not isinstance(argv, list) or not argv or not all(isinstance(a, str) and "\0" not in a for a in argv)
-                or argv[0] not in ("start", "probe", "run", "upstream")
+                or argv[0] not in ("start", "resume", "probe", "run", "upstream")
                 or (argv[0] == "upstream" and argv[1:2] not in (["run"], ["start"], ["probe"]))):
             raise SystemExit("无效任务参数")
-    elif argv and sensitive(argv) and argv[0] in ("start", "probe", "run", "upstream"):
+    elif argv and sensitive(argv) and argv[0] in ("start", "resume", "probe", "run", "upstream"):
         # Replace the original argv before forking the long-lived supervisor.
         with private_pipe(argv) as stream:
             os.dup2(stream.fileno(), 0, inheritable=True)
@@ -1064,7 +1157,7 @@ def main(argv):
     elif action == "autostart":
         if args not in ([], ["on"], ["off"]):
             raise SystemExit("用法：gip autostart [on|off]")
-    elif action not in ("start", "regions", "probe", "exits", "fingerprint", "run"):
+    elif action not in ("start", "resume", "regions", "probe", "exits", "fingerprint", "run"):
         if args or action not in ("stop", "uninstall", "browser-uninstall", "status", "_resume", "logs", "history",
                                   "report", "quality", "check-update", "update"):
             raise SystemExit(HELP)

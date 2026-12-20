@@ -8,6 +8,8 @@ curl -fsSL https://raw.githubusercontent.com/ones20250/google_ip/main/update.sh 
 
 此后直接用 `gip check-update` 查看版本，用 `gip update` 更新，或选择菜单 `18`、`19`。升级后输入 `gip status` 确认结果。在原任务等候 IPv6 时更新，仍会按原时间检查 IPv6。保留原截止时间、配置、历史、已安装的浏览器和开机自启开关。手动停止、保护停止和到期任务不重启。
 
+如果升级前已经保护停止，请先查看 `gip status` 和 `gip logs`。已有手动记录时可用 `gip resume` 继续。旧版停止时已清除授权和时间，只能按原配置[补填双栈计划和截止时间](README.md#如何恢复上次停止的任务)。请勿直接重新启动相同天数，否则会重算截止时间。
+
 更新器仅支持本仓库的一键安装。通过 Git 检查 main 并锁定提交，下载的应用代码以安装用户或专属账号运行。root 安装沿用已有管理命令、账号和安装目录，初装记录里的 revision 保持原值。当前版本以 `gip check-update` 为准。需要锁定目标时，在上面一行的 `bash` 后追加 `-s -- --revision 完整的40位小写提交编号`，只允许向后续兼容版本升级。
 
 ## 更新未完成时

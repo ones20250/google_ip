@@ -16,6 +16,30 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
 
 
 class RedirectTest(unittest.TestCase):
+    def test_only_recognized_302_responses_qualify_for_independent_probes(self):
+        src = "https://www.google.com/search"
+        hk = "https://www.google.com.hk/search?q=hidden"
+        def known(dst, *, status=302, blocked=False):
+            return bool(gip_http.event("search", src, status, {"Location": dst}, blocked).get("ordinary_302"))
+
+        self.assertTrue(known(hk))
+        self.assertFalse(known(hk, blocked=True))
+        self.assertFalse(known(hk, status=307))
+        for dst in (None, "http://www.google.com.hk/", "//www.google.com.hk/login", "//www.google.com.hk/sorry/",
+                    "//www.google.com.hk:9999/", "//www.google.com.hk.example/", "//www.google.com.hk/%73orry",
+                    "//www.google.com.hk/consent", "//accounts.google.com/", "https://[bad", "//consent.google.com/"):
+            with self.subTest(dst=dst):
+                self.assertFalse(known(dst))
+        src = "https://news.google.com/home?hl=en&gl=US"
+        edition = "/home?hl=en&gl=US&ceid=US:en"
+        for url, dst in ((src, edition), (src + "&ceid=US:en", edition), (src, "/home?ceid=US:en")):
+            item = gip_http.event("news", url, 302, {"Location": dst}, False)
+            self.assertTrue(item["ordinary_302"])
+        for dst in ("/home?ceid=HK:en", "/home?ceid=US:fr", "/home?gl=HK&ceid=US:en",
+                    "/home?ceid=US:en&token=hidden", "/home?ceid=US:en&ceid=US:en", "/login?ceid=US:en"):
+            with self.subTest(dst=dst):
+                self.assertNotIn("ordinary_302", gip_http.event("news", src, 302, {"Location": dst}, False))
+
     def test_news_verification_is_bounded_to_the_requested_edition(self):
         src = "https://news.google.com/home?hl=en&gl=US"
         expected = "https://news.google.com/home?hl=en-US&gl=US&ceid=US:en"

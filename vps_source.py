@@ -20,7 +20,7 @@ ORIGINS = {
 _RUNTIME_DIRS = {"state", "upstream", "venv", "tmp", "profile", "native", "browsers"}
 _RECORDS = {".owner", "checkout.json", "launcher.json", ".uninstalling"}
 _RUNTIME_FILES = _RECORDS | {"active.lock", ".browser-ready", ".ready", "stop", "until",
-                             "resume.json", "autostart.off",
+                             "resume.json", "last-plan.json", "autostart.off",
                              "halted", "schedule.txt", "worker.log", "worker.log.1"}
 _UNINSTALLING = b"google-ip-removal-v1\n"
 

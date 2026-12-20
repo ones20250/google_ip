@@ -10,6 +10,7 @@ import gip_history
 
 
 PLAN = "resume.json"
+LAST = "last-plan.json"  # only an explicit manual command may consume this file
 OFF = "autostart.off"
 LIMIT = 16384
 
@@ -103,6 +104,48 @@ def forget(home):
     except FileNotFoundError:
         return
     sync(home)
+
+
+def forget_last(home):
+    path = home / LAST
+    if os.path.lexists(path):
+        path.unlink()
+        sync(home)
+
+
+def last(home):
+    """Return only a private, unexpired manual plan. Never grant boot permission."""
+    if not os.path.lexists(home / LAST):
+        return None
+    data = gip_history.read_json(home / LAST, private=True, limit=LIMIT + 1024)
+    if (not valid_plan(data) or data.get("manual") is not True or home.stat().st_mode & 0o077
+            or (data["until"] != "持续运行" and not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}\+00:00", data["until"]))
+            or not isinstance(data.get("slot", ""), str)):
+        raise ValueError("上次任务配置不完整或权限异常")
+    try:
+        seconds = remaining(data["until"])
+    except (ValueError, OverflowError):
+        raise ValueError("原截止时间异常") from None
+    if seconds is not None and seconds <= 0:
+        forget_last(home)
+        raise ValueError("原计划已到期，已清除恢复记录")
+    return data
+
+
+def explicit_deadline(value):
+    """An old stopped release discarded its settings. Never guess an absolute end."""
+    if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)", value):
+        raise ValueError
+    if value[-1] != "Z" and (int(value[-5:-3]) >= 24 or int(value[-2:]) >= 60):
+        raise ValueError
+    when = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+    left = when - datetime.now(timezone.utc)
+    if left.total_seconds() <= 0:
+        raise ValueError
+    # The existing v1 format expects a positive day count for any timed job.
+    # launch always uses the exact, separately supplied deadline.
+    return when.isoformat(timespec="seconds"), str(left.days + 1)
 
 
 def prepare(home, args, original, end):

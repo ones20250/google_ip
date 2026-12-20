@@ -47,6 +47,18 @@ class WindowTest(unittest.TestCase):
     def write(self, *args, **kwargs):
         history.append_record(self.state, self.row(*args, **kwargs))
 
+    def test_redirect_only_is_a_probed_round_without_fabricating_success(self):
+        summary = dict(attempted=0, succeeded=0, final_succeeded=0, planned=8, kinds={}, outcomes={}, events=[])
+        for i in range(8):
+            kind = "news" if i in (2, 5) else "search"
+            gip_http.count_action(summary, dict(kind=kind, http=302, result="redirect",
+                                                ordinary_302=True, redirect=HK if kind == "search" else CEID))
+        self.write(2, family="6", session="redirect_only", requests=summary)
+        text = self.show()
+        for part in ("三路符合 US 0/1", "仅普通 302 仍继续探测 1 轮", "跳香港 6/6", "新增 ceid 2/2",
+                     "最终确认 2xx 0/6", "最终确认 2xx 0/2"):
+            self.assertEqual(text.count(part), 2)
+
     def test_music_failures_separate_unknown_and_unsupported(self):
         for i, source in enumerate(("unsupported", "error", "unknown", ["private"])):
             self.write(i, signals={"yt_music": {"source": source}})

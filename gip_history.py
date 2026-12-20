@@ -15,6 +15,7 @@ FAILURES = "dual_failures.jsonl"
 HEALTH = "health.json"
 HISTORY_LIMIT = 8 * 1024 * 1024
 LOG_LIMIT = 2 * 1024 * 1024
+REDIRECT_LIMIT = 3
 
 
 def now():
@@ -130,15 +131,16 @@ def read_health(state):
         return {}
     for row in routes.values():
         if not isinstance(row, dict) or set(row) - {
-                "phase", "reason", "verdict", "attempt", "evidence", "failures", "partials"}:
+                "phase", "reason", "verdict", "attempt", "evidence", "failures", "partials", "redirects_only"}:
             return {}
         if row.get("phase") not in ("开始", "完成", "部分完成", "降频跳过", "资源等待", "失败",
-                                    "已停止", "线路未通", "未取得结果"):
+                                    "已停止", "线路未通", "未取得结果", "跳转暂缓"):
             return {}
-        if any(type(row.get(k, 0)) is not int or row.get(k, 0) < 0 for k in ("failures", "partials")):
+        counters = ("failures", "partials", "redirects_only")
+        if any(type(row.get(k, 0)) is not int or row.get(k, 0) < 0 for k in counters):
             return {}
         if any(not isinstance(v, str) or not v.isprintable() or len(v) > 100
-               for k, v in row.items() if k not in ("failures", "partials")):
+               for k, v in row.items() if k not in counters):
             return {}
         for key in ("attempt", "evidence"):
             if key in row:
@@ -158,7 +160,7 @@ def begin_job(state, dual):
         path.unlink(missing_ok=True)
 
 
-def health(state, phase, *, reason="", verdict="", evidence=False, family=None):
+def health(state, phase, *, reason="", verdict="", evidence=False, family=None, redirect_only=False):
     path = state / HEALTH
     data = read_health(state)
     if family is None and os.environ.get("REANCHOR_MANAGED") == "1":
@@ -182,14 +184,24 @@ def health(state, phase, *, reason="", verdict="", evidence=False, family=None):
     if phase == "部分完成":
         count = old.get("partials")
         old["partials"] = (count if type(count) is int else 0) + 1
-    elif phase not in ("开始", "资源等待"):
+    elif phase not in ("开始", "资源等待", "跳转暂缓"):
         old.pop("partials", None)
+    if dual and redirect_only and phase == "部分完成" and verdict not in ("OK", "ALIGNED"):
+        old["redirects_only"] = old.get("redirects_only", 0) + 1
+    elif phase not in ("开始", "资源等待", "跳转暂缓"):
+        old.pop("redirects_only", None)
     old.update(phase=phase, reason=reason, verdict=verdict)
     if dual:
         routes[family] = old
         save_json(path, {"dual": routes})
     else:
         save_json(path, old)
+
+
+def cooldown_due(row):
+    # A skipped slot consumes the pause. The next real observation re-evaluates it.
+    count = row.get("redirects_only", 0)
+    return row.get("phase") == "部分完成" and type(count) is int and count >= REDIRECT_LIMIT
 
 
 def end_turn(state, family, code):
@@ -238,6 +250,9 @@ def _show_one(label, info, idle):
     partials = info.get("partials")
     print("最近取得地区读数", _text(info.get("evidence")), "整轮连续失败", count if type(count) is int else "-",
           f"连续部分完成 {partials}" if type(partials) is int else "")
+    if type(info.get("redirects_only")) is int and info["redirects_only"] > 0:
+        print(f"  连续仅普通跳转且地区未达标或待确认 {info['redirects_only']} 轮",
+              "下次轮到该线路时暂缓一次" if cooldown_due(info) else "")
 
 
 MAX_GAP = timedelta(hours=12)
@@ -362,6 +377,7 @@ def _show_signals(row):
 
 def _show_requests(row):
     labels = {"done": "已完成", "partial": "部分完成", "blocked": "受限停止",
+              "redirect_only": "仅普通 302，已继续核对地区",
               "failed": "失败", "no_keywords": "无可用词库", "probe": "仅探测"}
     session = row.get("session")
     summary = row.get("requests")

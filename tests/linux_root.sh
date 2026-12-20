@@ -239,16 +239,17 @@ bash /tmp/update.sh --revision "$REV" | grep -F '已是指定版本'
 check_waiting_job_and_remove
 echo "Verified one-command root update from 3e1c217 with active dual job, identical deadline, next IPv6 slot, both history segments, repair and cleanup."
 
-# Exercise the installed CLI on the last release before publishing the candidate.
+# Exercise the installed CLI on released versions before publishing the candidate.
 # The dedicated account has a fixed PATH. In this disposable container only,
 # substitute the one main lookup. All Git fetches and revision checks stay real.
-installed=af93fb97bf69659fb2b912a1355b027bd5ef1e00
-curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$installed/install.sh" > /tmp/cli-install
-echo "c4b99b0309e9deeb4152c2c1e908dc16e4742c674ab2862874e7310565a7fead  /tmp/cli-install" | sha256sum -c -
-bash /tmp/cli-install --no-menu --revision "$installed"
-test "$(worker git --no-optional-locks -C "$src" rev-parse HEAD)" = "$installed"
-start_waiting_job
-(
+install_cli_release() {
+    installed=$1
+    curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$installed/install.sh" > /tmp/cli-install
+    echo "c4b99b0309e9deeb4152c2c1e908dc16e4742c674ab2862874e7310565a7fead  /tmp/cli-install" | sha256sum -c -
+    bash /tmp/cli-install --no-menu --revision "$installed"
+    test "$(worker git --no-optional-locks -C "$src" rev-parse HEAD)" = "$installed"
+}
+update_to_candidate() (
     test -f /.dockerenv
     [[ $REV =~ ^[0-9a-f]{40}$ && "$REV" != "$installed" ]]
     test ! -e /usr/bin/gip-test-real-git
@@ -270,10 +271,96 @@ GIT
     gip update
     gip update | grep -F '已是最新版本'
 )
+install_cli_release af93fb97bf69659fb2b912a1355b027bd5ef1e00
+start_waiting_job
+update_to_candidate
 check_waiting_job_and_remove
+echo "Verified gip update from af93fb9 with live dual schedule, original deadline, next IPv6 slot, history, repeat update and clean uninstall."
+
+# Reproduce a legacy protection stop. Capture the end as an operator could
+# from the original start output. The old supervisor deletes its own copy.
+install_cli_release 8b4bf63364f8a363eff1c77ffd107ee61dcd682f
+service_uid=$(id -u "$account")
+seed_history
+dual_args=(--dual-stack --expect-country US --share-coordinates)
+cat > /root/offline-resume-worker <<'PY'
+import os, sys
+from pathlib import Path
+state = Path(os.environ["REANCHOR_HOME"])
+family = os.environ["GIP_DUAL_FAMILY"]
+assert "--ipv" + family in sys.argv and "--share-coordinates" in sys.argv
+assert sys.argv[sys.argv.index("--expect-country") + 1] == "US"
+with (state / "resume-calls").open("a") as stream:
+    print(family, file=stream)
+raise SystemExit(0 if (state / "allow-success").exists() else 3)
+PY
+substitute_resume_worker() {
+    worker cat "$src/reanchor.py" > /root/release-worker
+    worker bash -c 'cat > "$1"' _ "$src/reanchor.py" < /root/offline-resume-worker
+}
+restore_resume_worker() {
+    worker bash -c 'cat > "$1"' _ "$src/reanchor.py" < /root/release-worker
+}
+await_protected_stop() {
+    for _ in {1..100}; do
+        if test -s "$runtime/halted" && test ! -e "$runtime/resume.json" && test ! -e "$runtime/until"; then
+            break
+        fi
+        sleep .1
+    done
+    gip status | grep -F '已保护停止'
+    test ! -e "$runtime/resume.json"
+    test ! -e "$runtime/until"
+}
+check_manual_only() {
+    test "$(worker stat -c %U:%a "$runtime/last-plan.json")" = "$account:600"
+    test ! -e "$runtime/resume.json"
+    gip _resume
+    gip status > /root/idle-after-timer
+    if grep -F '后台运行中' /root/idle-after-timer; then echo 'Auto-started a stopped job'; exit 1; fi
+    test ! -e "$runtime/resume.json"
+}
+substitute_resume_worker
+gip start 14 "${dual_args[@]}" | tee /root/legacy-start
+deadline=$(grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}\+00:00' /root/legacy-start)
+test -n "$deadline"
+await_protected_stop
+test ! -e "$runtime/last-plan.json"
+restore_resume_worker
+update_to_candidate
+test "$(worker git --no-optional-locks -C "$src" rev-parse HEAD)" = "$REV"
+gip status | grep -F '已保护停止'
+substitute_resume_worker
+if gip resume; then echo 'Invented a lost legacy plan'; exit 1; fi
+if gip resume --until 2000-01-01T00:00:00+00:00 "${dual_args[@]}"; then echo 'Resumed an expired plan'; exit 1; fi
+test "$(worker cat "$state/resume-calls")" = 4
+gip resume --until "$deadline" "${dual_args[@]}"
+await_protected_stop
+check_manual_only
+worker touch "$state/allow-success"
+gip resume
+for _ in {1..100}; do
+    worker grep -q '下次启动 IPv' "$runtime/schedule.txt" && break
+    sleep .1
+done
+worker grep -F '下次启动 IPv' "$runtime/schedule.txt"
+test "$(worker cat "$runtime/until")" = "$deadline"
+test "$(worker wc -l < "$state/resume-calls")" = 3
+worker cat "$runtime/schedule.txt" > /root/saved-slot
+gip stop
+check_manual_only
+gip resume
+gip status | grep -F '后台运行中'
+worker cmp "$runtime/schedule.txt" - < /root/saved-slot
+test "$(worker cat "$runtime/until")" = "$deadline"
+test "$(worker wc -l < "$state/resume-calls")" = 3
+gip stop
+restore_resume_worker
+gip uninstall
+check_clean
+echo "Verified gip update from 8b4bf63 after protection stop, explicit UTC recovery, manual resume, retained slot, no automatic restart and clean uninstall."
 unlink /usr/bin/systemctl
 rmdir /run/systemd/system
-echo "Verified gip update from af93fb9 with live dual schedule, original deadline, next IPv6 slot, history, repeat update and clean uninstall."
 
 install_app
 test ! -e "$src/.google-ip-vps/.browser-ready"
