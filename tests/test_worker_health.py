@@ -83,6 +83,23 @@ class WorkerHealthTest(unittest.TestCase):
         self.assertEqual(actual, [("US", "US", "CN_LOCKED"), ("CN", "US", "CN_LOCKED"),
                                   ("CN", None, "ALIGNED")])
 
+    def test_first_sample_after_unterminated_history_tail_is_preserved(self):
+        self.request.side_effect = pages("US")
+        self.cli("probe", *CITY)
+        first = self.history.read_bytes().rstrip()
+        for tail, limit, expected in ((first, 8192, ["OK", "OK"]),
+                                      (b'{"ts":"\xe8', 8192, [None, "OK"]),
+                                      (b'{"ts":"\xe8', 1, [None, "OK"])):
+            with self.subTest(limit=limit, tail=tail[:10]), patch.object(worker.history, "HISTORY_LIMIT", limit):
+                self.history.write_bytes(tail)
+                self.request.side_effect = pages("US")
+                self.cli("probe", *CITY)
+                rotated = self.state / (worker.history.HISTORY + ".1")
+                self.assertEqual(rotated.exists(), len(tail) >= limit)
+                rows = list(worker.history.records(self.state))
+                self.assertEqual([row.get("verdict") for row, _ in rows], expected)
+                self.assertIsNotNone(rows[-1][1])
+
     def test_route_selection_is_preserved_across_family_pinning_and_legacy_history(self):
         self.request.side_effect = [location("CA"), *pages("US")] * 2
         self.cli("probe", "--expect-country", "US")

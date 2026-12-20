@@ -207,6 +207,18 @@ class SourceTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_uninstall_journal_write_failure_can_be_retried(self):
+        self.provision()
+        with patch.dict(os.environ, HOME=str(self.home)), \
+                patch.multiple(vps, BASE=self.project, HOME=self.state, OWNER=self.state / ".owner"), \
+                patch.object(os, "fsync", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            vps_source.uninstall(self.project, self.state, vps.clear_runtime)
+        self.assertFalse((self.state / ".uninstalling").exists())
+        self.assertTrue((self.state / "checkout.json").is_file())
+        result = self.call("uninstall")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.home.iterdir()), [])
+
     def test_unknown_runtime_item_preserves_everything_until_moved(self):
         self.provision()
         backup = self.state / "my-backup"

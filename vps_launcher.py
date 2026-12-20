@@ -1,5 +1,6 @@
 """Register the short command without modifying shell profiles or replacing user files."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,27 @@ import subprocess
 
 SYSTEM = Path("/usr/local/bin/gip")
 RECORD = "launcher.json"
+
+
+@contextmanager
+def create_exclusive(path):
+    """Roll back our incomplete file on write, sync or close failure."""
+    original = None
+    try:
+        with path.open("xb") as stream:
+            original = os.fstat(stream.fileno())
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        if original is not None:
+            try:
+                current = path.lstat()
+                if current.st_nlink == 1 and os.path.samestat(original, current):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+        raise
 
 
 def launcher(uid):
@@ -95,28 +117,34 @@ def install(base, runtime):
             continue
         if os.path.lexists(target):
             raise SystemExit(f"已存在 {target}，未覆盖。")
+        record = {"entry": key, "created": [], "directories": {}}
         if target == SYSTEM:
             print("当前 PATH 没有用户命令目录，将用 sudo 在 /usr/local/bin 注册专属 gip，卸载时也需要 sudo。", flush=True)
             system_command("add")
-            made = []
+            info = target.lstat()
         else:
-            made = []
-            for directory in (home / ".local", target.parent) if key == "local" else (target.parent,):
-                if directory.is_symlink():
-                    raise SystemExit(f"拒绝在符号链接目录中写入 {directory}")
-                if not directory.exists():
-                    directory.mkdir(mode=0o700)
-                    made.append(directory.name)
-                if not directory.is_dir() or directory.stat().st_uid != os.getuid():
-                    raise SystemExit("用户命令目录归属异常")
-            with target.open("xb") as stream:
-                stream.write(launcher(os.getuid()))
-                os.fchmod(stream.fileno(), 0o700)
-        info = target.lstat()
-        record = {"entry": key, "identity": [info.st_dev, info.st_ino], "created": made}
+            try:
+                for directory in (home / ".local", target.parent) if key == "local" else (target.parent,):
+                    if directory.is_symlink():
+                        raise SystemExit(f"拒绝在符号链接目录中写入 {directory}")
+                    if not directory.exists():
+                        directory.mkdir(mode=0o700)
+                        info = directory.lstat()
+                        record["created"].append(directory.name)
+                        record["directories"][directory.name] = [info.st_dev, info.st_ino]
+                    if not directory.is_dir() or directory.stat().st_uid != os.getuid():
+                        raise SystemExit("用户命令目录归属异常")
+                with create_exclusive(target) as stream:
+                    stream.write(launcher(os.getuid()))
+                    os.fchmod(stream.fileno(), 0o700)
+                    info = os.fstat(stream.fileno())
+            except BaseException:
+                _remove_dirs(home, record)
+                raise
+        record["identity"] = [info.st_dev, info.st_ino]
         try:
-            with marker.open("x", encoding="utf-8") as stream:
-                json.dump(record, stream)
+            with create_exclusive(marker) as stream:
+                stream.write(json.dumps(record).encode("utf-8"))
         except BaseException:
             _remove(home, record)
             raise
@@ -138,6 +166,27 @@ def _load(marker):
     raise SystemExit("短命令记录损坏，请检查 launcher.json。")
 
 
+def _remove_dirs(home, record):
+    target = choices(home)[record["entry"]]
+    if target == SYSTEM or (record["entry"] == "local" and (home / ".local").is_symlink()):
+        return
+    for path in (target.parent, home / ".local") if record["entry"] == "local" else (target.parent,):
+        if path.name not in record["created"]:
+            continue
+        try:
+            info = path.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                continue
+            # Older installations recorded only the names of created directories.
+            if "directories" in record:
+                ids = record["directories"]
+                if not isinstance(ids, dict) or ids.get(path.name) != [info.st_dev, info.st_ino]:
+                    continue
+            path.rmdir()  # Never remove a nonempty command directory.
+        except OSError:
+            pass
+
+
 def _remove(home, record):
     target = choices(home)[record["entry"]]
     if target != SYSTEM and (target.parent.is_symlink() or
@@ -153,13 +202,7 @@ def _remove(home, record):
             target.unlink()
         if os.path.lexists(target):
             raise SystemExit("无法删除短命令 gip，请检查权限。")
-    if target != SYSTEM:
-        for path in (target.parent, home / ".local") if record["entry"] == "local" else (target.parent,):
-            if path.name in record["created"]:
-                try:
-                    path.rmdir()  # Only remove directories we created, and only if still empty.
-                except OSError:
-                    pass
+    _remove_dirs(home, record)
     print("短命令已清除。")
 
 

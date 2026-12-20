@@ -73,6 +73,26 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(latest["start"], last)
         self.assertEqual(reanchor._ok_streak(self.region, self.args), (1, last, last))
 
+    def test_report_separates_regions_without_printing_legacy_coordinates(self):
+        for city in ("US-Los_Angeles", "US-New_York", "US-Los_Angeles"):
+            self.write(region=city, location_source="city")
+        self.write(region="CUSTOM-34.0522,-118.2437", location_source="manual", legacy=True)
+        self.write(region="CUSTOM-40.7128,-74.0060", location_source="manual", legacy=True)
+        self.write(region=None, location_source="manual", legacy=True)
+        groups, bad = history.summary(self.root)
+        self.assertEqual((len(groups), bad), (5, 0))
+        city = dict(code="US-Los_Angeles", gl="US")
+        group, = [g for g in groups.values() if g["last"]["region"] == city["code"]]
+        self.assertEqual((group["count"], group["start"], group["end"]),
+                         reanchor._ok_streak(city, self.args))
+        out = StringIO()
+        with redirect_stdout(out):
+            history.report(self.root)
+        self.assertIn("120 分钟", out.getvalue())
+        self.assertIn("地区编号 未记录", out.getvalue())
+        self.assertNotIn("34.0522", out.getvalue())
+        self.assertNotIn("40.7128", out.getvalue())
+
     def test_measured_72_hours_not_wall_clock_since_first_observation(self):
         now = datetime.now(timezone.utc)
         self.args.route, self.args.dry_run, self.args.actions = "default", False, 0

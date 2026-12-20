@@ -37,6 +37,7 @@ HALTED = HOME / "halted"
 BROWSER_READY = HOME / ".browser-ready"
 BROWSER_PACKAGES = ("playwright", "greenlet")
 PLAN = HOME / "schedule.txt"
+PENDING = b"1"
 DEFAULT_INTERVAL = 20
 DEFAULT_JITTER = 180
 
@@ -57,7 +58,7 @@ gip browser-uninstall                   单独清除浏览器，保留轻量功�
 bash vps.sh exits                       查看 IPv4、IPv6 和默认出口
 bash vps.sh regions                     查看地区列表
 bash vps.sh probe                       按 IP 出口定位并探测一次
-bash vps.sh start                       立即启动，持续运行至停止
+bash vps.sh start                       立即启动，重启系统后需手动再启动
 bash vps.sh start 7                     运行 7 天后自动停止
 bash vps.sh start --interval-minutes 30 --jitter-seconds 90
                                         每隔 30 分钟再随机延迟 0–90 秒
@@ -85,7 +86,8 @@ def managed(create=False):
         if not create:
             return False
         HOME.mkdir(mode=0o700)
-        OWNER.write_text(MARKER, encoding="ascii")
+        with vps_launcher.create_exclusive(OWNER) as stream:
+            stream.write(MARKER.encode("ascii"))
     if (not HOME.is_dir() or HOME.stat().st_uid != os.getuid()
             or OWNER.is_symlink() or not OWNER.is_file()
             or OWNER.read_text(encoding="ascii") != MARKER):
@@ -122,13 +124,34 @@ def runtime_environment(browser=False):
         vps_libs.configure(HOME)
 
 
-def active_file():
-    fd = os.open(HOME / "active.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+def active_file(*, create=True):
+    flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+    fd = os.open(HOME / "active.lock", flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
         os.close(fd)
         raise SystemExit("拒绝使用异常的运行锁文件")
-    return os.fdopen(fd, "r+b")
+    return os.fdopen(fd, "r+b" if create else "rb")
+
+
+def pending_job(active):
+    # Only inspect this marker while holding the lock. It never proves liveness.
+    return os.pread(active, len(PENDING) + 1, 0) == PENDING
+
+
+def clear_job(active, *, acknowledge=True):
+    """Drop only ephemeral job data, keeping history and protective stops."""
+    if not pending_job(active):
+        return
+    vps_source.reject_mounts(STATE)
+    if STATE.is_symlink():
+        raise SystemExit("运行目录不能是符号链接")
+    identity_state.clear(STATE)
+    for path in (PLAN, UNTIL, STOP):
+        path.unlink(missing_ok=True)
+    if acknowledge:
+        os.ftruncate(active, 0)
+        os.fsync(active)
 
 
 def clear_runtime(*, keep_metadata=False):
@@ -533,6 +556,11 @@ def launch(args, active, control, original=False):
     if dual:
         mode += "，IPv4 / IPv6 双栈轮流运行（仅轻量 HTTP）"
     description = f"基础间隔 {interval} 分钟，{mode}"
+    if os.fstat(active).st_size and not pending_job(active):
+        raise SystemExit("运行锁内容异常，请核对安装目录。")
+    if os.pwrite(active, PENDING, 0) != len(PENDING):
+        raise OSError("写入任务标记失败")
+    os.fsync(active)
     identity_state.clear(STATE)
     if not original:
         history.begin_job(STATE, dual)
@@ -561,8 +589,7 @@ def launch(args, active, control, original=False):
                               jitter_seconds=jitter, on_start=notify_start,
                               publish=lambda state: write_plan(f"{description}。{state}"))
                 finally:
-                    if not STATE.is_symlink():
-                        identity_state.clear(STATE)
+                    clear_job(active)
             except BaseException as error:
                 # Never persist arbitrary exception text, command arguments or a stack trace.
                 reason = ("后台文件或进程操作失败，请检查权限和剩余空间" if isinstance(error, OSError)
@@ -616,7 +643,8 @@ def dispatch(action, args, control, original=False):
             return
         raise SystemExit("请先运行 bash vps.sh install")
     if first:
-        (HOME / "checkout.json").write_text(json.dumps(checkout), encoding="utf-8")
+        with vps_launcher.create_exclusive(HOME / "checkout.json") as stream:
+            stream.write(json.dumps(checkout).encode("utf-8"))
     state = HOME / "upstream" if original else STATE
     os.environ["REANCHOR_HOME"] = str(state)
     os.environ.pop("GIP_DUAL_FAMILY", None)
@@ -626,10 +654,14 @@ def dispatch(action, args, control, original=False):
             raise SystemExit("拒绝访问链接文件 " + path.name)
     if action == "history":
         return tail(state / "probe_history.jsonl")
-    if action == "report":
-        return history.report(state)
-    if action == "quality":
-        return history.quality(state)
+    if action in ("report", "quality"):
+        try:
+            with active_file(create=False) as current:
+                idle = lock(current)
+        except FileNotFoundError:
+            idle = True
+        show = history.report if action == "report" else history.quality
+        return show(state, idle=idle)
     if action == "keywords":
         import gip_keywords
         from reanchor import COUNTRY_LANGUAGE, MAP_LOCAL_TERMS, load_regions
@@ -646,18 +678,24 @@ def dispatch(action, args, control, original=False):
             if action == "uninstall":
                 vps_source.uninstall(BASE, HOME, clear_runtime)
             else:
+                clear_job(active)
                 print("已停止，数据保留。")
             return
         idle = lock(active)
         if action == "status":
             if idle:
                 ready = (HOME / ".ready").is_file() and PYTHON.is_file()
+                interrupted = pending_job(active)
+                if interrupted:
+                    clear_job(active, acknowledge=False)
                 if HALTED.exists():
                     print("已保护停止，请查看 logs，核实出口、定位和访问限制。")
                     if HALTED.is_file() and HALTED.stat().st_size <= 128:
                         reason = HALTED.read_text(encoding="utf-8", errors="replace").strip()
                         if reason and reason.isprintable():
                             print("停止原因", reason)
+                elif interrupted:
+                    print("后台未运行。上次任务异常中断（可能是系统重启），请核对后手动启动。")
                 else:
                     print("已安装，后台未运行。" if ready else "安装未完成。")
             else:
@@ -669,7 +707,7 @@ def dispatch(action, args, control, original=False):
                 if not STOP.exists() and PLAN.is_file():
                     print(PLAN.read_text(encoding="utf-8"))
             print("浏览器已安装。" if BROWSER_READY.is_file() else "浏览器未安装。")
-            history.show_health(STATE)
+            history.show_health(STATE, idle=idle)
             if os.path.lexists(HOME / ".uninstalling"):
                 print("上次卸载未完成，请继续执行 gip uninstall。")
             return

@@ -29,6 +29,18 @@ check_clean() {
     test ! -e /usr/local/sbin/gip && test ! -L /usr/local/sbin/gip || exit 1
     test ! -e "$base" && test ! -L "$base" || exit 1
     test ! -e /root/google-ip
+    if getent shadow "$account" >/dev/null || getent gshadow "$account" >/dev/null; then
+        echo 'Unexpected password or group entry'
+        exit 1
+    fi
+    local path
+    for path in /tmp/gip-install.* /var/lib/.gip-* /usr/local/{bin,sbin}/.gip-* \
+                /var/{mail,spool/mail}/"$account" /run/user/"${service_uid:-no-service}"; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            echo "Unexpected leftover $path"
+            exit 1
+        fi
+    done
 }
 check_clean
 
@@ -67,6 +79,19 @@ test "$(getent passwd "$account" | cut -d: -f7)" = /usr/sbin/nologin
 test "$(runuser -u "$account" -- git --no-optional-locks -C "$src" rev-parse HEAD)" = "$REV"
 if command -v sudo; then echo 'Unexpected sudo dependency'; exit 1; fi
 identity=$(getent passwd "$account")
+service_uid=$(id -u "$account")
+owner_inode=$(stat -c '%d:%i' "$base/owner.json")
+install_app
+test "$owner_inode" = "$(stat -c '%d:%i' "$base/owner.json")"
+test "$identity" = "$(getent passwd "$account")"
+# Never consume an unregistered checkpoint even when it has the expected name and mode.
+mv "$base/.owner.removing" "$base/original"
+printf 'preserve\n' > "$base/.owner.removing"
+chmod 600 "$base/.owner.removing"
+if gip status; then echo 'Accepted a replaced checkpoint'; exit 1; fi
+test "$(cat "$base/.owner.removing")" = preserve
+mv "$base/.owner.removing" /tmp/retained-checkpoint
+mv "$base/original" "$base/.owner.removing"
 # Simulate loss of the post-checkout checkpoint. The same registered inode must resume.
 source_identity=$(stat -c '%d:%i' "$src")
 python3 -I -B - <<'PY'
@@ -75,8 +100,13 @@ from pathlib import Path
 marker = Path("/var/lib/google-ip/owner.json")
 data = json.loads(marker.read_text())
 data["phase"] = "cloning"
-# Existing registered installations predate the new per-install account tag.
+# Simulate the old format, before checkpoint slots and the per-install tag.
 data.pop("tag", None)
+for phase, identity in data.pop("checkpoints").items():
+    path = marker.parent / (".owner." + phase)
+    info = path.lstat()
+    assert [info.st_dev, info.st_ino] == identity
+    path.unlink()
 marker.write_text(json.dumps(data))
 PY
 printf '0\n' | script -qec 'cat /tmp/bootstrap | bash -s -- --light --revision "$REV"' /dev/null > /tmp/gip-tty
@@ -197,6 +227,9 @@ def interrupt(step):
 
     def at_checkpoint(path, target):
         assert target == marker
+        if step in ("removing", "retiring") and path == manager["CHECKPOINTS"][step]:
+            path.write_bytes(b'{"phase":')
+            cut(step)
         cut("draft")
         result = replace(path, target)
         cut("cloning")
@@ -206,7 +239,7 @@ def interrupt(step):
     if pid == 0:
         with (patch.object(subprocess, "run", after_command), patch.object(os, "chown", after_chown),
               patch.object(Path, "replace", at_checkpoint)):
-            manager["manage"](args)
+            manager["manage"](["uninstall"] if step in ("removing", "retiring") else args)
         os._exit(1)
     assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 86, step
 
@@ -249,6 +282,12 @@ assert done["phase"] == "cloning" and done["ids"] == [user.pw_uid, user.pw_gid]
 assert done["source"] == record["source"] and done["launcher"] == record["launcher"]
 assert not any(source.iterdir()) and not manager["DRAFT"].exists()
 print("Verified recovery across six root install checkpoints without adopting unrelated accounts or directories.")
+interrupt("removing")
+assert json.loads(marker.read_text()) == done and not source.exists()
+interrupt("retiring")
+assert json.loads(marker.read_text())["phase"] == "removing" and not home.exists()
+assert command.is_file() and pwd.getpwnam(manager["ACCOUNT"]) == user
+print("Verified partial writes before both root uninstall checkpoints.")
 PY
 gip uninstall
 check_clean

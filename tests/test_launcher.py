@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stdout
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +13,35 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import vps_launcher as launcher
+
+
+class CreationTest(unittest.TestCase):
+    def test_sync_failure_allows_retry_without_overwriting_existing_records(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / launcher.RECORD
+            with patch.object(os, "fsync", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                with launcher.create_exclusive(path) as stream:
+                    stream.write(b"partial")
+            self.assertFalse(path.exists())
+            with launcher.create_exclusive(path) as stream:
+                stream.write(b"complete")
+            with self.assertRaises(FileExistsError):
+                with launcher.create_exclusive(path):
+                    self.fail("existing file opened for writing")
+            self.assertEqual(path.read_bytes(), b"complete")
+
+    def test_rollback_does_not_unlink_a_replacement(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / launcher.RECORD
+
+            with self.assertRaises(OSError):
+                with launcher.create_exclusive(path) as stream:
+                    stream.write(b"first")
+                    stream.close()
+                    path.rename(path.with_suffix(".backup"))
+                    path.write_bytes(b"keep")
+                    raise OSError("interrupted")
+            self.assertEqual(path.read_bytes(), b"keep")
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "requires an ordinary Linux user")
@@ -50,6 +80,35 @@ class LauncherTest(unittest.TestCase):
         launcher.uninstall(self.runtime)
         self.assertEqual(other.read_text(), "keep")
         self.assertFalse(self.link.exists())
+
+    def test_launcher_and_record_failures_allow_reinstall(self):
+        for stage, failure in (("launcher", [OSError("disk full")]),
+                               ("record", [None, OSError("disk full")])):
+            with self.subTest(stage=stage), patch.object(os, "fsync", side_effect=failure), \
+                    self.assertRaises(OSError):
+                launcher.install(self.base, self.runtime)
+            self.assertFalse((self.runtime / launcher.RECORD).exists())
+            self.assertEqual(list(self.home.iterdir()), [self.base])
+        launcher.install(self.base, self.runtime)
+        launcher.uninstall(self.runtime)
+        self.assertEqual(list(self.home.iterdir()), [self.base])
+
+    def test_replacement_empty_directory_survives_uninstall(self):
+        launcher.install(self.base, self.runtime)
+        self.link.unlink()
+        self.link.parent.rename(self.home / "old-bin")
+        self.link.parent.mkdir()
+        launcher.uninstall(self.runtime)
+        self.assertTrue(self.link.parent.is_dir())
+
+    def test_legacy_record_without_directory_ids_still_uninstalls(self):
+        launcher.install(self.base, self.runtime)
+        marker = self.runtime / launcher.RECORD
+        record = json.loads(marker.read_bytes())
+        record.pop("directories")
+        marker.write_text(json.dumps(record))
+        launcher.uninstall(self.runtime)
+        self.assertEqual(list(self.home.iterdir()), [self.base])
 
     def test_changed_or_replaced_command_is_not_deleted(self):
         launcher.install(self.base, self.runtime)

@@ -318,6 +318,54 @@ time.sleep(30)
         self.cli("uninstall")
         self.assertFalse(self.data.exists())
 
+    def test_interruption_preserves_history_and_requires_manual_restart(self):
+        state = self.data / "state"
+        health = state / "health.json"
+        health.write_text(json.dumps({"dual": {"4": {"phase": "开始"}, "6": {"phase": "完成"}}}))
+        health.chmod(0o600)
+        record = state / "probe_history.jsonl"
+        record.write_bytes(b'{"ok":true}\n')
+        marker = self.data / "active.lock"
+        marker.write_bytes(b"1")
+        temporary = [self.data / name for name in ("stop", "until", "schedule.txt")]
+        temporary.extend(state / f"active-identity{suffix}.json" for suffix in ("", "-4", "-6"))
+        for path in temporary:
+            path.write_text("previous")
+        for action in ("quality", "report"):
+            output = self.cli(action)
+            self.assertIn("已停止，未完成本轮", output)
+            self.assertIn("IPv6最近尝试 - 完成", output)
+            self.assertTrue(all(path.exists() for path in temporary))
+        for _ in range(2):
+            status = self.cli("status")
+            self.assertIn("上次任务异常中断", status)
+            self.assertNotIn("previous", status)
+            self.assertFalse(any(path.exists() for path in temporary))
+        self.assertFalse((self.project / "calls.jsonl").exists())
+        self.assertEqual(record.read_bytes(), b'{"ok":true}\n')
+        try:
+            self.cli("start")
+            self.assertIn("后台运行中", self.cli("status"))
+            self.assertTrue((self.data / "until").exists())
+            self.cli("start", success=False)
+        finally:
+            self.cli("stop")
+        self.assertEqual(marker.read_bytes(), b"")
+        self.assertFalse(any(path.exists() for path in temporary))
+        self.assertIn("已安装，后台未运行", self.cli("status"))
+        self.cli("uninstall")
+        self.assertFalse(self.data.exists())
+
+    def test_interrupted_job_does_not_override_a_protective_stop(self):
+        (self.data / "active.lock").write_bytes(b"1")
+        (self.data / "halted").write_text("保护原因")
+        self.assertIn("保护原因", self.cli("status"))
+        self.cli("stop")
+        self.assertIn("保护原因", self.cli("status"))
+        self.assertEqual((self.data / "active.lock").read_bytes(), b"")
+        self.cli("uninstall")
+        self.assertFalse(self.data.exists())
+
     def test_uninstall_preserves_other_data(self):
         unrelated = self.project / "state-backup"
         unrelated.mkdir()

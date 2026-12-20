@@ -57,6 +57,20 @@ def rotate(path, limit=LOG_LIMIT):
         path.replace(path.with_name(path.name + ".1"))
 
 
+def append_record(state, record):
+    path = state / HISTORY
+    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    rotate(path, HISTORY_LIMIT)
+    with path.open("a+b") as stream:
+        # A power loss can leave even a partial UTF-8 character at the end.
+        # Preserve that line as a streak break without losing the new sample.
+        if stream.seek(0, os.SEEK_END):
+            stream.seek(-1, os.SEEK_END)
+            if stream.read(1) != b"\n":
+                line = b"\n" + line
+        stream.write(line)
+
+
 def records(state):
     """Read a previous segment first. A malformed line breaks a success streak."""
     for name in (HISTORY + ".1", HISTORY):
@@ -163,7 +177,7 @@ def _text(value):
     return "".join(c for c in value[:90] if c.isprintable()) if isinstance(value, str) and value else "-"
 
 
-def show_health(state):
+def show_health(state, *, idle=False):
     info = read_health(state)
     if not info:
         return
@@ -172,15 +186,18 @@ def show_health(state):
         for family in ("4", "6"):
             row = routes.get(family)
             if isinstance(row, dict):
-                _show_one("IPv" + family, row)
+                _show_one("IPv" + family, row, idle)
             else:
                 print("IPv" + family, "本次计划尚无记录")
         return
-    _show_one("增强版", info)
+    _show_one("增强版", info, idle)
 
 
-def _show_one(label, info):
-    print(label + "最近尝试", _text(info.get("attempt")), _text(info.get("phase")),
+def _show_one(label, info, idle):
+    phase = info.get("phase")
+    if idle and phase in ("开始", "资源等待"):
+        phase = "已停止，未完成本轮"
+    print(label + "最近尝试", _text(info.get("attempt")), _text(phase),
           _text(info.get("verdict")), _text(info.get("reason")))
     count = info.get("failures", 0)
     print("最近取得地区读数", _text(info.get("evidence")), "连续失败", count if type(count) is int else "-")
@@ -283,10 +300,10 @@ def _route_label(route, family):
     return f"{label[route]} IPv{family}"
 
 
-def quality(state):
+def quality(state, *, idle=False):
     """Keep the last run and the last manual observation separate on each route."""
     print("运行质量（本机离线，时间为 UTC）")
-    show_health(state)
+    show_health(state, idle=idle)
     samples = {}
     for row, stamp in records(state):
         family = row.get("ip_version")
@@ -330,8 +347,9 @@ def summary(state):
         source = reading(rec)[-1]
         legacy = "expected_country" not in rec
         target = rec.get("target") if legacy else rec.get("expected_country")
-        key = (rec.get("exit_id"), rec.get("ip_version"), target or "", rec.get("location_source", ""),
-               _route(rec), source or "unknown", legacy)
+        series = (rec.get("exit_id"), rec.get("ip_version"), target or "", rec.get("location_source", ""),
+                  rec.get("region") or "", _route(rec))
+        key = (*series, source or "unknown", legacy)
         if not all(isinstance(field, str) for field in key[:-1]) or not key[0]:
             invalid += 1
             recent.clear()
@@ -339,28 +357,33 @@ def summary(state):
         group = groups.setdefault(key, dict(first=rec, start=stamp, count=0, last=rec, end=stamp))
         gap = stamp - group["end"]
         last = group["last"]
-        if (recent.get(key[:5]) != key or not timedelta(0) <= gap <= MAX_GAP
+        if (recent.get(series) != key or not timedelta(0) <= gap <= MAX_GAP
                 or not consistent(rec, target) or not consistent(last, target)
                 or any(rec.get(k) != last.get(k) for k in ("jump", "yt_premium", "yt_music", "verdict"))):
             group["start"] = stamp
-        recent[key[:5]] = key
+        recent[series] = key
         group.update(last=rec, end=stamp, count=group["count"] + 1)
     return groups, invalid
 
 
-def report(state):
-    show_health(state)
+def report(state, *, idle=False):
+    show_health(state, idle=idle)
     groups, bad = summary(state)
     if bad:
         print("已跳过不完整记录", bad)
     if not groups:
         print("暂无可比较的增强版记录。")
         return
-    print("本地记录按出口、线路选择、协议族、期望、定位方式和 Google 来源分组，显示最近 10 组。")
+    print("本地记录按出口、线路选择、协议族、期望、定位方式、地区和 Google 来源分组，显示最近 10 组。")
+    print("地区编号仅用于区分本次报告中的不同定位地区。")
     print("读数顺序为 Google / YouTube Premium / YouTube Music。时间为 UTC。")
+    regions = {}
     for key, item in sorted(groups.items(), key=lambda pair: pair[1]["end"], reverse=True)[:10]:
-        exit_id, family, target, mode, route, source, legacy = key
+        exit_id, family, target, mode, region, route, source, legacy = key
+        # Legacy custom region names may contain coordinates.
+        number = regions.setdefault(region, len(regions) + 1) if region else "未记录"
         print("\n出口", _text(exit_id), _route_label(route, _text(family)), "定位方式", _text(mode),
+              "地区编号", number,
               "旧版当时目标" if legacy else "固定期望", _text(target) if target else "未设置",
               "Google 来源", _text(source), "共", item["count"], "条")
         for name, row in (("最早", item["first"]), ("最近", item["last"])):

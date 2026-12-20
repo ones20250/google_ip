@@ -595,10 +595,7 @@ def run_probe(region, args, ip, log, *, blocked=False):
     if stop:
         args.failure_reason = ("访问受限" if blocked else "浏览器检查失败" if browser_failed else "所有探针请求失败")
     try:
-        path = STATE_DIR / history.HISTORY
-        history.rotate(path, history.HISTORY_LIMIT)
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        history.append_record(STATE_DIR, rec)
         if browser:
             _log_browser(log, browser)
         detail = " ".join(f"{name}={item['country'] or '-'}({item['source']})"

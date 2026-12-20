@@ -3,9 +3,8 @@
 set -euo pipefail
 test "$GITHUB_ACTIONS" = true
 test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
-docker run --rm -i --cpus=1 --memory=1g --memory-swap=1g \
-    -e "REV=$GITHUB_SHA" -e "DIGEST=$(sha256sum install.sh | cut -d' ' -f1)" \
-    ubuntu:22.04 bash -se <<'CONTAINER'
+minimal() {
+cat <<'CONTAINER'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update
@@ -55,6 +54,8 @@ vps_libs._extract(runtime, vps_libs._candidate("libatomic.so.1", arch[0]), arch)
 vps_libs.configure(runtime)
 assert (Path(os.environ["LD_LIBRARY_PATH"]) / "libatomic.so.1").is_file()
 PY
+# Snapshot the tested light install before removal, for an offline cold boot.
+cp -a "$HOME/google-ip" /tmp/gip-snapshot
 gip uninstall
 hash -r
 test ! -e /usr/local/bin/gip
@@ -64,3 +65,8 @@ python3 -I -B -c 'import venv, ensurepip'
 echo "Verified apt bootstrap, private native library, system gip removal and preserved shared packages."
 TEST
 CONTAINER
+cat tests/linux_reboot.sh
+}
+minimal | docker run --rm -i --cpus=1 --memory=1g --memory-swap=1g \
+    -e "REV=$GITHUB_SHA" -e "DIGEST=$(sha256sum install.sh | cut -d' ' -f1)" \
+    ubuntu:22.04 bash -se

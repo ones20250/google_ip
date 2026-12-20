@@ -22,6 +22,8 @@ HOME = BASE / "home"
 SRC = HOME / "google-ip"
 RECORD = BASE / "owner.json"
 DRAFT = BASE / ".owner.next"
+CHECKPOINTS = {phase: BASE / (".owner." + phase)
+               for phase in ("cloned", "installed", "removing", "retiring")}
 COMMANDS = (Path("/usr/local/bin/gip"), Path("/usr/local/sbin/gip"))
 COMMAND = COMMANDS[0]
 REPO = "https://github.com/ones20250/google_ip.git"
@@ -133,16 +135,34 @@ def write_record(stream, record):
     os.fsync(stream.fileno())
 
 
+def checkpoint_files(record):
+    files = set()
+    for phase, expected in record.get("checkpoints", {}).items():
+        path = CHECKPOINTS[phase]
+        if record["phase"] == "retiring" and not exists(path):
+            continue  # A previous teardown may have removed unused checkpoints.
+        root_file(path, 0o600)
+        require(identity(path) == expected, f"安装暂存记录已替换，已保留 {path}")
+        files.add(path)
+    return files
+
+
 def save(record):
-    if "draft" in record:
-        # The first checkpoint has a pre-registered inode. A kill during its
-        # write cannot strand an unknown temp file or invalidate owner.json.
-        root_file(DRAFT, 0o600)
-        require(identity(DRAFT) == record.pop("draft"), "安装暂存记录已替换，已保留。")
-        with DRAFT.open("wb") as stream:
+    # Each phase is entered at most once. Its empty file was registered before
+    # publishing BASE, so a partial write is safe to retry on the same inode.
+    if "draft" in record or "checkpoints" in record:
+        if "draft" in record:
+            path, expected = DRAFT, record.pop("draft")
+        else:
+            phase = record["phase"]
+            path, expected = CHECKPOINTS[phase], record["checkpoints"].pop(phase)
+        root_file(path, 0o600)
+        require(identity(path) == expected, "安装暂存记录已替换，已保留。")
+        with path.open("wb") as stream:
             write_record(stream, record)
-        DRAFT.replace(RECORD)
+        path.replace(RECORD)
         return
+    # Older installations have no pre-registered files. Never claim a file by name.
     with tempfile.NamedTemporaryFile(dir=BASE, delete=False) as stream:
         path = Path(stream.name)
         try:
@@ -186,7 +206,14 @@ def provision(revision):
             os.fsync(target.fileno())
         draft.touch(mode=0o600, exist_ok=False)
         rollback.callback(draft.unlink)
+        checkpoints = {}
+        for phase, path in CHECKPOINTS.items():
+            slot = stage / path.name
+            slot.touch(mode=0o600, exist_ok=False)
+            rollback.callback(slot.unlink)
+            checkpoints[phase] = identity(slot)
         record = {"phase": "preparing", "tag": tag, "revision": revision,
+                  "checkpoints": checkpoints,
                   "base": identity(stage), "home": identity(home), "source": identity(source), "draft": identity(draft),
                   "command": str(COMMAND), "launcher": identity(pending),
                   "digest": hashlib.sha256(data).hexdigest()}
@@ -213,7 +240,8 @@ def resume_provision(record, revision, pinned):
             "管理入口或版本已变化，请用上次安装脚本重试。")
     require(identity(HOME) == record["home"] and identity(SRC) == record["source"]
             and identity(DRAFT) == record["draft"]
-            and set(BASE.iterdir()) == {RECORD, HOME, DRAFT} and set(HOME.iterdir()) == {SRC}
+            and set(BASE.iterdir()) == {RECORD, HOME, DRAFT} | checkpoint_files(record)
+            and set(HOME.iterdir()) == {SRC}
             and not any(SRC.iterdir()), "未完成安装的目录已变化，已保留。")
     if not lookup(pwd.getpwnam):
         require(launcher == pending and not lookup(grp.getgrnam), "账号或组状态异常，已保留。")
@@ -231,6 +259,8 @@ def resume_provision(record, revision, pinned):
             HOME.rmdir()
             pending.unlink()
             DRAFT.unlink()
+            for path in checkpoint_files(record):
+                path.unlink()
             RECORD.unlink()
             BASE.rmdir()
             raise
@@ -262,6 +292,7 @@ def verify():
     require(record["base"] == identity(BASE) and record["command"] == str(COMMAND),
             "管理目录与原记录不符，已保留。")
     require(record["phase"] != "preparing", "首次安装尚未完成，请重新执行原安装命令。")
+    checkpoint_files(record)
     retiring = record["phase"] == "retiring"
     if not retiring or exists(COMMAND):
         root_file(COMMAND, 0o700)
@@ -357,27 +388,39 @@ def setup(record, mode, revision=None, pinned=False):
     action = "install" if has_record else "setup"
     code = run_as_worker(record, ["/bin/bash", str(SRC / "vps.sh"), action, mode])
     require(code == 0, "安装未完成。可重试原安装命令，或用 gip uninstall 清理。")
-    record.update(phase="installed")
-    save(record)
+    if record["phase"] != "installed":
+        record.update(phase="installed")
+        save(record)
 
 
 def finalize(record):
     require(verify() == record, "安装记录已变化，已保留。")
-    require(set(BASE.iterdir()) <= {RECORD, HOME}, f"存在额外文件，已保留 {BASE}，请核对后重试。")
+    require(set(BASE.iterdir()) <= {RECORD, HOME} | checkpoint_files(record),
+            f"存在额外文件，已保留 {BASE}，请核对后重试。")
     if exists(HOME):
-        record.update(phase="removing")
-        save(record)
+        if record["phase"] != "removing":
+            record.update(phase="removing")
+            save(record)
         try:
             HOME.rmdir()
         except OSError:
             raise SystemExit(f"专属目录仍有内容或正在使用，已保留账号和命令。请核对并移走需保留的文件后执行 gip uninstall。目录 {HOME}") from None
     # Record the transition before userdel. A retry may find just the private group.
-    record.update(phase="retiring")
-    save(record)
+    if record["phase"] != "retiring":
+        record.update(phase="retiring")
+        save(record)
     remove_account(record["ids"], tag=record.get("tag"))
+    for path in checkpoint_files(record):
+        path.unlink()
+    # Keep the ownership record until the fixed path has been retired. A kill
+    # after the rename cannot strand an unmarked /var/lib/google-ip.
+    require(set(BASE.iterdir()) == {RECORD}, f"存在额外文件，已保留 {BASE}，请核对后重试。")
+    stage = BASE.with_name(".gip-" + secrets.token_hex(16))
+    BASE.chmod(0o700)
     COMMAND.unlink(missing_ok=True)
-    RECORD.unlink()
-    BASE.rmdir()
+    publish(BASE, stage, record["base"])
+    (stage / RECORD.name).unlink()
+    stage.rmdir()
     print("卸载完成。已清除专属账号、组、目录和 gip 命令，系统共用软件保留。")
 
 

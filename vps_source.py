@@ -175,10 +175,8 @@ def uninstall(base, runtime, clear_runtime):
     manager = []
     if plan is not None:
         if not _resuming(runtime):
-            with (runtime / ".uninstalling").open("xb") as handle:
+            with vps_launcher.create_exclusive(runtime / ".uninstalling") as handle:
                 handle.write(_UNINSTALLING)
-                handle.flush()
-                os.fsync(handle.fileno())
         manager = remove_checkout(base, runtime, plan)
 
     # Save only small, already validated manager files and ownership records. If e.g.
