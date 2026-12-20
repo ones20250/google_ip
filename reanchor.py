@@ -1,20 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ip-reanchor — Google「送中」拉回工具（从 IP-Sentinel 的 mod_google 拆出并重写）
+Google IP 地区核对工具，基于 IP-Sentinel 的 Google 模块。
 
-机制（和 IP-Sentinel 的 Google 模块一致）：
-  一个 IP 被 Google 判到中国，多半是被长期流量喂出来的行为画像。
-  本工具反着喂：以目标城市的语言、坐标、当天热搜词，用这个 IP 持续发出
-  「本地居民在用 Google」的请求（搜索 / 新闻 / 地图 / 平台探针），
-  并用持久 Cookie 保持身份连续，让画像慢慢往目标地区漂。
-
-与原版的差别（针对原版三个硬伤做的修正）：
-  1. 传输层用 curl_cffi 的 impersonate：TLS(JA3/JA4) 与 HTTP/2 指纹跟真浏览器
-     对齐，且 UA 与指纹目标严格同版本，不再出现 curl 指纹配 Chrome UA 的穿帮。
-  2. 人设按真实居民构成配比（桌面 Chrome 为主），不再是 1/3 Linux Firefox。
-  3. 只保留 Google 纠偏这一条线：没有 Telegram 中枢、没有 OTA 远程执行、
-     没有「信用净化」那种证据链最弱的模块。单机、cron 跑、日志可查。
+常规 HTTP 请求使用工具自己的标识。浏览器核验在独立 Chromium 中运行。
+fingerprint 是第三方预设测试，结果仅描述测试请求。
 
 用法：
   python3 reanchor.py regions                     # 列出可选区域
@@ -22,7 +12,7 @@ ip-reanchor — Google「送中」拉回工具（从 IP-Sentinel 的 mod_google 
   python3 reanchor.py probe                       # 默认按出口 IP 定位
   python3 reanchor.py probe   --region US-Los_Angeles   # 按洛杉矶预设核对
   python3 reanchor.py run     --region US-Los_Angeles --dry-run   # 只打印计划
-  python3 reanchor.py fingerprint                 # 自查出口 IP + TLS 指纹
+  python3 reanchor.py fingerprint                 # 向第三方测试外部预设
 
   也可以不用城市、直接给经纬度（语言/国家没给时自动借最近城市的）：
   python3 reanchor.py run --lat 34.0522 --lon -118.2437 --gl US --hl en-US
@@ -36,15 +26,20 @@ import ipaddress
 import json
 import os
 import random
+import re
 import signal
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from email.message import Message
+from http.cookiejar import CookieJar
 from pathlib import Path
+from types import SimpleNamespace
 
 BASE_DIR = Path(__file__).resolve().parent
 # Python -I omits the script directory. Only trust modules next to this script.
@@ -54,9 +49,10 @@ import evidence_check
 import ip_location
 STATE_DIR = Path(os.environ.get("REANCHOR_HOME", Path.home() / ".ip-reanchor"))
 TIMEOUT = 15
+HTTP_USER_AGENT = "Google-IP-Checker/1.0 (+https://github.com/ones20250/google_ip)"
 
 # --------------------------------------------------------------------------
-# 传输层：优先 curl_cffi（浏览器指纹），缺失时降级 urllib 并明确警告
+# 传输层：优先 curl_cffi，未安装时允许普通 urllib 查询
 # --------------------------------------------------------------------------
 try:
     from curl_cffi import requests as cffi_requests
@@ -75,92 +71,91 @@ def _ipresolve(ip_version):
     return None
 
 
-class Transport:
-    """按 impersonate 目标发请求；cookies 用普通 dict 由上层持久化。"""
-
-    def __init__(self, impersonate: str, interface: str | None = None,
-                 ip_version: str | None = None):
-        self.impersonate = impersonate
-        self.interface = interface
-        self.ip_version = ip_version
-
-    def get(self, url, headers=None, cookies=None, allow_redirects=True):
-        headers = headers or {}
-        if HAVE_CFFI:
-            kw = dict(headers=headers, cookies=cookies or {},
-                      allow_redirects=allow_redirects, timeout=TIMEOUT,
-                      impersonate=self.impersonate)
-            if self.interface:
-                kw["interface"] = self.interface
-            opts = _ipresolve(self.ip_version)
-            if opts:
-                kw["curl_options"] = opts
-            r = cffi_requests.get(url, **kw)
-            self.final_url = r.url
-            new_cookies = {}
-            try:
-                new_cookies = r.cookies.get_dict()
-            except Exception:
-                pass
-            return r.status_code, dict(r.headers), r.text, new_cookies
-        # 降级路径：指纹对不齐，只保证功能
-        req = urllib.request.Request(url, headers=headers)
-        if cookies:
-            req.add_header("Cookie", "; ".join(f"{k}={v}" for k, v in cookies.items()))
-        opener = urllib.request.build_opener(NoRedirect() if not allow_redirects else urllib.request.HTTPRedirectHandler())
-        try:
-            with opener.open(req, timeout=TIMEOUT) as resp:
-                self.final_url = resp.geturl()
-                return resp.status, dict(resp.headers), resp.read().decode("utf-8", "replace"), {}
-        except urllib.error.HTTPError as e:
-            self.final_url = e.geturl()
-            body = e.read().decode("utf-8", "replace") if e.fp else ""
-            return e.code, dict(e.headers or {}), body, {}
-
-
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
-# --------------------------------------------------------------------------
-# 人设：UA 与 impersonate 目标同版本绑定；配比贴近真实居民（桌面 Chrome 为主）
-# platform 决定行为矩阵与平台探针
-# --------------------------------------------------------------------------
-PERSONAS = [
-    # (权重, 名称, impersonate, UA, platform)
-    (34, "win-chrome", "chrome142",
-     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
-     "windows"),
-    (22, "mac-chrome", "chrome142",
-     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
-     "macos"),
-    (18, "android-chrome", "chrome131_android",
-     "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.104 Mobile Safari/537.36",
-     "android"),
-    (10, "iphone-safari", "safari184_ios",
-     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1",
-     "ios"),
-    (10, "win-firefox", "firefox133",
-     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
-     "windows"),
-    (6, "mac-safari", "safari184",
-     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15",
-     "macos"),
-]
+def _origin(url):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username is not None:
+        raise ValueError("无效 HTTP 地址")
+    return parsed.scheme, parsed.hostname, parsed.port
 
 
-def persona_pool_for_ip(ip: str):
-    """哈希锚定：同一个 IP 固定映射到 3 台「家庭设备」，与原版同思路。
-    按 md5(ip+人设名) 排序取前 3，保证不撞车、且换 IP 就换一套设备。"""
-    ranked = sorted(PERSONAS,
-                    key=lambda p: hashlib.md5(f"{ip}|{p[1]}".encode()).hexdigest())
-    return ranked[:3]
+class Transport:
+    """常规 HTTP 客户端。仅显式启用 Cookie 的请求共享本实例内同源的临时状态。"""
 
+    def __init__(self, interface: str | None = None, ip_version: str | None = None,
+                 *, trust_env: bool = True):
+        self.interface = interface
+        self.ip_version = ip_version
+        self.trust_env = trust_env
+        self._jars = {}
+        self.final_url = ""
 
-def pick_persona(pool):
-    weights = [p[0] for p in pool]
-    return random.choices(pool, weights=weights, k=1)[0]
+    def get(self, url, headers=None, cookies=False, allow_redirects=True):
+        origin = _origin(url)
+        # 仅接收本工具需要的内容偏好，拒绝外部 Cookie、Referer 和设备身份头。
+        headers = {k: v for k, v in (headers or {}).items() if k.lower() in ("accept", "accept-language")}
+        if any(not isinstance(v, str) or not v.isprintable() for v in headers.values()):
+            raise ValueError("请求头含无效字符")
+        headers["User-Agent"] = HTTP_USER_AGENT
+        jar = None
+        if cookies is True and origin[0] == "https":
+            jar = self._jars.setdefault(origin, CookieJar())
+        # 两种传输都关闭自动重定向，逐跳限制同源，避免把 Cookie 带到其他主机。
+        for _ in range(6):
+            self.final_url = url
+            status, response_headers, text = self._request(url, headers, jar)
+            location = response_headers.get("location")
+            if not allow_redirects or status not in (301, 302, 303, 307, 308) or not location:
+                break
+            url = urllib.parse.urljoin(url, location)
+            if _origin(url) != origin or urllib.parse.urlsplit(url).path.startswith("/sorry"):
+                self.final_url = url
+                break
+        return status, response_headers, text, {}
+
+    def _request(self, url, headers, jar):
+        req = urllib.request.Request(url, headers=headers)
+        if jar is not None:
+            jar.add_cookie_header(req)
+        if HAVE_CFFI:
+            request_headers = dict(headers)
+            if req.has_header("Cookie"):
+                request_headers["Cookie"] = req.get_header("Cookie")
+            kw = dict(headers=request_headers, allow_redirects=False, timeout=TIMEOUT)
+            if self.interface:
+                kw["interface"] = self.interface
+            opts = _ipresolve(self.ip_version) or {}
+            if not self.trust_env:
+                opts[CurlOpt.PROXY] = b""
+            if opts:
+                kw["curl_options"] = opts
+            response = cffi_requests.get(url, **kw)
+            status, text = response.status_code, response.text
+            # 保留独立的 Set-Cookie 字段，让 CookieJar 处理路径、过期与删除。
+            fields = Message()
+            raw = response.headers
+            for key, value in (raw.multi_items() if hasattr(raw, "multi_items") else raw.items()):
+                fields[key] = value
+        else:
+            handlers = [NoRedirect()]
+            if not self.trust_env:
+                handlers.append(urllib.request.ProxyHandler({}))
+            opener = urllib.request.build_opener(*handlers)
+            try:
+                response = opener.open(req, timeout=TIMEOUT)
+            except urllib.error.HTTPError as error:
+                response = error
+            with response:
+                status, fields = response.code, response.headers
+                text = response.read().decode("utf-8", "replace")
+        if jar is not None:
+            jar.extract_cookies(SimpleNamespace(info=lambda: fields), req)
+        public = {k.lower(): v for k, v in fields.items() if k.lower() not in ("set-cookie", "set-cookie2")}
+        return status, public, text
 
 
 # --------------------------------------------------------------------------
@@ -171,29 +166,41 @@ def load_regions():
     return {r["code"]: r for r in data["regions"]}
 
 
+def validate_language(hl: str) -> str:
+    """接收单个语言标记，支持可选文字和地区，如 zh-Hant-TW。"""
+    if not isinstance(hl, str) or not re.fullmatch(
+            r"[a-zA-Z]{2,3}(?:-[a-zA-Z]{4})?(?:-(?:[a-zA-Z]{2}|[0-9]{3}))?", hl):
+        raise ValueError("--hl 需要单个语言代码，如 en、en-US 或 zh-Hant-TW")
+    return hl
+
+
 def build_custom_region(lat, lon, gl, hl, regions):
-    """经纬度自定义区域：--gl/--hl 没给时，借地理上最近的内置城市的国家与语言。"""
+    """未指定语言时优先借用同一国家的就近预设。"""
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-        raise ValueError(f"经纬度超出范围: lat={lat}, lon={lon}")
+        raise ValueError("经纬度超出范围")
     same_country = [r for r in regions.values() if gl and geo_code(r) == gl.upper()]
     nearest = min(same_country or regions.values(),
                   key=lambda r: (r["lat"] - lat) ** 2 + (r["lon"] - lon) ** 2)
-    borrowed = gl is None or hl is None
     gl = (gl or nearest["gl"]).upper()
-    hl = hl or nearest["hl"]
-    # 种子词库按 IP-Sentinel 的国家码存（英国是 UK），热搜 geo 用 GB，统一在这里对齐
+    hl = validate_language(nearest["hl"] if hl is None else hl)
     country = "UK" if gl == "GB" else gl
-    name = f"自定义坐标 {lat},{lon}" + (f"（国家/语言借 {nearest['code']}）" if borrowed else "")
-    return {"code": f"CUSTOM-{lat:.4f},{lon:.4f}", "country": country, "city": "Custom",
-            "name": name, "lat": lat, "lon": lon, "hl": hl, "gl": gl}
+    # 保留原有四位小数分组精度，日志和历史记录使用不含明文坐标的标识。
+    point_id = hashlib.sha256(f"{lat:.4f},{lon:.4f}".encode()).hexdigest()[:16]
+    return {"code": f"CUSTOM-{point_id}", "country": country, "city": "Custom",
+            "name": "自定义位置", "lat": lat, "lon": lon, "hl": hl, "gl": gl}
 
 
 def accept_language(region):
-    hl = region["hl"]
-    base = hl.split("-")[0]
-    if "-" in hl:
-        return f"{hl},{base};q=0.9,en-US;q=0.6,en;q=0.5"
-    return f"{hl}-{region['gl']},{hl};q=0.9,en-US;q=0.6,en;q=0.5"
+    hl = validate_language(region["hl"])
+    preferred = hl if "-" in hl else validate_language(f"{hl}-{geo_code(region)}")
+    seen = set()
+    values = []
+    for tag, quality in ((preferred, ""), (hl.split("-")[0], ";q=0.9"),
+                         ("en-US", ";q=0.6"), ("en", ";q=0.5")):
+        if tag.lower() not in seen:
+            seen.add(tag.lower())
+            values.append(tag + quality)
+    return ",".join(values)
 
 
 def geo_code(region):
@@ -201,12 +208,11 @@ def geo_code(region):
 
 
 def fetch_trending(region, ip_version=None, interface=None):
-    """当天热搜：Google Trends RSS（与原版兵工厂同一数据源）。
-    也走 impersonate 传输并跟随 --ip-version，免得词库请求从另一条协议栈漏出去。"""
+    """读取当前地区热搜，使用与常规请求相同的出口设置。"""
     url = f"https://trends.google.com/trending/rss?geo={geo_code(region)}"
     try:
-        t = Transport("chrome142", interface, ip_version)
-        status, headers, text, _ = t.get(url, headers={"User-Agent": PERSONAS[0][3]})
+        t = Transport(interface, ip_version)
+        status, headers, text, _ = t.get(url)
         if is_blocked(status, t.final_url, text, headers):
             print("热搜请求受限，已停止。", file=sys.stderr)
             sys.exit(3)
@@ -269,7 +275,7 @@ def public_ip(interface=None, ip_version=None):
     if not HAVE_CFFI and (interface or ip_version):
         return "unknown"
     try:
-        status, _, body, _ = Transport("chrome", interface, ip_version).get(
+        status, _, body, _ = Transport(interface, ip_version).get(
             url, allow_redirects=False)
         if status != 200 or len(body) > 64 or "%" in body:
             return "unknown"
@@ -307,24 +313,6 @@ def confirm_exit(args):
     if HAVE_CFFI:
         args.ip_version = str(ipaddress.ip_address(ip).version)
     return ip
-
-
-def jitter_coord(base, range_units):
-    """range_units 以 1/10000 度为单位（270 ≈ ±3km，1 ≈ ±11m），与原版一致。"""
-    offset = random.randint(-range_units, range_units) / 10000.0
-    return round(base + offset, 6)
-
-
-def home_for_ip(ip, region):
-    """按 IP 哈希在锚点 ±0.012 度（约 ±1.3km）内定死一个住址，跨轮不变。
-    原版每轮在 ±3km 里重掷住址，等于这家人每 20 分钟搬一次家；真住户的家是固定的，
-    固定的家 + 逐动作 ±11m 漂移才像真人。IP 拿不到时退回随机。"""
-    if ip == "unknown":
-        return jitter_coord(region["lat"], 120), jitter_coord(region["lon"], 120)
-    h = hashlib.md5(f"home|{ip}|{region['code']}".encode()).hexdigest()
-    off_lat = (int(h[:4], 16) % 241 - 120) / 10000.0
-    off_lon = (int(h[4:8], 16) % 241 - 120) / 10000.0
-    return round(region["lat"] + off_lat, 6), round(region["lon"] + off_lon, 6)
 
 
 # --------------------------------------------------------------------------
@@ -394,7 +382,7 @@ def _log_browser(log, result):
 
 
 def run_probe(region, args, ip, log, *, blocked=False):
-    t = Transport("chrome142", args.bind, args.ip_version)
+    t = Transport(args.bind, args.ip_version)
     target = geo_code(region)
     signals = {}
     for name, url, parser in PROBES:
@@ -558,21 +546,14 @@ def decide_maintain(region, args, log):
 
 
 # --------------------------------------------------------------------------
-# 养护会话（原版 mod_google 的动作轮盘，换成 curl_cffi 传输）
+# 常规 HTTP 操作。只使用所选地区和本轮临时状态。
 # --------------------------------------------------------------------------
-PLATFORM_PROBES = {
-    "android": "https://connectivitycheck.gstatic.com/generate_204",
-    "ios": "https://captive.apple.com/hotspot-detect.html",
-    "macos": "https://captive.apple.com/hotspot-detect.html",
-    "windows": "https://www.msftconnecttest.com/connecttest.txt",
-    "linux": "https://connectivitycheck.gstatic.com/generate_204",
-}
+CONNECTIVITY_URL = "https://connectivitycheck.gstatic.com/generate_204"
 ECO_URLS = ["https://about.google/", "https://safety.google/",
             "https://support.google.com/?hl={hl}"]
 
 
-# Maps 动作的本地词：真人在地图里搜的是附近的店和设施，不是热搜赛事词。
-# 按界面语言给一小组，抽不到对应语言时用英文（游客/双语环境也成立）。
+# 地图查询按选定语言选择设施词。
 MAP_LOCAL_TERMS = {
     "en": ["coffee near me", "pharmacy near me", "gas station near me",
            "grocery store near me", "restaurants near me", "parking near me",
@@ -596,36 +577,28 @@ def map_local_term(region):
     return random.choice(MAP_LOCAL_TERMS.get(base, MAP_LOCAL_TERMS["en"]))
 
 
-def pick_kind(persona_platform):
-    dice = random.randint(0, 99)
-    if persona_platform in ("android", "ios", "macos"):
-        cuts = [(25, "search"), (55, "news"), (85, "maps"), (100, "netprobe")]
-    else:
-        cuts = [(25, "search"), (60, "news"), (80, "eco"), (100, "maps")]
-    return next(k for cut, k in cuts if dice < cut)
+def pick_kind():
+    return random.choice(("search", "news", "maps", "eco", "netprobe"))
 
 
-def build_action(kind, persona_platform, region, kw, lat, lon, lang_qs):
+def build_action(kind, region, kw, lang_qs):
     q = urllib.parse.quote_plus(kw)
     if kind == "search":
         return f"https://www.google.com/search?q={q}&{lang_qs}"
     if kind == "news":
         return f"https://news.google.com/home?{lang_qs}"
     if kind == "maps":
-        return f"https://www.google.com/maps/search/{q}/@{lat},{lon},17z?{lang_qs}"
+        return f"https://www.google.com/maps/search/{q}/@{region['lat']},{region['lon']},17z?{lang_qs}"
     if kind == "eco":
         return random.choice(ECO_URLS).format(hl=region["hl"])
-    return PLATFORM_PROBES[persona_platform]
+    return CONNECTIVITY_URL
 
 
 def run_session(region, args, log, ip):
     ipv = args.ip_version
-    pool = persona_pool_for_ip(ip)
-    _, pname, impersonate, ua, platform = pick_persona(pool)
-    fam = f"IPv{ipv}" if ipv else "跟随系统（未指定 v4/v6）"
-    log("INFO", f"出口标识: {args.exit_id} | 协议族: {fam} | 人设: {pname} | 指纹: {impersonate}")
-    if not HAVE_CFFI:
-        log("WARN", "未装 curl_cffi，当前是降级传输，指纹与 UA 对不齐，--ip-version 也不会生效。先 uv sync")
+    fam = f"IPv{ipv}" if ipv else "系统默认"
+    client = "curl_cffi" if HAVE_CFFI else "urllib"
+    log("INFO", f"出口标识 {args.exit_id} | 协议族 {fam} | HTTP 客户端 {client} | UA {HTTP_USER_AGENT}")
 
     if args.dry_run:
         seed = BASE_DIR / "seed_keywords" / f"kw_{region['country']}.txt"
@@ -637,49 +610,24 @@ def run_session(region, args, log, ip):
         return False
     log("INFO", f"词库: {len(keywords)} 条（来源 {src}）")
 
-    fixed = region.get("location_source") in ("ip", "manual")
-    if fixed:
-        home_lat, home_lon = region["lat"], region["lon"]
-    else:
-        home_lat, home_lon = home_for_ip(ip, region)
-    log("INFO", f"地图基准坐标 {home_lat}, {home_lon}")
-
-    lang_qs = f"hl={urllib.parse.quote(region['hl'])}&gl={region['gl']}"
-    # Never reuse the former unscoped cookie dictionary across unrelated sites.
-    cookie_file = STATE_DIR / f"cookies_by_host_{args.exit_id}.json"
-    by_host = {}
-    if not args.dry_run and cookie_file.exists():
-        try:
-            by_host = json.loads(cookie_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-
+    lang_qs = urllib.parse.urlencode({"hl": region["hl"], "gl": region["gl"]})
     total = args.actions if args.actions else random.randint(5, 8)
-    headers_base = {"User-Agent": ua, "Accept-Language": accept_language(region)}
-    referers = {}
-    t = Transport(impersonate, args.bind, ipv)
+    headers = {"Accept-Language": accept_language(region)}
+    t = Transport(args.bind, ipv)
 
     for i in range(1, total + 1):
-        kind = pick_kind(platform)
-        # Maps 动作 75% 用本地设施词（真人在地图里的搜法），热搜词留给 Search/News
+        kind = pick_kind()
         if kind == "maps" and random.random() < 0.75:
             kw = map_local_term(region)
         else:
             kw = random.choice(keywords)
-        lat = home_lat if fixed else jitter_coord(home_lat, 1)
-        lon = home_lon if fixed else jitter_coord(home_lon, 1)
-        url = build_action(kind, platform, region, kw, lat, lon, lang_qs)
-        headers = dict(headers_base)
-        if kind in referers and random.random() < 0.7:
-            headers["Referer"] = referers[kind]
+        url = build_action(kind, region, kw, lang_qs)
         if args.dry_run:
-            log("DRY", f"动作[{i}/{total}] {kind:<8} {url[:110]}")
+            log("DRY", f"动作[{i}/{total}] {kind:<8} 主机 {urllib.parse.urlsplit(url).hostname}")
             continue
         try:
-            host = urllib.parse.urlsplit(url).hostname
-            cookies = by_host.setdefault(host, {})
-            code, response_headers, text, new_cookies = t.get(
-                url, headers=headers, cookies=cookies, allow_redirects=False)
+            code, response_headers, text, _ = t.get(
+                url, headers=headers, cookies=True, allow_redirects=False)
             if is_blocked(code, t.final_url, text, response_headers):
                 try:
                     log("WARN", f"动作请求返回限制或验证码 (HTTP {code})，停止运行")
@@ -687,26 +635,20 @@ def run_session(region, args, log, ip):
                         run_probe(region, args, ip, log, blocked=True)
                 finally:
                     sys.exit(3)
-            cookies.update({k: v for k, v in new_cookies.items() if v})
-            if 200 <= code < 400:
-                referers[kind] = url
-            log("EXEC", f"动作[{i}/{total}] {kind:<8} HTTP {code} | {kw[:24]} | {lat},{lon}")
+            log("EXEC", f"动作[{i}/{total}] {kind:<8} HTTP {code}")
         except Exception as e:
             log("WARN", f"动作[{i}/{total}] {kind} 失败: {type(e).__name__}")
         if i < total:
             wait = random.randint(1, 3) if args.fast else random.randint(45, 75)
-            log("WAIT", f"模拟阅读停留 {wait}s")
+            log("WAIT", f"请求间隔 {wait}s")
             time.sleep(wait)
 
-    if not args.dry_run:
-        cookie_file.write_text(json.dumps(by_host, ensure_ascii=False), encoding="utf-8")
-        log("INFO", f"Cookie 按站点保存（{len(by_host)} 个主机）")
     return True
 
 
 def region_from_exit(args, ip, regions):
     try:
-        point = ip_location.lookup(Transport("chrome", args.bind, args.ip_version), ip)
+        point = ip_location.lookup(Transport(args.bind, args.ip_version), ip)
     except ip_location.LocationError as error:
         print(f"{error} 请核对出口，或手动选择城市、经纬度。", file=sys.stderr)
         sys.exit(3)
@@ -716,7 +658,7 @@ def region_from_exit(args, ip, regions):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Google 送中拉回（IP-Sentinel Google 模块的独立重写版）")
+    ap = argparse.ArgumentParser(description="Google IP 地区核对与运行工具")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("regions")
     exits = sub.add_parser("exits", help="检查双栈和默认出口")
@@ -728,7 +670,7 @@ def main():
         ip.add_argument("--ipv4", dest="ip_version", action="store_const", const="4")
         ip.add_argument("--ipv6", dest="ip_version", action="store_const", const="6")
 
-    fp = sub.add_parser("fingerprint")
+    fp = sub.add_parser("fingerprint", help="使用外部服务测试 TLS 预设，会向第三方披露出口 IP")
     add_ip_version(fp)
     for name in ("probe", "run"):
         p = sub.add_parser(name, allow_abbrev=False)
@@ -761,6 +703,7 @@ def main():
             print(f"{r['code']:<28} {r['name']:<34} {r['lat']},{r['lon']}  hl={r['hl']} gl={r['gl']}")
         return
     if args.cmd == "fingerprint":
+        print("外部预设测试会向 ipify 和 BrowserLeaks 披露出口 IP，仅反映测试请求，不代表常规 HTTP 或 Chromium 会话。", flush=True)
         ip = public_ip(None, args.ip_version)
         fam = f"（强制 IPv{args.ip_version}）" if args.ip_version else ""
         print(f"出口 IP: {ip}{fam}")
@@ -776,7 +719,7 @@ def main():
                     print(f"{target:<16} UA={d.get('user_agent')[:70]}...")
                     print(f"{'':<16} JA4={d.get('ja4')}  JA3={d.get('ja3_hash')}")
                 except Exception as e:
-                    print(f"{target}: 失败 {e}")
+                    print(f"{target} 测试失败 {type(e).__name__}")
         else:
             print("未装 curl_cffi，无法做指纹自查")
         return
@@ -816,7 +759,7 @@ def main():
         region = region_from_exit(args, ip, regions)
     log = make_logger(region["code"])
     source = {"manual": "手动", "ip": "出口 IP 估算"}.get(region.get("location_source"), "预设城市")
-    log("INFO", f"定位来源 {source}，目标 {geo_code(region)}，纬度 {region['lat']}，经度 {region['lon']}")
+    log("INFO", f"定位来源 {source}，目标 {geo_code(region)}")
     if args.cmd == "run" and args.dry_run:
         args.exit_id = "offline"
         run_session(region, args, log, "unknown")

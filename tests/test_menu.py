@@ -37,9 +37,9 @@ class MenuTest(unittest.TestCase):
                 self.assertEqual(self.interact(answer), [])
 
     def test_shortcuts_forward_only_the_selected_commands(self):
-        self.assertEqual(self.interact("1", "4", "5", "6", "7", "8", "0"), [
+        self.assertEqual(self.interact("1", "4", "5", "6", "7", "8", "10", "0"), [
             command("exits"), command("status"), command("logs"), command("history"),
-            command("stop"), command("install", "--browser"),
+            command("stop"), command("install", "--browser"), command("identity"),
         ])
 
     def test_probe_by_number_or_code_without_browser(self):

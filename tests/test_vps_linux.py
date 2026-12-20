@@ -32,7 +32,8 @@ class VpsLinuxTest(unittest.TestCase):
         self.home = Path(temp.name).resolve()
         self.project = self.home / "project"
         self.project.mkdir()
-        for filename in ("vps.sh", "vps.py", "vps_children.py", "vps_source.py", "vps_menu.py"):
+        for filename in ("vps.sh", "vps.py", "vps_children.py", "vps_source.py", "vps_menu.py",
+                         "vps_launcher.py", "vps_libs.py"):
             shutil.copyfile(ROOT / filename, self.project / filename)
         (self.project / "regions.json").write_text('{"regions":[{"code":"JP-Tokyo"}]}')
         (self.project / "reanchor.py").write_text(WORKER)

@@ -19,6 +19,8 @@ from typing import NamedTuple
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 from vps_children import child_guard
+import vps_launcher
+import vps_libs
 import vps_source
 
 HOME = BASE / ".google-ip-vps"
@@ -34,10 +36,11 @@ PLAN = HOME / "schedule.txt"
 DEFAULT_INTERVAL = 20
 DEFAULT_JITTER = 180
 
-HELP = """~/google-ip/vps.sh                      打开中文菜单
+HELP = """gip                                     打开中文菜单
+gip identity                            本机检查 HTTP 和 Chromium 的实际 UA、语言和时区
 bash vps.sh setup                       首次安装专用副本，卸载时核对并清除未改源码
-bash vps.sh install                     安装隔离环境，不启动任务
-bash vps.sh install --browser           加装独立 Chromium 及离线启动检查
+bash vps.sh install                     默认安装独立 Chromium，不启动任务
+bash vps.sh install --light             只安装轻量环境
 bash vps.sh exits                       查看 IPv4、IPv6 和默认出口
 bash vps.sh regions                     查看地区列表
 bash vps.sh probe                       按 IP 出口定位并探测一次
@@ -95,6 +98,7 @@ def runtime_environment():
                       PLAYWRIGHT_BROWSERS_PATH=str(HOME / "browsers"),
                       XDG_CACHE_HOME=str(profile / ".cache"), XDG_CONFIG_HOME=str(profile / ".config"),
                       XDG_DATA_HOME=str(profile / ".local/share"), XDG_STATE_HOME=str(profile / ".local/state"))
+    vps_libs.configure(HOME)
 
 
 def active_file():
@@ -153,7 +157,7 @@ def install_wheels(name):
                     "--only-binary=:all:", "--require-hashes", "-r", BASE / name], check=True)
 
 
-def install(browser=False):
+def install(browser=True):
     if sys.version_info < (3, 10) or sys.implementation.name != "cpython":
         raise SystemExit("需要 CPython 3.10+ 和 venv")
     if (HOME / "venv").is_symlink() or STATE.is_symlink():
@@ -168,15 +172,19 @@ def install(browser=False):
     if browser:
         BROWSER_READY.unlink(missing_ok=True)
         install_wheels("requirements-browser.txt")
+        vps_libs.ensure_node(HOME)
         subprocess.run([PYTHON, "-I", "-B", "-m", "playwright", "install",
-                        "--only-shell", "chromium"], check=True)
+                        "--only-shell", "chromium"], check=True,
+                       env=dict(os.environ, PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS="1"))
+        vps_libs.ensure_chromium(HOME)
         # An empty launch checks shared libraries and sandbox support without network access.
         subprocess.run([PYTHON, "-I", "-B", "-c",
                         "from playwright.sync_api import sync_playwright\n"
                         "with sync_playwright() as pw:\n"
                         "    pw.chromium.launch(chromium_sandbox=True).close()"], check=True)
         BROWSER_READY.touch()
-    print("安装完成，尚未启动。执行 bash vps.sh regions 查看地区。")
+    print("独立 Chromium 沙箱已验证。" if browser else "轻量环境已就绪。")
+    print("安装完成，未启动后台任务。")
 
 
 class Schedule(NamedTuple):
@@ -246,6 +254,12 @@ def schedule(args, original=False):
         parser.error("请指定有效的 --lat 和 --lon")
     if opts.gl is not None and not (len(opts.gl) == 2 and opts.gl.isascii() and opts.gl.isalpha()):
         parser.error("--gl 需要两位国家代码")
+    if not original and opts.hl is not None:
+        from reanchor import validate_language
+        try:
+            validate_language(opts.hl)
+        except ValueError as error:
+            parser.error(str(error))
     return Schedule(opts.days, args, clock.interval_minutes, jitter)
 
 
@@ -386,6 +400,9 @@ def tail(path):
 
 def dispatch(action, args, control, original=False):
     first = action == "setup"
+    adding_browser = action in ("setup", "install") and "--light" not in args
+    if (adding_browser or "--browser" in args or action == "identity") and os.geteuid() == 0:
+        raise SystemExit("请用普通用户执行，保留 Chromium 沙箱。")
     checkout = vps_source.record_install(BASE, HOME) if first else None
     if first:
         action = "install"
@@ -413,6 +430,8 @@ def dispatch(action, args, control, original=False):
             stop(active)
             if action == "uninstall":
                 plan = vps_source.cleanup_plan(BASE, HOME)
+                vps_source.reject_mounts(HOME)
+                vps_launcher.uninstall(HOME)
                 clear_runtime()
                 if plan is not None:
                     vps_source.remove_checkout(BASE, HOME, plan)
@@ -438,21 +457,23 @@ def dispatch(action, args, control, original=False):
             return
         if not idle:
             raise SystemExit("已有后台任务，先用 stop 停止。")
-        if "--browser" in args:
-            if os.geteuid() == 0:
-                raise SystemExit("浏览器模式请使用普通用户，保留 Chromium 沙箱。")
-            if action != "install" and not BROWSER_READY.is_file():
-                raise SystemExit("请先执行 bash vps.sh install --browser")
+        if action != "install" and "--browser" in args and not BROWSER_READY.is_file():
+            raise SystemExit("请先执行 bash vps.sh install --browser")
+        if action == "install" and "--gip" in args:
+            vps_launcher.install(BASE, HOME)
         runtime_environment()
         if action == "install":
             with child_guard():
-                return install(browser=bool(args))
+                return install(browser=adding_browser)
         if not (HOME / ".ready").is_file():
             raise SystemExit("安装未完成，请重新执行 bash vps.sh install")
         check_env()
         if action == "start":
             return launch(args, active, control, original)
         with child_guard():
+            if action == "identity":
+                raise SystemExit(subprocess.call([PYTHON, "-I", "-B", BASE / "identity_check.py"],
+                                                 pass_fds=(active,)))
             raise SystemExit(subprocess.call(command([action, *args], original), pass_fds=(active,)))
 
 
@@ -471,10 +492,11 @@ def main(argv):
             raise SystemExit("原版可选 regions、fingerprint、probe、run、start、logs、history")
     action, *args = argv
     if action in ("install", "setup"):
-        if args not in ([], ["--browser"]):
+        if (set(args) - {"--browser", "--light", "--gip"} or len(args) != len(set(args))
+                or ("--browser" in args and "--light" in args)):
             raise SystemExit(HELP)
     elif action not in ("start", "regions", "probe", "exits", "fingerprint", "run"):
-        if args or action not in ("stop", "uninstall", "status", "logs", "history"):
+        if args or action not in ("stop", "uninstall", "status", "logs", "history", "identity"):
             raise SystemExit(HELP)
     # A menu action spawns its own manager. Never keep this lock or its private HOME in the menu.
     previous = dict(os.environ)
@@ -487,7 +509,7 @@ def main(argv):
         os.close(control)
         os.environ.clear()
         os.environ.update(previous)
-    if action == "setup":
+    if action == "setup" and "--gip" not in args:
         print("以后打开菜单请运行 ~/google-ip/vps.sh")
         if sys.stdin.isatty():
             from vps_menu import menu

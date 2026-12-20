@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Only call the entry point after the full function has arrived through the pipe.
+install_google_ip() (
+    set -euo pipefail
+    umask 077
+    local repo=https://github.com/ones20250/google_ip.git dest="$HOME/google-ip"
+    local mode=--browser menu=yes action=setup
+    local -a missing=()
+    for arg in "$@"; do
+        case "$arg" in
+            --light) mode=--light ;;
+            --no-menu) menu=no ;;
+            *) echo '可选参数为 --light 和 --no-menu。' >&2; exit 2 ;;
+        esac
+    done
+    if [[ "$(uname -s)" != Linux || ! -d /proc/self ]]; then
+        echo '请在 Linux VPS 的普通用户终端执行安装。' >&2
+        exit 1
+    fi
+    if (( EUID == 0 )); then
+        echo '请切换至普通用户后安装，不要用 root 或 sudo 启动整个脚本。浏览器需要开启沙箱。' >&2
+        exit 1
+    fi
+    if [[ ! -d "$HOME" || "$HOME" != /* || -L "$dest" ]]; then
+        echo '家目录或目标路径异常，未修改。' >&2
+        exit 1
+    fi
+    if [[ -e "$dest" && ! -f "$dest/vps_launcher.py" ]]; then
+        echo '已有 ~/google-ip 目录。为避免覆盖，请先备份并按旧版说明卸载，再安装。' >&2
+        exit 1
+    fi
+    if command -v gip >/dev/null && [[ ! -f "$dest/.google-ip-vps/launcher.json" ]]; then
+        echo '已存在同名 gip，未覆盖。请先检查 command -v gip。' >&2
+        exit 1
+    fi
+    echo '1/3 检查 Git、Python、venv 和系统环境'
+    if ! command -v git >/dev/null; then missing+=(git); fi
+    if ! command -v python3 >/dev/null; then
+        missing+=(python3 python3-venv)
+    elif ! python3 -I -B -c 'import venv, ensurepip' 2>/dev/null; then
+        missing+=(python3-venv)
+    fi
+    if command -v apt-get >/dev/null && [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+        missing+=(ca-certificates)
+    fi
+    if (( ${#missing[@]} )); then
+        echo "缺少系统共用软件：${missing[*]}。安装后会保留这些系统包。"
+        if [[ ! -x /usr/bin/apt-get || ! -x /usr/bin/sudo ]]; then
+            echo '请管理员补齐上面列出的软件，再执行安装命令。' >&2
+            exit 1
+        fi
+        /usr/bin/sudo /usr/bin/apt-get update </dev/null
+        /usr/bin/sudo /usr/bin/apt-get -y --no-remove --no-install-recommends install "${missing[@]}" </dev/null
+    fi
+    if ! python3 -I -B -c 'import sys, venv, ensurepip; sys.exit(sys.version_info < (3,10) or sys.implementation.name != "cpython")'; then
+        echo '需要 CPython 3.10 或更新版本、venv 和 ensurepip。' >&2
+        exit 1
+    fi
+    echo '2/3 准备公开仓库副本'
+    if [[ ! -e "$dest" ]]; then
+        GIT_TERMINAL_PROMPT=0 git -c credential.helper= clone --quiet --depth 1 --no-tags "$repo" "$dest" </dev/null
+    elif [[ ! -O "$dest" || ! -d "$dest/.git" || -L "$dest/.git" ]] ||
+         [[ "$(git -C "$dest" config --get remote.origin.url)" != "$repo" ]]; then
+        echo '目录不属于本安装器，已保留。' >&2
+        exit 1
+    elif [[ -e "$dest/.google-ip-vps" ]]; then
+        [[ -f "$dest/.google-ip-vps/checkout.json" ]] || { echo '请在手动安装的目录内运行 bash vps.sh install。' >&2; exit 1; }
+        action=install
+    fi
+    echo '3/3 安装独立运行环境并注册 gip'
+    if ! bash "$dest/vps.sh" "$action" "$mode" --gip </dev/null; then
+        echo '安装未完成，请检查上方提示。可再次运行安装命令，或用 ~/google-ip/vps.sh uninstall 清理。' >&2
+        exit 1
+    fi
+    hash -r
+    command -v gip >/dev/null || { echo '请检查 PATH 是否包含 gip 所在目录。' >&2; exit 1; }
+    echo '安装完成。输入 gip 打开管理菜单，输入 gip uninstall 卸载。'
+    if [[ "$menu" == yes ]] && ( : < /dev/tty ) 2>/dev/null; then
+        gip menu </dev/tty
+    fi
+)
+
+install_google_ip "$@"

@@ -1,27 +1,34 @@
 #!/usr/bin/env bash
-# Run only on a fresh runner with the checked-out source as the local Git remote.
+# Use a fresh runner's isolated HOME. The bootstrap must match the tested revision.
 set -euo pipefail
 src="$PWD"
 work="$(mktemp -d "$RUNNER_TEMP/google-ip-check.XXXXXXXX")"
 export HOME="$work/home"
 mkdir -m 700 "$HOME"
+export PATH="$HOME/.local/bin:$PATH"
 unset XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME
 export RECORD_PIDS="$work/processes"
-git clone -q --no-local --no-tags --depth 1 "$src" "$HOME/google-ip"
-git -C "$HOME/google-ip" remote set-url origin https://github.com/ones20250/google_ip.git
+curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$GITHUB_SHA/install.sh" > "$work/bootstrap"
+cmp "$src/install.sh" "$work/bootstrap"
+cat "$work/bootstrap" | bash -s -- --no-menu
+test "$(command -v gip)" = "$HOME/.local/bin/gip"
+test "$(git --no-optional-locks -C "$HOME/google-ip" rev-parse HEAD)" = "$GITHUB_SHA"
+gip status
+bash --noprofile --norc -c 'gip status'
+printf '4\n0\n' | gip menu
+gip identity
+gip upstream regions > "$work/regions"
 cd "$HOME/google-ip"
-./vps.sh setup </dev/null
-printf '4\n0\n' | ./vps.sh menu
-./vps.sh upstream regions > "$work/regions"
 grep -F 'US-Los_Angeles' "$work/regions"
 ./vps.sh run --lat 34.0522 --lon -118.2437 --gl US --dry-run --actions 1
-./vps.sh install --browser
 runtime="$PWD/.google-ip-vps"
 test -f "$runtime/.browser-ready"
 # The same real Chromium executable as production, with every page fulfilled by a fixture.
 (
   export REANCHOR_BROWSER_TEST=1 PLAYWRIGHT_BROWSERS_PATH="$runtime/browsers" TMPDIR="$runtime/tmp"
   export HOME="$runtime/profile"
+  if test -d "$runtime/native"; then export LD_LIBRARY_PATH="$runtime/native"; fi
+  "$runtime/venv/bin/python" -I -B -m unittest discover -s tests -p 'test_identity.py' -v
   "$runtime/venv/bin/python" -I -B -m unittest discover -s tests -p 'test_browser_check.py' -v
 )
 test ! -e "$runtime/state/probe_history.jsonl"
@@ -68,7 +75,9 @@ fi
 # Restore the exact original contents before checking clean-checkout removal.
 cat "$src/reanchor.py" > reanchor.py
 cd "$HOME"
-~/google-ip/vps.sh uninstall
+gip uninstall
+hash -r
+if command -v gip; then echo "Launcher still present"; exit 1; fi
 test ! -e "$HOME/google-ip"
 for pid in $(cat "$RECORD_PIDS"); do
   test ! -d "/proc/$pid" || { echo "Test child still present: $pid"; exit 1; }

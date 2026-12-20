@@ -1,0 +1,164 @@
+"""Register the short command without modifying shell profiles or replacing user files."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+
+SYSTEM = Path("/usr/local/bin/gip")
+RECORD = "launcher.json"
+
+
+def launcher(uid):
+    # Even a system-wide command may only run this user's copy, never as root.
+    return f"""#!/bin/bash
+# ones20250/google_ip launcher v1
+if (( EUID != {uid} || EUID == 0 )); then
+    echo '请使用安装 gip 的普通用户运行。' >&2
+    exit 1
+fi
+exec /bin/bash -- "$HOME/google-ip/vps.sh" "$@"
+""".encode()
+
+
+# The privileged operation is limited to a single fixed regular file. No paths
+# or executable code are read from the user's checkout by this helper.
+_SYSTEM_HELPER = r"""
+import os, stat, sys
+target = "/usr/local/bin/gip"
+uid = int(os.environ["SUDO_UID"])
+assert uid > 0
+content = CONTENT
+folder = os.stat("/usr/local/bin")
+if folder.st_uid != 0 or folder.st_mode & 0o022:
+    sys.exit("拒绝使用非管理员独占的系统目录")
+if sys.argv[1] == "add":
+    with open(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o755), "wb") as f:
+        f.write(content)
+        os.fchmod(f.fileno(), 0o755)
+elif sys.argv[1] == "remove":
+    info = os.lstat(target)
+    if (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+            and (info.st_dev, info.st_ino) == tuple(map(int, sys.argv[2:]))
+            and info.st_size == len(content) and open(target, "rb").read() == content):
+        os.unlink(target)
+    else:
+        sys.exit("gip 已变化，保留现有命令。")
+"""
+
+
+def system_command(action, *identity):
+    sudo = "/usr/bin/sudo"
+    if not os.access(sudo, os.X_OK):
+        raise SystemExit("无法管理 /usr/local/bin/gip。请先将 ~/.local/bin 加入 PATH 再安装。")
+    helper = _SYSTEM_HELPER.replace("CONTENT", repr(launcher(os.getuid())))
+    subprocess.run([sudo, "/usr/bin/python3", "-I", "-B", "-c", helper, action,
+                    *map(str, identity)], check=True)
+
+
+def choices(home):
+    return {"local": home / ".local/bin/gip", "bin": home / "bin/gip", "system": SYSTEM}
+
+
+def _same(path, record):
+    info = path.lstat()
+    uid = 0 if path == SYSTEM else os.getuid()
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_nlink == 1
+            and [info.st_dev, info.st_ino] == record.get("identity")
+            and info.st_size == len(launcher(os.getuid()))
+            and path.read_bytes() == launcher(os.getuid()))
+
+
+def install(base, runtime):
+    home = Path.home()
+    if os.getuid() == 0 or base != home.resolve() / "google-ip" or not (runtime / "checkout.json").is_file():
+        raise SystemExit("短命令只支持普通用户的一键安装目录 ~/google-ip。")
+    marker = runtime / RECORD
+    if os.path.lexists(marker):
+        record = _load(marker)
+        current = choices(home)[record["entry"]]
+        if current.exists() and _same(current, record) and shutil.which("gip") == str(current):
+            return
+        raise SystemExit("已有 gip 记录与命令不一致，未覆盖。请检查 PATH 和现有命令。")
+    if shutil.which("gip"):
+        raise SystemExit("已有同名 gip，未覆盖。请使用 ~/google-ip/vps.sh 直接管理本副本。")
+    path_dirs = {Path(p) for p in os.get_exec_path() if os.path.isabs(p)}
+    for key, target in choices(home).items():
+        if target.parent not in path_dirs:
+            continue
+        if os.path.lexists(target):
+            raise SystemExit(f"已存在 {target}，未覆盖。")
+        if target == SYSTEM:
+            print("当前 PATH 没有用户命令目录，将用 sudo 在 /usr/local/bin 注册专属 gip，卸载时也需要 sudo。", flush=True)
+            system_command("add")
+            made = []
+        else:
+            made = []
+            for directory in (home / ".local", target.parent) if key == "local" else (target.parent,):
+                if directory.is_symlink():
+                    raise SystemExit(f"拒绝在符号链接目录中写入 {directory}")
+                if not directory.exists():
+                    directory.mkdir(mode=0o700)
+                    made.append(directory.name)
+                if not directory.is_dir() or directory.stat().st_uid != os.getuid():
+                    raise SystemExit("用户命令目录归属异常")
+            with target.open("xb") as stream:
+                stream.write(launcher(os.getuid()))
+                os.fchmod(stream.fileno(), 0o700)
+        info = target.lstat()
+        record = {"entry": key, "identity": [info.st_dev, info.st_ino], "created": made}
+        try:
+            with marker.open("x", encoding="utf-8") as stream:
+                json.dump(record, stream)
+        except BaseException:
+            _remove(home, record)
+            raise
+        print(f"已注册命令 {target}。输入 gip 即可打开菜单。")
+        return
+    raise SystemExit('当前 PATH 缺少命令目录。请执行 export PATH="$HOME/.local/bin:$PATH" 后重新运行安装命令。')
+
+
+def _load(marker):
+    if marker.is_symlink() or not marker.is_file():
+        raise SystemExit("短命令记录异常，请检查 launcher.json。")
+    try:
+        record = json.loads(marker.read_text(encoding="utf-8"))
+        if (isinstance(record, dict) and record.get("entry") in ("local", "bin", "system")
+                and isinstance(record.get("created"), list)):
+            return record
+    except (ValueError, OSError):
+        pass
+    raise SystemExit("短命令记录损坏，请检查 launcher.json。")
+
+
+def _remove(home, record):
+    target = choices(home)[record["entry"]]
+    if target != SYSTEM and (target.parent.is_symlink() or
+                             (record["entry"] == "local" and (home / ".local").is_symlink())):
+        raise SystemExit("命令目录已替换，请检查 gip 所在目录。")
+    if os.path.lexists(target):
+        if not _same(target, record):
+            print("检测到 gip 已被替换或修改，已保留该文件。")
+            return
+        if target == SYSTEM:
+            system_command("remove", *record["identity"])
+        else:
+            target.unlink()
+        if os.path.lexists(target):
+            raise SystemExit("无法删除短命令 gip，请检查权限。")
+    if target != SYSTEM:
+        for path in (target.parent, home / ".local") if record["entry"] == "local" else (target.parent,):
+            if path.name in record["created"]:
+                try:
+                    path.rmdir()  # Only remove directories we created, and only if still empty.
+                except OSError:
+                    pass
+    print("短命令已清除。")
+
+
+def uninstall(runtime):
+    marker = runtime / RECORD
+    if os.path.lexists(marker):
+        _remove(Path.home(), _load(marker))

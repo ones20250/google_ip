@@ -22,11 +22,12 @@ jobs:
       - name: Check CLI, dependency pins, continuous and timed scheduling
         run: |
           bash -n vps.sh
+          bash -n install.sh
           bash -n tests/linux_setup.sh
           python3 -I -B -m unittest discover -s tests -v
       - name: Install pinned wheels and read the local region list
         run: |
-          bash vps.sh install
+          bash vps.sh install --light
           bash vps.sh status
           bash vps.sh regions > "$RUNNER_TEMP/regions.txt"
           grep -F 'US-Los_Angeles' "$RUNNER_TEMP/regions.txt"
@@ -34,7 +35,7 @@ jobs:
           test -f .google-ip-vps/.ready
           test ! -e .google-ip-vps/state/probe_history.jsonl
           test ! -e "$HOME/.ip-reanchor"
-      - name: Test fresh install, Los Angeles location, live Chromium shutdown and empty HOME
+      - name: Test curl install, gip, client identity, Chromium shutdown and empty HOME
         run: bash tests/linux_setup.sh
       - name: Check cleanup
         if: always()
