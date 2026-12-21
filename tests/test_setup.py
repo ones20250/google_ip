@@ -169,7 +169,7 @@ class SourceTest(unittest.TestCase):
         self.state = self.project / ".google-ip-vps"
         for name in ("vps.sh", "vps_source.py", "vps_children.py", "vps_launcher.py", "vps_libs.py",
                      "vps.py", "identity_state.py", "gip_history.py", "gip_http.py", "gip_windows.py", "vps_resume.py",
-                     "gip_logs.py"):
+                     "gip_logs.py", "gip_diagnostics.py"):
             (self.project / name).write_bytes((BASE / name).read_bytes())
         self.env = dict(os.environ, HOME=str(self.home))
 

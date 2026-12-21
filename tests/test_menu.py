@@ -119,8 +119,13 @@ class MenuTest(unittest.TestCase):
         self.assertEqual(self.interact("0"), [])
         for label in ("10  HTTP 核对当前出口与运行环境（联网）", "13  HTTP 和 Chromium 联合自检（联网）",
                       "ipify", "ipwho.is", "gip identity --offline", "3、10、12 不启动浏览器",
-                      "后台运行时可直接选 10", "2、8、13、14，请先按 7 停止后台"):
+                      "后台运行时可直接选 10", "2、8、13、14、22 仅在后台停止时可用"):
             self.assertIn(label, self.output)
+
+    def test_local_diagnostics_and_google_check_are_separate(self):
+        self.assertEqual(self.interact("21", "22", "0", "0"), [command("diagnose")])
+        self.assertEqual(self.interact("22", "1", "22", "2", "0"),
+                         [command("check-google", "--ipv4"), command("check-google", "--ipv6")])
 
     def test_browser_identity_needs_explicit_choice_and_installed_browser(self):
         self.assertEqual(self.interact("13", "10", "0"), [command("identity")])

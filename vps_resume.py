@@ -170,6 +170,11 @@ def discard_inactive(home):
     data = gip_history.read_json(home / PLAN, private=True, limit=LIMIT)
     if os.path.lexists(home / OFF) or data.get("boot") == boot():
         forget(home)
+    elif valid_plan(data) and not data["original"] and "--dual-stack" in data["args"]:
+        # status can run before the delayed timer. Keep its schedule and deadline
+        # together until restore() verifies both under the job and control locks.
+        return True
+    return False
 
 
 def valid_plan(data):
@@ -209,6 +214,31 @@ def update_slot(text, end, dual, jitter):
     if end != "持续运行" and when > datetime.fromisoformat(end):
         raise ValueError("下次时间超过原截止时间")
     return match[1] or "4", when.timestamp()
+
+
+def boot_slot(text, end, interval, jitter, routes, now):
+    """A waiting dual job keeps its next turn. Never replay a half-run request."""
+    if not routes or all(routes.get(f, {}).get("phase") == "线路未通" for f in ("4", "6")):
+        raise ValueError("双栈线路状态异常")
+    slot = update_slot(text, end, True, jitter)
+    if slot:
+        # A normal next_slot() is never further away than one full interval.
+        # Reject impossible future times, including a large backwards clock step.
+        if slot[1] is not None and slot[1] > now + interval * 60 + jitter + 1:
+            raise ValueError("下一轮时间异常")
+        return (text, *slot)
+    match = re.fullmatch(r"IPv([46]) 本轮执行中", text)
+    if not match:
+        raise ValueError("无法核实中断的线路")
+    current = match[1]
+    phase = routes.get(current, {}).get("phase")
+    if phase == "失败":
+        raise ValueError("上次运行失败")
+    # A memory wait did not advance the rotation. In all other cases the
+    # interrupted worker might have reached the network before power was lost.
+    family = current if phase == "资源等待" else ("6" if current == "4" else "4")
+    stamp = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds")
+    return f"下次启动 IPv{family} {stamp}，本次额外等待 0 秒", family, now
 
 
 def remaining(end):

@@ -34,7 +34,7 @@ class VpsLinuxTest(unittest.TestCase):
         self.project.mkdir()
         for filename in ("vps.sh", "vps.py", "vps_children.py", "vps_source.py", "vps_menu.py",
                          "vps_launcher.py", "vps_libs.py", "identity_state.py", "gip_history.py", "gip_http.py",
-                         "gip_windows.py", "gip_logs.py", "vps_memory.py",
+                         "gip_windows.py", "gip_logs.py", "gip_diagnostics.py", "vps_memory.py",
                          "vps_resume.py"):
             shutil.copyfile(ROOT / filename, self.project / filename)
         (self.project / "regions.json").write_text('{"regions":[{"code":"JP-Tokyo"}]}')
@@ -455,6 +455,64 @@ def proxy_settings(): return {}
         self.assertFalse(plan.exists())
         self.cli("_resume")
         self.assertIn("后台未运行", self.cli("status"))
+
+    def prepare_dual_boot(self, text, phase="部分完成"):
+        from datetime import datetime, timezone, timedelta
+        end = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(timespec="seconds")
+        self.prepare_boot(["1", "--dual-stack", "--expect-country", "US"], until=end)
+        (self.project / "vps_memory.py").write_text("RESERVE_MIB = 192\ndef available_mib(): return 500\n")
+        (self.data / "until").write_text(end)
+        progress = "基础间隔 20 分钟，增强版，额外随机等待 0–180 秒，IPv4 / IPv6 双栈轮流运行（仅轻量 HTTP）。" + text
+        (self.data / "schedule.txt").write_text(progress)
+        health = self.data / "state" / "health.json"
+        health.write_text(json.dumps({"dual": {"4": {"phase": phase, "partials": 4}}}))
+        health.chmod(0o600)
+        return end, progress
+
+    def test_cold_boot_preserves_wait_across_status_and_cannot_duplicate_a_job(self):
+        from datetime import datetime, timezone, timedelta
+        next_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec="seconds")
+        end, progress = self.prepare_dual_boot(f"下次启动 IPv6 {next_at}，本次额外等待 20 秒")
+        for cmd in ("probe", "run"):
+            self.assertIn("等待开机恢复", self.cli(cmd, "--expect-country", "US", success=False))
+        self.assertIn("脱敏诊断结束", self.cli("diagnose"))
+        for _ in range(2):
+            self.assertIn("等待定时器", self.cli("status"))
+            self.assertEqual((self.data / "schedule.txt").read_text(), progress)
+        try:
+            self.assertIn("已启动", self.cli("_resume"))
+            self.assertNotIn("已启动", self.cli("_resume"))
+            self.assertIn("恢复运行", self.cli("logs", "--current"))
+            self.assertEqual((self.data / "until").read_text(), end)
+            self.assertIn("连续部分完成 4", self.cli("status"))
+            self.assertEqual((self.data / "schedule.txt").read_text(), progress)
+            self.assertFalse((self.project / "calls.jsonl").exists())
+        finally:
+            self.cli("stop")
+        self.assertFalse((self.data / "resume.json").exists())
+
+    def test_cold_boot_does_not_restart_the_interrupted_family(self):
+        end, _ = self.prepare_dual_boot("IPv4 本轮执行中", phase="开始")
+        calls = self.project / "calls.jsonl"
+        try:
+            self.assertIn("已启动", self.cli("_resume"))
+            for _ in range(100):
+                if calls.exists() and calls.stat().st_size:
+                    break
+                time.sleep(.05)
+            self.assertEqual(json.loads(calls.read_text())[1], ["run", "--expect-country", "US", "--ipv6"])
+            self.assertEqual((self.data / "until").read_text(), end)
+            self.assertIn("上次开机期间本轮中断", self.cli("status"))
+        finally:
+            self.cli("stop")
+
+    def test_cold_boot_must_not_adopt_stale_slots(self):
+        self.prepare_dual_boot("IPv4 本轮执行中", phase="开始")
+        os.utime(self.data / "schedule.txt", (1, 1))
+        self.assertIn("开机恢复失败", self.cli("_resume", success=False))
+        self.assertIn("已保护停止", self.cli("status"))
+        self.assertFalse((self.project / "calls.jsonl").exists())
+        self.assertFalse((self.data / "resume.json").exists())
 
     def test_private_manual_resume_preserves_config_and_does_not_grant_boot(self):
         from datetime import datetime, timezone, timedelta

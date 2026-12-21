@@ -16,6 +16,22 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
 
 
 class RedirectTest(unittest.TestCase):
+    def test_search_errors_are_separate_from_cross_domain_and_unknown_after_truncation(self):
+        summary = dict(attempted=0, succeeded=0, final_succeeded=0, kinds={}, outcomes={}, events=[])
+        for _ in range(gip_http.MAX_EVENTS+1):
+            gip_http.count_action(summary, dict(kind="search", http=302, result="redirect",
+                                                redirect=dict(reason="regional", host="www.google.com.hk")))
+        for result, code in (("ok", 200), ("error", 0), ("blocked", 429), ("http_error", 503),
+                             ("redirect", 302)):
+            gip_http.count_action(summary, dict(kind="search", http=code, result=result))
+        counts = summary["kinds"]["search"]
+        outcome = gip_http.outcome(summary, "search", counts)
+        self.assertEqual(gip_http.search_breakdown(summary, counts, outcome),
+                         dict(cross_origin=gip_http.MAX_EVENTS + 1, blocked=1, error=1, http_error=1,
+                              unresolved=gip_http.MAX_EVENTS + 2))
+        for bad in (None, True, -1, {}, 10):
+            self.assertIsNone(gip_http.search_breakdown(summary, counts, dict(outcome, error=bad)))
+
     def test_only_recognized_302_responses_qualify_for_independent_probes(self):
         src = "https://www.google.com/search"
         hk = "https://www.google.com.hk/search?q=hidden"

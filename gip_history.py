@@ -16,6 +16,8 @@ HEALTH = "health.json"
 HISTORY_LIMIT = 8 * 1024 * 1024
 LOG_LIMIT = 2 * 1024 * 1024
 REDIRECT_LIMIT = 3
+EXIT_CHECKS = ("primary", "retry", "backup", "unreachable", "rejected")
+EXIT_ERRORS = ("dns", "connect", "timeout")
 
 
 def now():
@@ -48,10 +50,22 @@ def save_json(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     file = tempfile.NamedTemporaryFile(dir=path.parent, delete=False, encoding="utf-8", mode="w")
     tmp = Path(file.name)
+    durable = (path.name == HEALTH and "dual" in data and hasattr(os, "O_DIRECTORY"))
     try:
         with file:
             json.dump(data, file, ensure_ascii=False)
+            if durable:
+                file.flush()
+                os.fsync(file.fileno())
         tmp.replace(path)
+        if durable:
+            # A boot slot depends on the health file in state/, not only on
+            # the separately persisted schedule in its parent directory.
+            folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -131,7 +145,11 @@ def read_health(state):
         return {}
     for row in routes.values():
         if not isinstance(row, dict) or set(row) - {
-                "phase", "reason", "verdict", "attempt", "evidence", "failures", "partials", "redirects_only"}:
+                "phase", "reason", "verdict", "attempt", "evidence", "failures", "partials", "redirects_only",
+                "exit_check", "exit_error"}:
+            return {}
+        if ("exit_check" in row and row["exit_check"] not in EXIT_CHECKS
+                or "exit_error" in row and row["exit_error"] not in EXIT_ERRORS):
             return {}
         if row.get("phase") not in ("开始", "完成", "部分完成", "降频跳过", "资源等待", "失败",
                                     "已停止", "线路未通", "未取得结果", "跳转暂缓"):
@@ -160,6 +178,25 @@ def begin_job(state, dual):
         path.unlink(missing_ok=True)
 
 
+def exit_check(state, family, check, error=""):
+    """Attach only bounded, non-identifying labels to the current dual-stack attempt."""
+    if family not in ("4", "6") or check not in EXIT_CHECKS or error not in ("", *EXIT_ERRORS):
+        return
+    data = read_health(state)
+    row = data.get("dual", {}).get(family)
+    if not row or row.get("phase") != "开始":
+        return
+    row["exit_check"] = check
+    if error:
+        row["exit_error"] = error
+    else:
+        row.pop("exit_error", None)
+    try:
+        save_json(state / HEALTH, data)
+    except OSError:
+        pass  # Optional diagnostics cannot decide whether a worker may run.
+
+
 def health(state, phase, *, reason="", verdict="", evidence=False, family=None, redirect_only=False):
     path = state / HEALTH
     data = read_health(state)
@@ -174,6 +211,9 @@ def health(state, phase, *, reason="", verdict="", evidence=False, family=None, 
     stamp = now()
     if phase in ("开始", "资源等待"):
         old.update(attempt=stamp, reason="", verdict="")
+    if phase in ("开始", "资源等待", "跳转暂缓"):
+        old.pop("exit_check", None)
+        old.pop("exit_error", None)
     if evidence:
         old["evidence"] = stamp
     if phase in ("失败", "线路未通"):
@@ -250,6 +290,8 @@ def _show_one(label, info, idle):
     partials = info.get("partials")
     print("最近取得地区读数", _text(info.get("evidence")), "整轮连续失败", count if type(count) is int else "-",
           f"连续部分完成 {partials}" if type(partials) is int else "")
+    if info.get("exit_check") in ("retry", "backup"):
+        print("  出口首查无响应，" + ("同族备用地址恢复" if info["exit_check"] == "backup" else "原站重试恢复"))
     if type(info.get("redirects_only")) is int and info["redirects_only"] > 0:
         print(f"  连续仅普通跳转且地区未达标或待确认 {info['redirects_only']} 轮",
               "下次轮到该线路时暂缓一次" if cooldown_due(info) else "")
@@ -267,6 +309,35 @@ def reading(row):
 
 def _country(value):
     return value if isinstance(value, str) and len(value) == 2 and value.isascii() and value.isalpha() else "-"
+
+
+def google_observation(row):
+    """Independent, attributable Google reading. Never infer one from a target or host."""
+    signals = row.get("signals")
+    item = signals.get("google") if isinstance(signals, dict) else None
+    country = _country(row.get("jump"))
+    if (not isinstance(item, dict) or not country.isupper() or country in ("XX", "ZZ")
+            or item.get("country") != country or row.get("verdict") == "BLOCKED"):
+        return None
+    source = item.get("source")
+    browser = row.get("browser")
+    footer = browser.get("footer") if isinstance(browser, dict) else None
+    if not isinstance(footer, dict):
+        footer = {}
+    if (footer.get("source") == "conflict"
+            or (footer.get("source") == "ip" and footer.get("country") not in (None, "", country))):
+        return None
+    if source == "browser_footer_ip":
+        home = item.get("homepage")
+        if (not isinstance(browser, dict) or browser.get("status") != "ok"
+                or footer.get("source") != "ip" or footer.get("country") != country
+                or not isinstance(home, dict) or home.get("country")
+                or home.get("source") not in ("redirect", "unknown", "error", "http_error")):
+            return None
+    elif (source not in ("userLocationCountryCode", "footer_ip") or type(item.get("http")) is not int
+          or item.get("http") != 200 or "redirect" in item or "homepage" in item):
+        return None
+    return country, source
 
 
 def _signals_match(row):
@@ -425,6 +496,10 @@ def _show_requests(row):
                 f"新增 ceid {c['ceid']} 次，同站校验 " +
                 (_rate(c["verified"], c["checked"]) if c["checked"] else "未执行"))
             print(f"  {gip_http.KINDS[key]}最终确认 2xx {_rate(c['final_succeeded'], n)}  {text}")
+            if key == "search" and n > c["final_succeeded"]:
+                totals = Counter()
+                gip_windows.add_requests(summary, key, kinds[key], totals)
+                print("    " + gip_windows.search_detail(totals))
     elif "outcomes" in summary:
         print("最终统计不完整，仅显示首跳数据。")
     events = summary.get("events")
@@ -481,6 +556,14 @@ def quality(state, *, idle=False):
               "/".join(codes))
         print("IP 库估计", _country(row.get("ip_country")), " 页面判定", _text(row.get("verdict")),
               " 页面固定期望", _target_result(row))
+        observation = google_observation(row)
+        if observation:
+            value, source = observation
+            labels = {"userLocationCountryCode": "页面国家字段", "footer_ip": "IP 页脚",
+                      "browser_footer_ip": "浏览器 IP 页脚"}
+            print("Google 独立读数", value, labels[source])
+        else:
+            print("Google 独立读数未知。跳转域名、期望国家和手动坐标均不作为地区证据。")
         _show_signals(row)
         country = _country(row.get("ip_country"))
         if country != "-" and codes == [codes[0]] * 3 and codes[0] not in ("-", country):
@@ -522,12 +605,7 @@ def summary(state):
             if not counts:
                 continue
             totals = group.setdefault(kind, Counter())
-            totals["attempted"] += counts["attempted"]
-            totals["succeeded"] += counts["succeeded"]
-            found = counts.get("http_302")
-            if type(found) is int and 0 <= found <= counts["attempted"] - counts["succeeded"]:
-                totals["known"] += counts["attempted"]
-                totals["302"] += found
+            gip_windows.add_requests(rec["requests"], kind, counts, totals)
         gap = stamp - group["end"]
         last = group["last"]
         if (recent.get(series) != key or not timedelta(0) <= gap <= MAX_GAP
@@ -570,9 +648,11 @@ def report(state, *, idle=False):
             totals = item.get(kind)
             if totals and totals["attempted"]:
                 ratio = _rate(totals["succeeded"], totals["attempted"])
-                known = totals["known"]
+                known = totals["known_302"]
                 redirects = f"{totals['302']}/{known}" if known else "无记录"
-                print(f"本组{gip_http.KINDS[kind]}成功 {ratio}，HTTP 302 / 有统计的请求 {redirects}（首跳）")
+                final = _rate(totals["final_succeeded"], totals["attempted"])
+                print(f"本组{gip_http.KINDS[kind]}成功 {ratio}，HTTP 302 / 有统计的请求 {redirects}（首跳），"
+                      f"最终确认 2xx {final}")
         if not legacy:
             print("最近样本的固定期望", _target_result(row))
         if consistent(row, target):

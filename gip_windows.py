@@ -49,7 +49,8 @@ def _legacy_details(summary, kind, tried, totals):
                 totals["ceid"] += 1
 
 
-def _add_requests(summary, kind, counts, totals):
+def add_requests(summary, kind, counts, totals):
+    """Use identical denominators for the time windows and grouped histories."""
     tried, ok = counts["attempted"], counts["succeeded"]
     totals["attempted"] += tried
     totals["succeeded"] += ok
@@ -65,6 +66,22 @@ def _add_requests(summary, kind, counts, totals):
         # Before follow-up checks existed only direct 2xx were confirmed.
         totals["final_succeeded"] += ok
         _legacy_details(summary, kind, tried, totals)
+    if kind == "search":
+        details = gip_http.search_breakdown(summary, counts, outcome)
+        if details is None:
+            totals["unclassified"] += tried - ok
+        else:
+            totals.update(details)
+
+
+def search_detail(counts):
+    labels = (("cross_origin", "跨域未跟随"), ("error", "请求异常"), ("http_error", "HTTP 错误"),
+              ("blocked", "访问受限"), ("unclassified", "旧记录或明细不足"))
+    parts = [f"{label} {counts[key]}" for key, label in labels if counts[key]]
+    other = counts["unresolved"] - counts["cross_origin"]
+    if other:
+        parts.append(f"其他未确认跳转 {other}")
+    return "  ".join(parts)
 
 
 class _Window:
@@ -75,18 +92,22 @@ class _Window:
         self.rounds = Counter()
         self.requests = {"search": Counter(), "news": Counter()}
 
-    def add(self, row, stamp, target):
+    def add(self, row, stamp, target, redacted=False):
         import gip_history as history
         self.first = min(self.first or stamp, stamp)
         self.last = max(self.last or stamp, stamp)
         summary = row.get("requests")
+        search_known = search_hk = False
         for kind, counts in history._valid_counts(summary).items():
-            if kind not in self.requests:
+            if kind not in self.requests or (redacted and counts["attempted"] > 1_000_000):
                 continue
             totals = self.requests[kind]
-            previous = totals["hk"]
-            _add_requests(summary, kind, counts, totals)
+            previous, known = totals["hk"], totals["known_target"]
+            add_requests(summary, kind, counts, totals)
+            if kind == "search" and counts["attempted"]:
+                search_known = totals["known_target"] - known == counts["attempted"]
             if kind == "search" and totals["hk"] > previous:
+                search_hk = True
                 self.hk_first = min(self.hk_first or stamp, stamp)
                 self.hk_last = max(self.hk_last or stamp, stamp)
         totals = self.rounds
@@ -119,24 +140,52 @@ class _Window:
         home = google.get("homepage", google)
         if isinstance(home, dict) and gip_http.known_response(home):
             totals["home_known"] += 1
+            totals["both_known"] += int(search_known)
             if home["http"] in gip_http.REDIRECTS and gip_http.is_hk(home["redirect"]):
                 totals["home_hk"] += 1
-        country = history._country(row.get("jump"))
-        if country == "-" or not history._signals_match({"jump": country, "signals": {"google": google}}):
+                totals["both_hk"] += int(search_known and search_hk)
+        observation = history.google_observation(row)
+        if observation is None:
             return
+        country, source = observation
         totals["google"] += 1
+        totals["google_match"] += int(country == target)
+        if source in ("footer_ip", "browser_footer_ip"):
+            totals["google_ip"] += 1
+            totals["google_ip_match"] += int(country == target)
         if self.google_first is None or stamp < self.google_first[0]:
             self.google_first = stamp, country
         if self.google_last is None or stamp >= self.google_last[0]:
             self.google_last = stamp, country
 
-    def display(self, family, hours, target, limited):
+    def display(self, family, hours, target, limited, redacted):
         r = self.rounds
-        title = f"IPv{family} 最近 {hours} 小时"
+        period = "7 天" if hours == 168 else f"{hours} 小时"
+        title = f"IPv{family} 最近 {period}"
         if not self.first:
             print(title, "暂无记录")
             return
         suffix = "（记录未满窗口）" if limited else ""
+        checked = "符合期望" if redacted else f"符合 {target}"
+        result = (f"{checked} {r['google_match']}  不符 {r['google'] - r['google_match']}"
+                  if target else f"未设期望  有效 {r['google']}")
+        result += f"  未知 {r['samples'] - r['google']}  有效 IP 页脚 {r['google_ip']}"
+        if target and r["google_ip"]:
+            result += f"（其中符合 {r['google_ip_match']}）"
+        homepage = _ratio(r["home_hk"], r["home_known"])
+        paired = _ratio(r["both_hk"], r["both_known"])
+        if redacted or hours == 168:
+            # Counts only. Do not interpolate any exit IDs, country codes, timestamps or labels from disk.
+            search, news = self.requests["search"], self.requests["news"]
+            criterion = "三路符合" if target else "三路一致"
+            print(title, f"{r['all']} 轮{suffix}", criterion, _ratio(r["matched"], r["samples"]),
+                  f"  未探测 {r['failed']}  受限 {r['BLOCKED']}")
+            print("  Google", result, " 首页跳香港", homepage, " 同轮搜索与首页均跳香港", paired)
+            print("  搜索首跳 302", _ratio(search["302"], search["known_302"]),
+                  " 搜索跳香港", _ratio(search["hk"], search["known_target"]),
+                  " 搜索最终 2xx", _ratio(search["final_succeeded"], search["attempted"]),
+                  " 新闻最终 2xx", _ratio(news["final_succeeded"], news["attempted"]), search_detail(search))
+            return
         print(title, f"{r['all']} 轮  首末跨度 {_span(self.first, self.last)}{suffix}")
         label = f"三路符合 {target}" if target else "未设期望，三路一致"
         states = (("PARTIAL", "部分"), ("CONFLICT", "冲突"), ("BLOCKED", "受限"),
@@ -151,8 +200,8 @@ class _Window:
             if r["google"] > 1:
                 trend += " → " + self.google_last[1]
         if r["samples"]:
-            print(f"  Google 有效国家首末 {trend}（{r['google']}/{r['samples']} 条）  首页跳香港",
-                  _ratio(r["home_hk"], r["home_known"]))
+            print(f"  Google 有效国家首末 {trend}（{r['google']}/{r['samples']} 条）  首页跳香港", homepage)
+            print("  Google 独立判断", result)
         reasons = (("unsupported", "页面提示地区不可用"), ("unknown", "未找到国家字段"),
                    ("error", "请求异常"), ("http_error", "HTTP 异常"), ("blocked", "访问受限"),
                    ("redirect", "跳转未取得国家"))
@@ -171,6 +220,10 @@ class _Window:
                 detail += "\n       跳香港 " + _ratio(counts["hk"], counts["known_target"])
                 if self.hk_first and self.hk_first != self.hk_last:
                     detail += f"  首末相隔 {_span(self.hk_first, self.hk_last)}"
+                detail += "  同轮搜索与首页均跳香港 " + paired
+                failures = search_detail(counts)
+                if failures:
+                    detail += "\n       " + failures
             else:
                 detail += "\n       新增 ceid " + _ratio(counts["ceid"], counts["known_target"])
                 if counts["checked"]:
@@ -178,8 +231,8 @@ class _Window:
             print(label, detail)
 
 
-def show(state, *, now=None):
-    """Two streaming passes retain only four windows, even with rotating histories."""
+def show(state, *, now=None, redacted=False):
+    """Two streaming passes retain only six windows, even with rotating histories."""
     now = now or datetime.now(timezone.utc)
     latest = {}
     for family, key, _, stamp in _samples(state, now):
@@ -187,7 +240,7 @@ def show(state, *, now=None):
             latest[family] = stamp, key
     if not latest:
         return
-    cutoffs = {h: now - timedelta(hours=h) for h in (24, 72)}
+    cutoffs = {h: now - timedelta(hours=h) for h in (24, 72, 168)}
     windows = {(f, h): _Window() for f in ("4", "6") for h in cutoffs}
     earliest = {}
     for family, key, row, stamp in _samples(state, now):
@@ -196,11 +249,18 @@ def show(state, *, now=None):
         earliest[family] = min(earliest.get(family, stamp), stamp)
         for hours, start in cutoffs.items():
             if stamp >= start:
-                windows[family, hours].add(row, stamp, key[-1])
+                windows[family, hours].add(row, stamp, key[-1], redacted)
 
-    print(f"\n双栈效果（截至 {now.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S} UTC）")
-    print("每条线路只看最近一次双栈运行的同一出口、期望和定位。首末跨度不代表连续运行。")
+    if redacted:
+        print("双栈效果（仅汇总，同一线路最近出口与定位分组）")
+        print("Google 独立读数包括页面国家字段和 IP 页脚。同轮比对要求首页及全部搜索都有明细。")
+    else:
+        print(f"\n双栈效果（截至 {now.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S} UTC）")
+        print("每条线路只看最近一次双栈运行的同一出口、期望和定位。首末跨度不代表连续运行。")
+        print("Google 独立判断只计明确的 IP 页脚和页面国家字段，香港域名、手动坐标和期望国家不作为地区证据。")
+        print("页面国家字段未注明 IP 来源。旧记录缺少来源时仍保留三路历史结果，Google 独立判断列为未知。")
+        print("同轮比对只计首页与全部搜索都有明细的轮次，任一搜索跳香港且首页也跳香港时计入分子。")
     print("2xx 按实际尝试统计，未确认不等于不可用。302 和跳转比例只统计有对应明细的请求，— 表示缺少读数。")
     for (family, hours), window in windows.items():
         target = latest[family][1][-1] if family in latest else None
-        window.display(family, hours, target, earliest.get(family, now) > cutoffs[hours])
+        window.display(family, hours, target, earliest.get(family, now) > cutoffs[hours], redacted)

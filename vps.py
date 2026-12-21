@@ -28,6 +28,7 @@ import vps_source
 import vps_resume as resume
 import gip_history as history
 import gip_logs
+import gip_diagnostics
 
 
 def _paths(base):
@@ -59,7 +60,9 @@ gip identity                            仅用 HTTP 核对当前出口、后台�
 gip identity --browser                  另开独立 Chromium 自检，可配合下列任一选项
 gip identity --offline                  仅在本机检查，不查询出口
 gip identity --ipv4 或 --ipv6           指定 HTTP 协议族，浏览器沿用系统路由
-gip report                              查看地区变化与双栈 24 / 72 小时统计（离线）
+gip report                              查看地区变化与双栈 24 / 72 小时、7 天统计（离线）
+gip diagnose                            一键脱敏诊断，仅输出本地汇总（离线）
+gip check-google --ipv4 或 --ipv6        单独核验 Google 首页和香港站落地（联网，后台停止时）
 gip keywords [US]                       查看最近或指定国家的词库状态（离线）
 gip quality                             分线路查看请求完成率和地区核对结果（离线）
 gip probe --expect-country US           按出口定位，与固定期望美国对照
@@ -163,14 +166,17 @@ def clear_job(active, *, acknowledge=True):
     """Drop only ephemeral job data, keeping history and protective stops."""
     if not pending_job(active):
         return
+    waiting = False
     if acknowledge or STOP.exists() or HALTED.exists():
         resume.forget(HOME)
     else:
-        resume.discard_inactive(HOME)
+        waiting = resume.discard_inactive(HOME)
     vps_source.reject_mounts(STATE)
     if STATE.is_symlink():
         raise SystemExit("运行目录不能是符号链接")
     identity_state.clear(STATE)
+    if waiting:
+        return
     for path in (PLAN, UNTIL, STOP):
         path.unlink(missing_ok=True)
     if acknowledge:
@@ -519,12 +525,14 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
         if dual and history.cooldown_due(history.read_health(STATE).get("dual", {}).get(family, {})):
             history.health(STATE, "跳转暂缓", reason="连续多轮仅普通跳转，本次暂缓，下次轮到该线路再检查",
                            family=family)
+            gip_diagnostics.record(STATE, family)
             if on_start:
                 on_start()
             family = "6" if family == "4" else "4"
         elif dual and (room is None or room < RESERVE_MIB):
             reason = "无法估算可用内存" if room is None else f"可用内存约 {room} MiB，低于 {RESERVE_MIB} MiB"
             history.health(STATE, "资源等待", reason=reason, family=family)
+            gip_diagnostics.record(STATE, family)
             if on_start:
                 on_start()
         else:
@@ -536,6 +544,7 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
             rc = run_child(options, deadline, active, original, env.copy(), on_start)
             if dual:
                 history.end_turn(STATE, family, rc)
+                gip_diagnostics.record(STATE, family)
             if rc is None:
                 return
             if dual and rc == 75:
@@ -564,7 +573,7 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
         _wait_for_slot(wake_at)
 
 
-def write_plan(text, *, restart=False, manual=False):
+def write_plan(text, *, restart=False, manual=False, durable=False):
     # Even a forced exit before publication must leave only managed scratch files.
     from contextlib import ExitStack
 
@@ -584,16 +593,16 @@ def write_plan(text, *, restart=False, manual=False):
         cleanup.callback(Path(name).unlink, missing_ok=True)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(text)
-            if restart or manual:
+            if restart or manual or durable:
                 stream.flush()
                 os.fsync(stream.fileno())
         destination = resume.LAST if manual else resume.PLAN if restart else PLAN.name
         os.replace(name, destination, dst_dir_fd=home)
-        if restart or manual:
+        if restart or manual or durable:
             os.fsync(home)
 
 
-def launch(args, active, control, original=False, *, resume_until=None, handoff=None, manual=False):
+def launch(args, active, control, original=False, *, resume_until=None, handoff=None, manual=False, reboot=False):
     if resume_until is None:
         days, options, interval, jitter = schedule(args, original)
     else:
@@ -624,6 +633,17 @@ def launch(args, active, control, original=False, *, resume_until=None, handoff=
     description = f"基础间隔 {interval} 分钟，{mode}"
     if os.fstat(active).st_size and not pending_job(active):
         raise SystemExit("运行锁内容异常，请核对安装目录。")
+    if reboot and dual:
+        # Both files must come from this active marker, not a previous job.
+        since = os.fstat(active).st_mtime_ns
+        label, _, text = _read_schedule(PLAN, since_ns=since).partition("。")
+        if label != description or _read_schedule(UNTIL, since_ns=since) != end:
+            raise ValueError("原任务的双栈进度不匹配")
+        routes = history.read_health(STATE).get("dual")
+        handoff = resume.boot_slot(text, end, interval, jitter, routes, time.time())
+        for family, row in routes.items():
+            if row["phase"] == "开始":
+                history.health(STATE, "未取得结果", reason="上次开机期间本轮中断", family=family)
     if handoff and not manual and resume.interrupted(HOME):
         return False
     resume.forget(HOME)
@@ -642,7 +662,12 @@ def launch(args, active, control, original=False, *, resume_until=None, handoff=
         history.begin_job(STATE, dual)
     STOP.unlink(missing_ok=True)
     HALTED.unlink(missing_ok=True)
-    UNTIL.write_text(end, encoding="utf-8")
+    durable = dual and restart is not None
+    with UNTIL.open("w", encoding="utf-8") as stream:
+        stream.write(end)
+        if durable:
+            stream.flush()
+            os.fsync(stream.fileno())
     history.rotate(HOME / "worker.log")
     with open(os.devnull, "r+") as null, (HOME / "worker.log").open("a") as errors:
         reader, writer = os.pipe()
@@ -672,7 +697,7 @@ def launch(args, active, control, original=False, *, resume_until=None, handoff=
                 kind = "restore" if resume_until else "start"
                 if manual:
                     kind = "manual"
-                elif handoff:
+                elif handoff and not reboot:
                     kind = "update"
                 gip_logs.begin(HOME, active, original, kind)
 
@@ -693,7 +718,7 @@ def launch(args, active, control, original=False, *, resume_until=None, handoff=
                 try:
                     supervise(options, deadline, active, original, interval_minutes=interval,
                               jitter_seconds=jitter, on_start=notify_start, handoff=handoff,
-                              publish=lambda state: write_plan(f"{description}。{state}"))
+                              publish=lambda state: write_plan(f"{description}。{state}", durable=durable))
                 finally:
                     if HALTED.exists():
                         remember_manual()
@@ -780,11 +805,11 @@ def _update_settings(plan):
     return spec, remaining
 
 
-def _read_schedule(path):
+def _read_schedule(path, *, since_ns=None):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
-                or info.st_size > 1024):
+                or info.st_size > 1024 or (since_ns is not None and info.st_mtime_ns < since_ns)):
             raise SystemExit("任务时间记录异常。")
         return stream.read(1025).decode("utf-8")
 
@@ -967,7 +992,7 @@ def restore(active, control):
             os.environ["REANCHOR_HOME"] = str(state)
         runtime_environment(browser=browser)
         check_env()
-        launch(args, active, control, original, resume_until=end)
+        launch(args, active, control, original, resume_until=end, reboot=True)
     except (OSError, ValueError, OverflowError, SystemExit, subprocess.CalledProcessError):
         if not HALTED.exists():
             with vps_launcher.create_exclusive(HALTED) as stream:
@@ -1006,12 +1031,16 @@ def dispatch(action, args, control, original=False):
             raise SystemExit("拒绝访问链接文件 " + path.name)
     if action == "history":
         return tail(state / "probe_history.jsonl")
-    if action in ("report", "quality"):
+    if action in ("report", "quality", "diagnose"):
         try:
             with active_file(create=False) as current:
                 idle = lock(current)
         except FileNotFoundError:
             idle = True
+        if action == "diagnose":
+            return gip_diagnostics.diagnose(state, idle=idle, halted=HALTED.exists(), stopping=STOP.exists())
+        if action == "report" and (state / gip_diagnostics.TURNS).is_file():
+            gip_diagnostics.turns(state, datetime.now(timezone.utc))
         show = history.report if action == "report" else history.quality
         return show(state, idle=idle)
     if action == "keywords":
@@ -1100,6 +1129,13 @@ def dispatch(action, args, control, original=False):
             return
         if not idle and (action != "identity" or browser):
             raise SystemExit("已有后台任务，请先运行 gip stop 或在菜单选 7 停止。")
+        if (idle and not original and action in ("probe", "run") and "--dry-run" not in args
+                and pending_job(active)):
+            waiting = resume.candidate(HOME)
+            if waiting and not waiting["original"] and "--dual-stack" in waiting["args"]:
+                # A foreground probe would replace the per-family health state
+                # used to verify the pending boot slot.
+                raise SystemExit("双栈任务正在等待开机恢复。请等待恢复，或用 gip stop 取消后单独检查。")
         if action == "resume":
             return manual_resume(args, active, control)
         if action != "install" and browser and not BROWSER_READY.is_file():
@@ -1167,6 +1203,9 @@ def main(argv):
         modes = [arg for arg in args if arg != "--browser"]
         if args.count("--browser") > 1 or modes not in ([], ["--offline"], ["--ipv4"], ["--ipv6"]):
             raise SystemExit("用法：gip identity [--offline | --ipv4 | --ipv6] [--browser]")
+    elif action == "check-google":
+        if args not in (["--ipv4"], ["--ipv6"]):
+            raise SystemExit("用法：gip check-google --ipv4 或 gip check-google --ipv6")
     elif action == "keywords":
         if len(args) > 1 or (args and not (len(args[0]) == 2 and args[0].isascii() and args[0].isalpha())):
             raise SystemExit("用法：gip keywords [US]")
@@ -1178,7 +1217,7 @@ def main(argv):
             raise SystemExit("用法：gip autostart [on|off]")
     elif action not in ("start", "resume", "regions", "probe", "exits", "fingerprint", "run"):
         if args or action not in ("stop", "uninstall", "browser-uninstall", "status", "_resume", "history",
-                                  "report", "quality", "check-update", "update"):
+                                  "report", "quality", "diagnose", "check-update", "update"):
             raise SystemExit(HELP)
     # A menu action spawns its own manager. Never keep this lock or its private HOME in the menu.
     previous = dict(os.environ)

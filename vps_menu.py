@@ -15,26 +15,27 @@ Google IP 地区检查
   4  查看运行状态            5  运行日志（按时间排序）   6  探测历史
   7  停止运行并保留数据      8  安装或修复 Chromium
   9  卸载整个工具           10  HTTP 核对当前出口与运行环境（联网）
- 11  查看地区变化报告（双栈 24 / 72 小时，本机）
+ 11  查看地区变化报告（双栈 24 / 72 小时、7 天，本机）
  12  双栈后台运行（IPv4 和 IPv6 轮流检查，仅 HTTP）
  13  HTTP 和 Chromium 联合自检（联网）    14  单独卸载 Chromium
  15  查看词库状态（离线）                 16  查看运行质量（离线）
  17  开机自启（默认开启，查看或修改）
  18  检查更新（联网）                     19  一键更新并继续运行
  20  手动恢复上次任务（保留原截止时间）
+ 21  一键脱敏诊断（离线，可复制分享）    22  单独核验 Google 首页跳转（联网）
   0  退出菜单（后台继续运行）
 
 选项 10 和 13 会查询 ipify 和 ipwho.is。仅检查本机可用 gip identity --offline。
 选项 13 在浏览器出口一致时自动适配临时会话的语言和时区，不改系统设置。
 选项 3、10、12 不启动浏览器。按 8 安装 Chromium 后，可在 2 或 13 手动使用。
-后台运行时可直接选 10、11、15、16、17、18、19。要使用 2、8、13、14，请先按 7 停止后台。
+后台运行时可直接选 10、11、15、16、17、18、19、21。选项 2、8、13、14、22 仅在后台停止时可用。
 按国家或地区查看词库状态，可在终端输入 gip keywords US（以美国为例）。"""
 
 _COMMANDS = {
     "1": ["exits"], "4": ["status"], "5": ["logs"], "6": ["history"],
     "7": ["stop"], "8": ["install", "--browser"], "10": ["identity"],
     "11": ["report"], "13": ["identity", "--browser"],
-    "15": ["keywords"], "16": ["quality"], "18": ["check-update"],
+    "15": ["keywords"], "16": ["quality"], "18": ["check-update"], "21": ["diagnose"],
 }
 
 
@@ -165,7 +166,7 @@ def _start_args(*, dual_stack: bool = False) -> tuple[str, list[str]] | None:
 def _check_args(base: Path, background: bool, *, dual_stack: bool = False) -> list[str] | None:
     if dual_stack:
         print("每轮只用一条线路，先 IPv4 后 IPv6，轮流检查，不启动浏览器。")
-        print("本轮首次连接不通就跳过，下一轮按原计划检查另一条线路。")
+        print("出口首查连接不通时，重试一次再检查同族备用地址。仍不通就跳过，下一轮检查另一条线路。")
         print("两条线路接连不通，或任意一条访问受限，整个任务都会停止。")
         print("已识别的普通 302 仍会核对地区。连续 3 轮只有这类跳转且地区未达标或待确认，暂缓该线路一次。")
     elif background:
@@ -273,6 +274,12 @@ def menu(base: Path) -> None:
                     args = ["resume", "--forget"]
                 else:
                     continue
+            elif choice == "22":
+                print("核对 ipify 和 Google 首页，若跳到香港站才独立检查该站首页。不提交搜索词和坐标。")
+                version = input("1 IPv4   2 IPv6   其他键返回 > ").strip()
+                if version not in ("1", "2"):
+                    continue
+                args = ["check-google", "--ipv4" if version == "1" else "--ipv6"]
             elif choice in _COMMANDS:
                 args = _COMMANDS[choice]
             else:

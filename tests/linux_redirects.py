@@ -200,6 +200,30 @@ def exercise(server, state, family):
         assert private not in output.getvalue() and private not in quality.getvalue()
         assert private.encode() not in stored
 
+    # The optional check must issue a new plain homepage GET, never a search
+    # replay. Keep the actual curl headers and address family on loopback.
+    calls = []
+    def home_get(url, **kwargs):
+        step = len(calls)
+        calls.append(url)
+        assert not kwargs["allow_redirects"] and "Cookie" not in kwargs["headers"]
+        assert set(kwargs["headers"]) == {"User-Agent"}
+        opts = kwargs["curl_options"]
+        expected_family = worker.CurlIpResolve.V4 if family == "4" else worker.CurlIpResolve.V6
+        assert opts[worker.CurlOpt.IPRESOLVE] == expected_family
+        opts[worker.CurlOpt.PROXY] = b""
+        server.reply = [(200, ip), (302, "https://www.google.com.hk/?token=secret"),
+                        (200, "<footer>United States - From your IP address</footer>"), (200, ip)][step]
+        return real_get(f"http://{literal}:{server.server_port}/{step}", **kwargs)
+
+    with (patch.dict(os.environ, {}, clear=True), patch.object(worker.cffi_requests, "get", home_get),
+          redirect_stdout(StringIO()) as out):
+        assert worker.check_google(family) == 0, out.getvalue()
+    addr = "https://" + exit_reply[0] + "/"
+    assert calls == [addr, "https://www.google.com/", "https://www.google.com.hk/", addr]
+    assert "页脚国家 US" in out.getvalue() and "secret" not in out.getvalue() and ip not in out.getvalue()
+    print(f"Verified IPv{family} isolated home page check, no cookie, query or redirect replay.")
+
 
 def loopback(family, state):
     class LocalServer(HTTPServer):

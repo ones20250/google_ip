@@ -71,25 +71,37 @@ from pathlib import Path
 import os, pwd, sys, time
 state = Path(os.environ["REANCHOR_HOME"])
 assert os.getuid() == pwd.getpwnam("tester").pw_uid != 0
-assert os.environ["GIP_DUAL_FAMILY"] == "4"
-assert sys.argv[1:] == ["run", "--expect-country", "US", "--ipv4"]
-(state / "active-identity-4.json").write_text("{}")
-with (state / "worker-count").open("a") as out:
+calls = state / "worker-count"
+turn = len(calls.read_text().splitlines()) if calls.is_file() else 0
+family = ("4", "6", "4")[turn]
+assert os.environ["GIP_DUAL_FAMILY"] == family
+assert sys.argv[1:] == ["run", "--expect-country", "US", "--ipv" + family]
+(state / f"active-identity-{family}.json").write_text("{}")
+with calls.open("a") as out:
     print(time.clock_gettime(time.CLOCK_BOOTTIME), file=out)
+if turn == 0:
+    raise SystemExit(75)
+if turn == 1:
+    while not (state / "release-second").exists():
+        time.sleep(.25)
+    raise SystemExit(75)
 time.sleep(300)
 PY
     echo 'Checking first manual start'
     grep MemAvailable /proc/meminfo
-    gip start 1 --dual-stack --interval-minutes 30 --jitter-seconds 0 --expect-country US
+    gip start 1 --dual-stack --interval-minutes 1 --jitter-seconds 0 --expect-country US
     test -s "$runtime/resume.json"
-    for _ in {1..80}; do test ! -s "$calls" || break; sleep .25; done
+    for _ in {1..80}; do grep -qF '下次启动 IPv6' "$runtime/schedule.txt" && break; sleep .25; done
+    grep -F '下次启动 IPv6' "$runtime/schedule.txt"
     test "$(wc -l < "$calls")" = 1
-    gip status | grep -F '后台运行中'
+    gip status | grep -F '线路未通'
     test -s "$runtime/schedule.txt"
     cp "$runtime/until" /var/tmp/deadline
     cat /proc/sys/kernel/random/boot_id > /var/tmp/boot-one
 else
     test "$(cat /var/tmp/boot-one)" != "$(cat /proc/sys/kernel/random/boot_id)"
+    # Status during the timer delay must not discard the prior boot's schedule.
+    gip status
     # No manual start here. The only new worker must come from the real timer.
     for _ in {1..215}; do [[ $(wc -l < "$calls") == 1 ]] || break; sleep 1; done
     if [[ $(wc -l < "$calls") != 2 ]]; then
@@ -107,8 +119,21 @@ print(f"Guest worker resumed at {elapsed:.1f}s")
 PY
     cmp /var/tmp/deadline "$runtime/until"
     gip status | grep -F '后台运行中'
-    grep -F '基础间隔 30 分钟' "$runtime/schedule.txt"
+    grep -F '基础间隔 1 分钟' "$runtime/schedule.txt"
     grep -F '额外随机等待 0–0 秒' "$runtime/schedule.txt"
+    grep -F 'IPv6 本轮执行中' "$runtime/schedule.txt"
+    touch "$runtime/state/release-second"
+    for _ in {1..80}; do
+        if [[ -s "$runtime/halted" && ! -e "$runtime/resume.json" ]]; then break; fi
+        sleep .25
+    done
+    grep -F 'IPv4 和 IPv6' "$runtime/halted"
+    test ! -e "$runtime/resume.json"
+    gip status | grep -F '已保护停止'
+    # An explicit new job begins with a clean rotation and can still be stopped.
+    gip start 1 --dual-stack --interval-minutes 30 --jitter-seconds 0 --expect-country US
+    for _ in {1..80}; do [[ $(wc -l < "$calls") != 3 ]] || break; sleep .25; done
+    test "$(wc -l < "$calls")" = 3
     gip stop
     gip status | grep -F '已安装，后台未运行'
     cat /var/tmp/original > "$app/reanchor.py"
@@ -179,5 +204,5 @@ for stage in ("ONE", "TWO"):
             vm.wait(timeout=15)
             if events.is_file():
                 print("VM container memory events", events.read_text().splitlines(), flush=True)
-print("Verified two distinct Linux boots, delayed systemd resume, dual settings, deadline, stop, unit removal and empty HOME.")
+print("Verified two Linux boots, delayed IPv6 resume, prior IPv4 failure, protective stop, deadline, fresh start, stop, unit removal and empty HOME.")
 PY

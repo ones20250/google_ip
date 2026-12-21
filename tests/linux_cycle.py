@@ -101,6 +101,8 @@ def exercise(home, original):
     try:
         gip("start", "--dual-stack", "--interval-minutes", "1", "--jitter-seconds", "0", "--expect-country", "US")
         first, supervisor, t4 = await_slot("4", "6", 20)
+        assert "后台 运行中" in gip("diagnose")
+        assert "已有后台任务" in gip("check-google", "--ipv6", reject=True)
         assert "已有后台任务" in gip("start", "--dual-stack", reject=True)
         second, parent, t6 = await_slot("6", "4", 85)
         elapsed = time.monotonic() - started
@@ -110,6 +112,10 @@ def exercise(home, original):
         assert all(r["verdict"] == "OK" and r["session"] == "done" for r in rows)
         assert [r["requests"]["source"] for r in rows] == ["trends+seed", "cache"]
         quality = gip("quality")
+        diagnostics = gip("diagnose")
+        assert all(f"IPv{v} 24 小时 共 1 轮" in diagnostics for v in ("4", "6")), diagnostics
+        assert all(row["exit_id"] not in diagnostics and row["region"] not in diagnostics for row in rows)
+        assert "脱敏诊断结束" in diagnostics
         assert quality.count("常规请求成功 1/1") == 2 and quality.count("US 达标") == 2
         assert "IPv4" in quality and "IPv6" in quality and "cycle fixture" not in quality
         assert not (runtime / "browsers").exists()

@@ -23,12 +23,12 @@ class Echo(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"local")
+        self.wfile.write(self.server.body)
     def log_message(self, *_):
         pass
 
 
-def loopback(family):
+def loopback(family, ip):
     class LocalServer(HTTPServer):
         address_family = socket.AF_INET if family == "4" else socket.AF_INET6
 
@@ -42,6 +42,7 @@ def loopback(family):
         return
     with server:
         server.timeout = 8
+        server.body = b"local"
         thread = Thread(target=server.handle_request, daemon=True)
         thread.start()
         literal = host if family == "4" else "[::1]"
@@ -56,6 +57,36 @@ def loopback(family):
         assert not thread.is_alive()
         print("Verified local curl IPv" + family + " and bounded response callback")
 
+        # Bind but do not listen, so both primary requests hit a real TCP
+        # refusal. Only the universal hostname may reach the loopback server.
+        server.body = (ip + "\n").encode("ascii")
+        primary = "https://api.ipify.org/" if family == "4" else "https://api6.ipify.org/"
+        backup = "https://api64.ipify.org/"
+        expected = worker.CurlIpResolve.V4 if family == "4" else worker.CurlIpResolve.V6
+        original = worker.cffi_requests.get
+        seen = []
+        with socket.socket(server.address_family, socket.SOCK_STREAM) as refused:
+            refused.bind((host, 0))
+
+            def local_get(endpoint, **kwargs):
+                seen.append(endpoint)
+                assert endpoint in (primary, backup) and not kwargs["allow_redirects"]
+                opts = kwargs["curl_options"]
+                assert opts[worker.CurlOpt.IPRESOLVE] == expected
+                opts[worker.CurlOpt.PROXY] = b""
+                port = server.server_port if endpoint == backup else refused.getsockname()[1]
+                return original(f"http://{literal}:{port}/", **kwargs)
+
+            thread = Thread(target=server.handle_request, daemon=True)
+            thread.start()
+            with patch.object(worker.cffi_requests, "get", local_get):
+                result = worker._initial_dual_exit(None, family)
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+            assert result == (ip, "backup", "connect")
+            assert seen == [primary, primary, backup]
+        print("Verified two real TCP refusals and same-family local fallback on IPv" + family)
+
 
 def main():
     assert Path("/.dockerenv").exists() and os.geteuid() != 0
@@ -68,7 +99,7 @@ def main():
     with TemporaryDirectory() as root:
         state = Path(root)
         for family, ip in (("4", "8.8.8.8"), ("6", "2001:4860:4860::8888")):
-            loopback(family)
+            loopback(family, ip)
             responses = [ip, "ok", ip, '{"userLocationCountryCode":"US"}',
                          '{"INNERTUBE_CONTEXT_GL":"US"}', '{"INNERTUBE_CONTEXT_GL":"US"}', ip]
             argv = ["worker", "run", "--ipv" + family, "--region", "US-Los_Angeles", "--actions", "1"]

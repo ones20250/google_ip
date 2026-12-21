@@ -163,14 +163,73 @@ class DualWorkerTest(unittest.TestCase):
         self.assertEqual(set(record), {"attempt_light", "attempt_full"})
 
     def test_only_first_connection_failures_allow_rotation(self):
-        for error in (TimeoutError(PRIVATE), ConnectionRefusedError(PRIVATE),
-                      FakeCurlError(6), FakeCurlError(7), FakeCurlError(28)):
-            with self.subTest(error=error):
-                self.stopped([error], "--ipv6", code=75)
+        for error, reason in ((TimeoutError(PRIVATE), "timeout"), (ConnectionRefusedError(PRIVATE), "connect"),
+                              (FakeCurlError(6), "dns"), (FakeCurlError(7), "connect"), (FakeCurlError(28), "timeout")):
+            with self.subTest(error=error), patch.object(worker.time, "sleep") as wait:
+                self.stopped([error] * 3, "--ipv6", code=75)
+                wait.assert_called_once_with(1)
+                row = worker.history.read_health(self.state)["dual"]["6"]
+                self.assertEqual((row["exit_check"], row["exit_error"]), ("unreachable", reason))
+                self.assertEqual([c.kwargs["timeout"] for c in self.curl.get.call_args_list], [15, 4, 4])
         os.environ["GIP_DUAL_FAMILY"] = "4"
-        self.stopped([TimeoutError(PRIVATE)], "--ipv4", *CITY, code=75)
+        with patch.object(worker.time, "sleep"):
+            self.stopped([TimeoutError(PRIVATE)] * 3, "--ipv4", *CITY, code=75)
         self.assertFalse((self.state / worker.history.HISTORY).exists())
         self.assertFalse((self.state / "active-identity.json").exists())
+
+    def test_first_lookup_recovers_once_without_switching_family_or_replaying_actions(self):
+        google = reply('{"userLocationCountryCode":"US"}')
+        yt = reply('{"INNERTUBE_CONTEXT_GL":"US"}')
+        for family, ip, host in (("4", IP4, "api"), ("6", IP6, "api6")):
+            os.environ["GIP_DUAL_FAMILY"] = family
+            url = f"https://{host}.ipify.org/"
+            for count, check in enumerate(("primary", "retry", "backup")):
+                state = self.state / (family + check)
+                with (self.subTest(family=family, check=check), patch.object(worker, "STATE_DIR", state),
+                      patch.object(worker.time, "sleep") as wait,
+                      patch.object(worker, "load_keywords", return_value=(["sample"], "seed"))):
+                    errors = [FakeCurlError(6), FakeCurlError(28)][:count]
+                    self.cli([*errors, reply(ip), reply(), reply(ip), google, yt, yt, reply(ip)],
+                             "--ipv" + family, *CITY)
+                    calls = self.curl.get.call_args_list
+                    self.assertEqual(wait.call_count, int(bool(count)))
+                    observed = [c for c in calls if ".ipify.org/" in c.args[0]]
+                    selected = "https://api64.ipify.org/" if check == "backup" else url
+                    self.assertEqual([c.args[0] for c in observed], [url] * count + [selected] * 3)
+                    for call in observed:
+                        self.assertEqual(call.kwargs["curl_options"]["family"], int(family))
+                        self.assertFalse(call.kwargs["allow_redirects"])
+                        self.assertEqual(call.kwargs["headers"], {"User-Agent": worker.HTTP_USER_AGENT})
+                    row = worker.history.read_health(state)["dual"][family]
+                    self.assertEqual((row["exit_check"], row.get("exit_error")), (check, "dns" if count else None))
+                    sample, = [r for r, _ in worker.history.records(state)]
+                    self.assertEqual((sample["requests"]["attempted"], sample["verdict"]), (1, "OK"))
+
+    def test_retry_and_backup_stop_on_any_response_or_invalid_address(self):
+        with patch.object(worker.time, "sleep"):
+            for count in (1, 2):
+                for failure in (reply(status=429), reply(status=403), reply(status=302, Location="/elsewhere"),
+                                reply("<html>consent</html>"), reply(IP4), reply("::1"), reply("::ffff:" + IP4),
+                                reply(IP6 + "\n" + IP6), FakeCurlError(60), FakeCurlError(28, 200)):
+                    with self.subTest(count=count, failure=failure):
+                        self.stopped([FakeCurlError(7)] * count + [failure], "--ipv6", *CITY)
+                        row = worker.history.read_health(self.state)["dual"]["6"]
+                        self.assertEqual((row["exit_check"], row["exit_error"]), ("rejected", "connect"))
+        self.assertFalse((self.state / worker.history.HISTORY).exists())
+
+    def test_backup_route_change_or_lost_recheck_never_retries_or_counts_a_sample(self):
+        ip = reply(IP6)
+        google = reply('{"userLocationCountryCode":"US"}')
+        yt = reply('{"INNERTUBE_CONTEXT_GL":"US"}')
+        with (patch.object(worker.time, "sleep"),
+              patch.object(worker, "load_keywords", return_value=(["sample"], "seed"))):
+            for probes in ([], [ip, google, yt, yt]):
+                for failure in (reply("2001:4860:4860::8844"), FakeCurlError(28), reply(status=429)):
+                    with self.subTest(probes=bool(probes), failure=failure):
+                        self.stopped([FakeCurlError(7), FakeCurlError(7), ip, reply(), *probes, failure],
+                                     "--ipv6", *CITY)
+                        self.assertEqual(self.curl.get.call_args.args[0], "https://api64.ipify.org/")
+                        self.assertFalse((self.state / worker.history.HISTORY).exists())
 
     def test_http_response_certificate_error_or_bad_address_stops_the_job(self):
         unrelated = RuntimeError(PRIVATE)

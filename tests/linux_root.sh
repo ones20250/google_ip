@@ -277,6 +277,18 @@ update_to_candidate
 check_waiting_job_and_remove
 echo "Verified gip update from af93fb9 with live dual schedule, original deadline, next IPv6 slot, history, repeat update and clean uninstall."
 
+# Upgrade an active job from the immediately preceding production release.
+install_cli_release ef1398a93009090a3d58ffe82c9d001aa8d88c0b
+start_waiting_job
+update_to_candidate
+gip diagnose > /root/gip-diagnostic
+grep -F "后台 运行中" /root/gip-diagnostic
+grep -F "脱敏诊断结束" /root/gip-diagnostic
+printf '21\n0\n' | gip menu | grep -F '脱敏诊断结束'
+worker bash -c 'umask 077; touch "$1"/dual_turns.jsonl{,.1}' _ "$state"
+check_waiting_job_and_remove
+echo "Verified ef1398a live upgrade, offline diagnosis, unchanged schedule, data and cleanup."
+
 # The old logs command printed worker.log last, so a previous stop appeared
 # after the actions of a running job. Upgrade between IPv4 and IPv6 slots.
 install_cli_release 42e22a9bfb789ae48eb10fbae3a863117bc336bc

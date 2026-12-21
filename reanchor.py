@@ -98,11 +98,12 @@ class Transport:
     """常规 HTTP 客户端。仅显式启用 Cookie 的请求共享本实例内同源的临时状态。"""
 
     def __init__(self, interface: str | None = None, ip_version: str | None = None,
-                 *, trust_env: bool = True, body_limit=None):
+                 *, trust_env: bool = True, body_limit=None, timeout=None):
         self.interface = interface
         self.ip_version = ip_version
         self.trust_env = trust_env
         self.body_limit = body_limit
+        self.timeout = TIMEOUT if timeout is None else timeout
         self._jars = {}
         self.final_url = ""
 
@@ -140,7 +141,7 @@ class Transport:
             request_headers = dict(headers)
             if req.has_header("Cookie"):
                 request_headers["Cookie"] = req.get_header("Cookie")
-            kw = dict(headers=request_headers, allow_redirects=False, timeout=TIMEOUT)
+            kw = dict(headers=request_headers, allow_redirects=False, timeout=self.timeout)
             if self.interface:
                 kw["interface"] = self.interface
             opts = _ipresolve(self.ip_version) or {}
@@ -171,7 +172,7 @@ class Transport:
                 handlers.append(urllib.request.ProxyHandler({}))
             opener = urllib.request.build_opener(*handlers)
             try:
-                response = opener.open(req, timeout=TIMEOUT)
+                response = opener.open(req, timeout=self.timeout)
             except urllib.error.HTTPError as error:
                 response = error
             with response:
@@ -345,30 +346,34 @@ class InitialExitUnreachable(Exception):
 
 
 def _connection_failure(error):
+    """Only these no-response failures are eligible for the initial dual-stack retry."""
     # 超时也可能发生在服务器已经返回限流或重定向响应之后。
     if getattr(getattr(error, "response", None), "status_code", None) not in (None, 0):
-        return False
+        return ""
     if CurlError is not None and isinstance(error, CurlError):
-        return getattr(error, "code", None) in (6, 7, 28)
-    return isinstance(error, (TimeoutError, ConnectionRefusedError))
+        return {6: "dns", 7: "connect", 28: "timeout"}.get(getattr(error, "code", None), "")
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    return "connect" if isinstance(error, ConnectionRefusedError) else ""
 
 
 def _matches_family(ip, family):
     return str(ip.version) == family and getattr(ip, "ipv4_mapped", None) is None
 
 
-def public_ip(interface=None, ip_version=None, *, initial_dual=False):
+def public_ip(interface=None, ip_version=None, *, initial_dual=False, backup=False, timeout=None):
     """Validate the reply and address family before using an egress identity."""
+    # The universal endpoint changes only the hostname, never curl's IPRESOLVE.
     url = {"4": "https://api.ipify.org/", "6": "https://api6.ipify.org/"}.get(
-        ip_version, "https://api64.ipify.org/")
+        None if backup else ip_version, "https://api64.ipify.org/")
     if not HAVE_CFFI and (interface or ip_version):
         return "unknown"
     try:
-        status, _, body, _ = Transport(interface, ip_version, body_limit=1024).get(
+        status, _, body, _ = Transport(interface, ip_version, body_limit=1024, timeout=timeout).get(
             url, allow_redirects=False)
     except Exception as error:
-        if initial_dual and _connection_failure(error):
-            raise InitialExitUnreachable from None
+        if initial_dual and (reason := _connection_failure(error)):
+            raise InitialExitUnreachable(reason) from None
         return "unknown"
     if status != 200 or not isinstance(body, str) or len(body) > 64 or "%" in body:
         return "unknown"
@@ -383,6 +388,31 @@ def public_ip(interface=None, ip_version=None, *, initial_dual=False):
             or (ip_version and not _matches_family(ip, ip_version))):
         return "unknown"
     return str(ip)
+
+
+def _initial_dual_exit(interface, family):
+    # Preserve the original 15 s first attempt. At most one 1 s wait and two
+    # 4 s calls, sequentially. Never retry a reply, a TLS error or a recheck.
+    first_error = ""
+    for check, timeout in (("primary", TIMEOUT), ("retry", 4), ("backup", 4)):
+        if check == "retry":
+            time.sleep(1)
+        try:
+            ip = public_ip(interface, family, initial_dual=True, backup=check == "backup", timeout=timeout)
+        except InitialExitUnreachable as exc:
+            first_error = first_error or str(exc)
+            continue
+        return ip, check, first_error
+    history.exit_check(STATE_DIR, family, "unreachable", first_error)
+    raise InitialExitUnreachable
+
+
+def _round_exit(args, family):
+    # The pre- and post-probe checks must query the same endpoint as this
+    # round's first successful lookup. Never switch providers mid-round.
+    if getattr(args, "_backup_exit", False):
+        return public_ip(args.bind, family, backup=True)
+    return public_ip(args.bind, family)
 
 
 def show_exits(interface):
@@ -411,8 +441,15 @@ def confirm_exit(args, *, initial_dual=False):
         else:
             if not _matches_family(bound, family):
                 sys.exit("--bind 与指定协议族不一致")
-    ip = public_ip(args.bind, family, initial_dual=initial_dual)
-    if ip == "unknown" or (expected and ipaddress.ip_address(ip) != expected):
+    if initial_dual:
+        ip, check, error = _initial_dual_exit(args.bind, family)
+        args._backup_exit = check == "backup"
+    else:
+        ip = _round_exit(args, family)
+    rejected = ip == "unknown" or (expected is not None and ipaddress.ip_address(ip) != expected)
+    if initial_dual:
+        history.exit_check(STATE_DIR, family, "rejected" if rejected else check, error)
+    if rejected:
         print("出口未测通或与登记地址不同，已中止。请运行 exits 复核。", file=sys.stderr)
         sys.exit(3)
     args.exit_id = hashlib.sha256(ip.encode()).hexdigest()[:16]
@@ -516,6 +553,67 @@ def read_signal(transport, url, parser):
         return {"country": "", "source": "error", "error": type(exc).__name__}
 
 
+def check_google(family):
+    """Optional independent home-page check. Never replay a Location or a search."""
+    from vps_resume import proxy_settings
+
+    if family not in ("4", "6") or not HAVE_CFFI or proxy_settings():
+        print("无法确保直连指定协议族。请检查代理环境变量和 curl_cffi 安装。")
+        return 4
+    print(f"IPv{family} 独立首页核验，不携带搜索词、坐标、Cookie 或指定地区。")
+    before = public_ip(None, family)
+    if before == "unknown":
+        print("未核实本次出口，未访问 Google。")
+        return 4
+    target = "https://www.google.com/"
+    result = None
+    for label in ("Google 首页", "香港站独立首页"):
+        client = Transport(None, family, trust_env=False, body_limit=PAGE_BYTES)
+        try:
+            code, headers, text, _ = _checked_get(client, target, allow_redirects=False)
+            if is_blocked(code, target, text, headers):
+                print(label, f"HTTP {code}，遇到访问限制或同意页，停止核验。")
+                return 3
+            if code == 200:
+                result = evidence_check.google_signal(text)
+                print(label, "HTTP 200")
+                break
+            if code not in gip_http.REDIRECTS:
+                print(label, f"HTTP {code}，没有可核对的页面。")
+                return 4
+            info = gip_http.redirect_info(target, headers)
+            print(label, f"HTTP {code} →", gip_http.redirect_label(info))
+            # Only an unambiguous HTTPS root redirect can trigger one new, fixed
+            # public URL. Discard the entire query, even for the same host.
+            location = gip_http.resolve(target, gip_http.location(headers))
+            if not location or code != 302 or target != "https://www.google.com/" or not gip_http.is_hk(info):
+                break
+            parts = urllib.parse.urlsplit(location)
+            if (parts.netloc.lower() not in ("www.google.com.hk", "www.google.com.hk:443",
+                                            "google.com.hk", "google.com.hk:443")
+                    or parts.path not in ("", "/") or parts.fragment):
+                break
+            target = "https://" + info["host"] + "/"
+        except Exception:
+            print(label, "读取失败，无法确认。")
+            return 4
+    if not result:
+        print("未继续跳转，域名不能判定国家。")
+        return 4
+    if public_ip(None, family) != before:
+        print("核验前后无法确认同一出口，舍弃本次读数。")
+        return 4
+    if result["source"] == "footer_ip" and result["country"]:
+        print("明确标注 IP 来源的页脚国家", result["country"])
+    elif result["source"] == "userLocationCountryCode" and result["country"]:
+        print("页面地区字段", result["country"], "（没有明确的 IP 来源，不能据此确认 IP 地区）")
+    else:
+        print("页面读数冲突。" if result["source"] == "conflict" else "页面没有明确的国家读数。")
+        return 4
+    print("仅代表本次页面。ipify 前后读数一致，不保证所有站点的出口相同。未写入后台或保养统计。")
+    return 0
+
+
 def browser_evidence(args, ip, region):
     from browser_check import verify
 
@@ -595,7 +693,7 @@ def run_probe(region, args, ip, log, *, blocked=False):
     unavailable = all(s["source"] in ("http_error", "error", "redirect") for s in signals.values())
     if not (blocked or browser_failed or unavailable):
         # A route change during collection invalidates this sample for the initial exit.
-        observed = public_ip(args.bind, args.ip_version)
+        observed = _round_exit(args, args.ip_version)
         if observed != ip:
             log("WARN", "采集后无法确认同一出口，本轮不计入历史，已停止。")
             args.failure_reason = "采集后出口改变或无法核对"
@@ -950,6 +1048,8 @@ def main():
 
     fp = sub.add_parser("fingerprint", help="使用外部服务测试 TLS 预设，会向第三方披露出口 IP")
     add_ip_version(fp)
+    google = sub.add_parser("check-google", allow_abbrev=False, help="独立核验 Google 首页跳转")
+    add_ip_version(google)
     for name in ("probe", "run"):
         p = sub.add_parser(name, allow_abbrev=False)
         p.add_argument("--auto-location", action="store_true", help="按出口 IP 估算经纬度（默认）")
@@ -974,6 +1074,8 @@ def main():
                            help="关掉保养模式自动降频，每轮都全量跑")
     args = ap.parse_args()
 
+    if args.cmd == "check-google":
+        sys.exit(check_google(args.ip_version))
     if args.cmd == "exits":
         show_exits(args.bind)
         return

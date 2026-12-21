@@ -113,6 +113,23 @@ class DualTest(unittest.TestCase):
                          [(0, "4"), (60, "6"), (120, "4"), (180, "6"), (240, "4"), (300, "6")])
         self.assertFalse(self.halted.exists())
 
+    def test_missing_seven_samples_are_explained_by_completed_turns_across_restore(self):
+        def observe(i, family):
+            if codes[i] == 75:
+                history.exit_check(self.root, family, "unreachable", "connect")
+            else:
+                history.health(self.root, "部分完成", family=family, verdict="PARTIAL", evidence=True)
+        for n, missing in ((28, {4, 7, 10}), (36, {2, 4, 7, 10})):
+            history.begin_job(self.root, True)
+            codes = [75 if i % 2 and i // 2 + 1 in missing else 0 for i in range(n)]
+            self.simulate(codes, observe=observe)
+        with redirect_stdout(StringIO()) as output:
+            vps.gip_diagnostics.diagnose(self.root, idle=False, halted=False, stopping=False)
+        self.assertIn("IPv4 24 小时 共 32 轮  完成或部分完成 32  首查未通 0", output.getvalue())
+        self.assertIn("IPv6 24 小时 共 32 轮  完成或部分完成 25  首查未通 7", output.getvalue())
+        self.assertIn("连接 7", output.getvalue())
+        self.assertNotIn("192.0.2.", output.getvalue())
+
     def test_full_virtual_day_with_either_family_unavailable(self):
         for pair in ((75, 0), (0, 75)):
             with self.subTest(pair=pair), patch.object(vps.random, "randint", random.Random(42).randint):

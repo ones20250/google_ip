@@ -221,6 +221,54 @@ def known_response(item):
 
 
 _TOTALS = ("final_succeeded", "unresolved", "hk", "ceid", "checked", "verified", "known_target")
+_SEARCH_ERRORS = ("cross_origin", "error", "http_error", "blocked")
+
+
+def _search_result(item):
+    """Search never follows redirects. A refusal always takes precedence."""
+    result = item.get("result")
+    status = item.get("http")
+    if type(status) is not int:
+        return None
+    if result == "error" and status == 0:
+        return result
+    if not 100 <= status <= 599:
+        return None
+    if result == "blocked":
+        return result
+    expected = "ok" if 200 <= status < 300 else "redirect" if status in REDIRECTS else "http_error"
+    if result != expected:
+        return None
+    if result == "redirect":
+        info = item.get("redirect")
+        if known_response(item) and info.get("reason") in (
+                "regional", "other_google", "external", "login", "downgrade"):
+            return "cross_origin"
+    return result
+
+
+def search_breakdown(summary, counts, outcome):
+    """Recover old counters only if the complete search event list agrees."""
+    n, ok = counts["attempted"], counts["succeeded"]
+    if outcome is not None and all(type(outcome.get(k)) is int and outcome[k] >= 0 for k in _SEARCH_ERRORS):
+        failed = sum(outcome[k] for k in ("error", "http_error", "blocked"))
+        if (outcome["cross_origin"] <= min(outcome["unresolved"], outcome["known_target"])
+                and failed + outcome["unresolved"] == n - ok):
+            return {k: outcome[k] for k in (*_SEARCH_ERRORS, "unresolved")}
+    events = summary.get("events")
+    if not isinstance(events, list):
+        return None
+    items = [e for e in events[:MAX_EVENTS] if isinstance(e, dict) and e.get("kind") == "search"]
+    if len(items) != n or any("followup" in e for e in items):
+        return None
+    values = [_search_result(e) for e in items]
+    if values.count("ok") != ok or any(v not in (*_SEARCH_ERRORS, "ok", "redirect") for v in values):
+        return None
+    totals = {k: values.count(k) for k in _SEARCH_ERRORS}
+    totals["unresolved"] = totals["cross_origin"] + values.count("redirect")
+    if outcome is not None and outcome["unresolved"] != totals["unresolved"]:
+        return None
+    return totals
 
 
 def count_action(summary, item):
@@ -250,6 +298,10 @@ def count_action(summary, item):
     totals["ceid"] += int(kind == "news" and info.get("ceid_added") is True)
     totals["checked"] += int("followup" in item)
     totals["verified"] += int("followup" in item and done)
+    if kind == "search":
+        result = _search_result(item)
+        for key in _SEARCH_ERRORS:
+            totals[key] = totals.get(key, 0) + int(result == key)
     if len(summary["events"]) < MAX_EVENTS:
         summary["events"].append(item)
 
