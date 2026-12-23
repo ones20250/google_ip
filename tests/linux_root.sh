@@ -461,25 +461,27 @@ gip uninstall
 check_clean
 echo "Verified 8c71273 live dual identity handoff, offline family selection, stop, fresh start and uninstall."
 
-# Upgrade a running instance from the first release with real wire summaries.
-# Exercise the old redirect decision before swapping, on synthetic data only.
-install_cli_release bb2f986c00b926b43e4bad86736c531729d90e78
-start_waiting_job
-gip compat on
-seed_compat_preference
+# Compare the installed and candidate redirect decisions on synthetic data
+# without contacting either search host or following the Location.
 redirect_fixture() {
-    worker python3 -I -B - "$src" "$state" "$1" <<'PY'
+    worker python3 -I -B - "$src" "$state" "$1" "$installed" <<'PY'
 import hashlib, os, sys
 from pathlib import Path
+from urllib.parse import urlencode
 sys.path.insert(0, sys.argv[1])
 import gip_compat, identity_state, reanchor, reanchor_upstream
 state = Path(sys.argv[2])
 src = "https://www.google.com/search?q=fixture&hl=en&gl=US"
 hk = "https://www.google.com.hk/search?q=fixture"
 headers = {"Location": hk + "&sei=fixture-id&sourceid=chrome&ie=UTF-8"}
+wrapped = {"Location": "https://www.google.com.hk/url?" + urlencode({"q": hk})}
 step = gip_compat.follow_target("search", src, src, headers)
 if sys.argv[3] == "before":
-    assert step is None
+    if sys.argv[4].startswith("4d2eb9e"):
+        assert step == (hk, False)
+        assert gip_compat.search_redirect(src, src, wrapped) == (None, "path")
+    else:
+        assert step is None
     region = reanchor.load_regions()["US-Los_Angeles"]
     for family, profile in (("6", 3), ("4", 0)):
         os.environ.update(REANCHOR_MANAGED="1", GIP_DUAL_FAMILY=family)
@@ -489,23 +491,30 @@ if sys.argv[3] == "before":
 else:
     assert step == (hk, False)
     assert gip_compat.search_redirect(src, src, headers) == (step, "extra")
+    assert gip_compat.search_redirect(src, src, wrapped)[0] == (hk, False)
 PY
 }
-redirect_fixture before
 preserved=("${identity_files[@]}" compat.json anonymous-preferences.json)
-for file in "${preserved[@]}"; do worker cat "$state/$file" > "/root/before-$file"; done
-update_to_candidate
-check_waiting_job
-redirect_fixture after
-for file in "${preserved[@]}"; do worker cmp "$state/$file" - < "/root/before-$file"; done
-gip identity --offline > /root/identity-check
-grep -qF win-chrome /root/identity-check
-grep -qF iphone-safari /root/identity-check
-gip diagnose | grep -F '脱敏诊断结束'
-check_waiting_job
-gip uninstall
-check_clean
-echo "Verified bb2f986 live upgrade, previously rejected HK search metadata, unchanged dual identities, preferences, deadline, next slot, history and clean uninstall."
+for release in bb2f986c00b926b43e4bad86736c531729d90e78 4d2eb9e9c7de50dac154ab08984cb4e39d54e352; do
+    install_cli_release "$release"
+    start_waiting_job
+    gip compat on
+    seed_compat_preference
+    redirect_fixture before
+    for file in "${preserved[@]}"; do worker cat "$state/$file" > "/root/before-$file"; done
+    update_to_candidate
+    check_waiting_job
+    redirect_fixture after
+    for file in "${preserved[@]}"; do worker cmp "$state/$file" - < "/root/before-$file"; done
+    gip identity --offline > /root/identity-check
+    grep -qF win-chrome /root/identity-check
+    grep -qF iphone-safari /root/identity-check
+    gip diagnose | grep -F '脱敏诊断结束'
+    check_waiting_job
+    gip uninstall
+    check_clean
+    echo "Verified ${release:0:7} live upgrade, HK search metadata and wrapped URL, unchanged dual identities, preferences, deadline, next slot, history and clean uninstall."
+done
 
 # The old logs command printed worker.log last, so a previous stop appeared
 # after the actions of a running job. Upgrade between IPv4 and IPv6 slots.

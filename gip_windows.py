@@ -91,6 +91,11 @@ def add_requests(summary, kind, counts, totals):
                 totals["compat_ok"] += outcome["final_succeeded"]
             for key in gip_http.SEARCH_FOLLOWUPS:
                 totals[key] += outcome.get(key, 0)
+            # A Hong Kong redirect alone does not prove a /url wrapper was
+            # present. Only newer records distinguish it at any hop.
+            wrappers = gip_http.wrapper_counts(outcome)
+            if wrappers and wrappers["wrapper_seen"] <= counts["redirected"]:
+                totals.update(wrappers)
             for key, count in gip_http.adjusted_counts(outcome).items():
                 totals["adjust", key] += count
         details = gip_http.search_breakdown(summary, counts, outcome)
@@ -122,6 +127,10 @@ def search_detail(counts):
     if other > 0:
         parts.append(f"其他未确认跳转 {other}")
     detail = "  ".join(parts)
+    if counts["wrapper_seen"]:
+        seen, followed, ok = counts["wrapper_seen"], counts["wrapper_followed"], counts["wrapper_ok"]
+        detail += (f"\n       香港站 /url 中转（按搜索动作）  命中 {seen} 次  实际跟随 {followed} 次"
+                   f"  最终 2xx 占命中 {_ratio(ok, seen)}  占实际跟随 {_ratio(ok, followed)}")
     if counts["stopped"]:
         # Use local labels only. A missing reason on an old cross-site redirect
         # is not evidence of a disabled compatibility setting or rejected URL.

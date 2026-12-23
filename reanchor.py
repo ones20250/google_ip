@@ -968,6 +968,18 @@ def _action_response(transport, kind, url, headers, *, cookies=True):
         return {"kind": kind, "http": 0, "result": "error", "error": type(error).__name__}, {}
 
 
+def _search_step(initial, current, received, event):
+    """Classify a search redirect without making a request or recording its target."""
+    step, reason = gip_compat.search_redirect(initial, current, received)
+    if step:
+        event["ordinary_302"] = True
+    elif reason == "wrapper_blocked":
+        event["result"] = "blocked"
+    else:
+        event["stop_reason"] = reason
+    return step, reason
+
+
 def _follow_action(t, kind, url, headers, event, received):
     """Never hand a remote Location to curl or carry the first host's headers across."""
     visited = {url}
@@ -980,18 +992,13 @@ def _follow_action(t, kind, url, headers, event, received):
                 event["stop_reason"] = "status"
             break
         if kind == "search":
-            next_step, reason = gip_compat.search_redirect(url, current, received)
-            if not next_step:
-                event["stop_reason"] = reason
+            next_step, reason = _search_step(url, current, received, event)
         else:
             next_step = gip_compat.follow_target(kind, url, current, received)
         if not next_step:
             break
         target, landing = next_step
-        # Classify the final response even at the loop/depth boundary. Only
-        # validated search redirects can extend the ordinary-302 chain.
-        if kind == "search":
-            event["ordinary_302"] = True
+        # Classify the final response even at the loop/depth boundary.
         if hop == gip_compat.MAX_FOLLOWS or target in visited:
             if kind == "search":
                 event["stop_reason"] = "limit" if hop == gip_compat.MAX_FOLLOWS else "loop"
@@ -1084,7 +1091,12 @@ def run_session(region, args, log, ip):
         elif session and kind != "news":
             current = _follow_action(t, kind, current, headers, event, received)
         elif kind == "search" and event["result"] == "redirect":
-            event["stop_reason"] = "standard"
+            # Recognize a valid HK wrapper for the ordinary-302 schedule even
+            # when compatibility is off. Never send the search to another site.
+            if event.get("hk_wrapper"):
+                _search_step(url, current, received, event)
+            if event["result"] == "redirect":
+                event["stop_reason"] = "standard"
         gip_http.count_action(summary, event)
         last = gip_http.last_event(event)
         if session and last["result"] == "ok":

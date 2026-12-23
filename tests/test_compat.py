@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import urlencode
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
     import gip_compat as compat
@@ -20,6 +21,10 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
 SEARCH = "https://www.google.com/search?q=sample+word&hl=en&gl=US"
 HK = "https://www.google.com.hk"
 IP = "8.8.8.8"
+
+
+def wrap(target, host=HK):
+    return host + "/url?" + urlencode({"q": target})
 
 
 def reply(status=200, target=None, text="ok", cookie=False):
@@ -223,6 +228,94 @@ class SessionTests(unittest.TestCase):
             "Location": "//google.com.hk:443/search?q=球赛%2btest%26test&client=secret"})
         self.assertEqual(step, ("https://google.com.hk/search?q=%E7%90%83%E8%B5%9B%2Btest%26test", False))
         self.assertEqual(code, "extra")
+
+    def test_hk_wrapper_rebuilds_one_checked_search_without_borrowing_outer_fields(self):
+        for word in ("weather", "a+b & c%", "球赛 2026", "C# 语言", "a/b?x=1"):
+            fields = urlencode({"q": word, "hl": "en", "gl": "US"})
+            src = "https://www.google.com/search?" + fields
+            inner = HK + "/search?" + fields
+            for host in (HK, "https://google.com.hk", HK + ":443"):
+                target = wrap(inner + "&ei=secret-id&opaque=private", host) + "&sa=U&usg=secret-token"
+                step, adjustment = compat.search_redirect(src, src, {"Location": target})
+                self.assertEqual(step, (inner, False))
+                self.assertEqual(adjustment, "extra")
+        short = HK + "/search?q=sample+word"
+        step, code = compat.search_redirect(SEARCH, SEARCH,
+            {"Location": wrap(short) + "&hl=en&gl=US&gws_rd=ssl"})
+        self.assertEqual((step, code), ((short, False), None))
+
+    def test_hk_wrapper_rejects_untrusted_or_ambiguous_destinations_without_network_io(self):
+        short = HK + "/search?q=sample+word"
+        good = wrap(short)
+        cases = [
+            (HK + "/url?url=private", "wrapper_missing"),
+            (good + "&%71=duplicate", "duplicate"),
+            (good + "&next=private", "navigation"),
+            (good + "&authuser=private", "navigation"),
+            (good + "&gl=CA", "locale"),
+            (good + "#private", "fragment"),
+            (good.replace(HK, "https://www.google.com", 1), "path"),
+            (wrap("http://www.google.com.hk/search?q=sample+word"), "wrapper_https"),
+            (wrap("//www.google.com.hk/search?q=sample+word"), "wrapper_https"),
+            (wrap("/search?q=sample+word"), "wrapper_https"),
+            (wrap("https://www.google.com.hk.other.invalid/search?q=sample+word"), "wrapper_host"),
+            (wrap(SEARCH), "wrapper_host"),
+            (wrap(short.replace("https://", "https://private@")), "wrapper_invalid"),
+            (wrap(short.replace(".hk/", ".hk:8443/")), "wrapper_invalid"),
+            (wrap(short + "#private"), "wrapper_invalid"),
+            (wrap(short + "\nprivate"), "wrapper_invalid"),
+            (wrap("https://[invalid"), "wrapper_invalid"),
+            (wrap(HK + "/"), "wrapper_path"), (wrap(HK + "/%73earch?q=sample+word"), "wrapper_path"),
+            (wrap(good), "wrapper_nested"), (wrap(HK + "/search?hl=en"), "query_missing"),
+            (wrap(HK + "/search?q=private"), "query_changed"),
+            (wrap(short + "&q=sample+word"), "duplicate"),
+            (wrap(short + "&hl=zh"), "locale"), (wrap(short + "&gl=HK"), "locale"),
+            (wrap(short + "&continue=private"), "navigation"),
+            (wrap(short + "&next=%FF"), "encoding"),
+        ]
+        for target, reason in cases:
+            with self.subTest(reason=reason):
+                fields = {"Location": target}
+                item = worker.gip_http.event("search", SEARCH, 302, fields, False)
+                worker._follow_action(worker.Transport(), "search", SEARCH, {}, item, fields)
+                self.client.get.assert_not_called()
+                self.assertEqual(item["stop_reason"], reason)
+                rendered = json.dumps(item) + worker.gip_http.describe_action(item)
+                for part in ("sample", "private", "other.invalid", "%3A"):
+                    self.assertNotIn(part, rendered)
+        for kind in ("news", "maps", "eco", "netprobe"):
+            self.assertIsNone(compat.follow_target(kind, SEARCH, SEARCH, {"Location": good}))
+
+    def test_hk_wrapped_search_cannot_expand_budget_or_override_a_protected_stop(self):
+        short = HK + "/search?q=sample+word"
+        self.client.get.side_effect = [reply(302, wrap(short)), reply(302, wrap(short) + "&usg=private")]
+        t = worker.Transport(ip_version="6")
+        t.session = self.session()
+        item, fields = worker._action_response(t, "search", SEARCH, {})
+        worker._follow_action(t, "search", SEARCH, {}, item, fields)
+        self.assertEqual([call.args[0] for call in self.client.get.call_args_list], [SEARCH, short])
+        self.assertEqual(item["followup"]["stop_reason"], "loop")
+        summary = dict(attempted=0, succeeded=0, final_succeeded=0, kinds={}, outcomes={}, events=[])
+        worker.gip_http.count_action(summary, item)
+        self.assertEqual(worker.gip_http.wrapper_counts(summary["outcomes"]["search"]),
+                         dict(wrapper_seen=1, wrapper_followed=1, wrapper_ok=0))
+        for target in ("https://consent.google.com/m", HK + "/sorry/index"):
+            with self.assertRaises(SystemExit) as stopped:
+                self.run_worker([reply(302, wrap(target))], [IP])
+            self.assertEqual(stopped.exception.code, 3)
+            self.assertEqual(self.client.get.call_count, 1)
+            self.assertIn("受限停止", self.output.getvalue())
+
+    def test_hk_wrapped_search_with_compat_off_never_sends_the_second_request(self):
+        compat.configure(self.state, "off")
+        with patch.object(worker, "run_session", wraps=worker.run_session) as run:
+            with self.assertRaises(SystemExit):
+                self.run_worker([reply(302, wrap(HK + "/search?q=sample+word"))], [IP])
+        self.assertEqual(self.client.get.call_count, 1)
+        stats = run.call_args.args[1].request_summary
+        self.assertEqual(stats["ordinary_302"], 1)
+        self.assertEqual(stats["events"][0]["stop_reason"], "standard")
+        self.assertEqual(stats["outcomes"]["search"]["wrapper_followed"], 0)
 
     def test_rejection_reasons_are_fixed_and_have_no_user_data(self):
         dest = HK + "/search?q=sample+word"

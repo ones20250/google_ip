@@ -117,6 +117,74 @@ class WindowTest(unittest.TestCase):
             self.assertIn("仅兼容模式搜索最终 2xx 1/2", self.show(redacted=redacted))
         self.assertIn("搜索最终 2xx 1/3", self.show(redacted=True))
 
+    def test_hk_wrapper_counts_terminal_search_per_action_even_after_a_first_follow(self):
+        old = actions()
+        for key in ("wrapper_seen", "wrapper_followed", "wrapper_ok"):
+            old["outcomes"]["search"].pop(key, None)
+        self.write(3, requests=old)
+        wrapper = dict(http=302, result="redirect", redirect=HK, hk_wrapper=True)
+        same = dict(http=302, result="redirect", redirect={"host": "www.google.com", "reason": "same_path"})
+        rejected = dict(wrapper, stop_reason="wrapper_host")
+        homepage = dict(http=200, result="ok", landing_only=True)
+        events = (
+            dict(same, followup=dict(wrapper, followup=dict(http=200, result="ok"))),
+            dict(same, followup=rejected),
+            rejected,
+            dict(wrapper, followup=dict(http=429, result="blocked")),
+            dict(wrapper, followup=dict(same, followup=homepage)),
+            dict(http=200, result="ok"),
+        )
+        summary = dict(attempted=0, succeeded=0, final_succeeded=0, planned=len(events),
+                       kinds={}, outcomes={}, events=[], compat=True)
+        for event in events:
+            gip_http.count_action(summary, dict(event, kind="search"))
+        self.write(1, requests=summary)
+        with redirect_stdout(StringIO()) as out:
+            history.quality(self.state)
+        line = ("香港站 /url 中转（按搜索动作）  命中 5 次  实际跟随 3 次"
+                "  最终 2xx 占命中 1/5（20.0%）  占实际跟随 1/3（33.3%）")
+        self.assertIn(line, out.getvalue())
+        for redacted in (True, False):
+            text = self.show(redacted=redacted)
+            self.assertEqual(text.count(line), 3)
+            self.assertIn("中转目标站点不符 2", text)
+            self.assertIn("仅兼容模式搜索最终 2xx 2/6", text)
+            self.assertIn("独立首页 2xx 1/1", text)
+            self.assertNotIn("www.google", text)
+        self.assertIn("搜索最终 2xx 2/7", self.show(redacted=True))
+
+    def test_hk_wrapper_rejected_without_a_follow_does_not_claim_a_success_rate(self):
+        self.write(1, requests=actions())
+        batch = dict(actions(), compat=True)
+        batch["outcomes"]["search"].update(wrapper_seen=1, wrapper_followed=0, wrapper_ok=0,
+                                            stop_reasons={"wrapper_host": 1})
+        self.write(30, "6", requests=batch)
+        for redacted in (True, False):
+            before, after = self.show(redacted=redacted).split("IPv6 最近 72 小时")
+            self.assertNotIn("香港站 /url", before)
+            self.assertEqual(after.count("命中 1 次  实际跟随 0 次  最终 2xx 占命中 0/1（0.0%）"
+                                         "  占实际跟随 —"), 2)
+
+    def test_hk_wrapper_invalid_or_incomplete_counters_do_not_change_existing_metrics(self):
+        bad = ((True, 0, 0), ("private", 0, 0), (1, 0, 1), (1, 2, 0), (1, -1, 0), (1, 0))
+        for age, values in enumerate(bad):
+            summary = dict(actions(), compat=True)
+            result = summary["outcomes"]["search"]
+            for index, key in enumerate(("wrapper_seen", "wrapper_followed", "wrapper_ok")):
+                result.pop(key, None)
+                if index < len(values):
+                    result[key] = values[index]
+            self.write(age, requests=summary)
+        direct = dict(attempted=0, succeeded=0, final_succeeded=0, planned=1, kinds={}, outcomes={}, events=[])
+        gip_http.count_action(direct, dict(kind="search", http=200, result="ok"))
+        direct["outcomes"]["search"].update(wrapper_seen=1, wrapper_followed=0, wrapper_ok=0)
+        self.write(2, "6", requests=direct)
+        for redacted in (True, False):
+            text = self.show(redacted=redacted)
+            self.assertNotIn("香港站 /url", text)
+            self.assertIn("仅兼容模式搜索最终 2xx 0/6", text)
+            self.assertIn("末跳跨域未跟随 6", text)
+
     def test_stop_reasons_separate_old_data_modes_families_and_time_windows(self):
         old = actions()
         old["outcomes"]["search"].pop("stop_reasons", None)

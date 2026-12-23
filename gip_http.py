@@ -6,6 +6,7 @@ REDIRECTS = (301, 302, 303, 307, 308)
 CONSENT_HOSTS = ("consent.google.com", "consent.youtube.com")
 MAX_EVENTS = 32
 MAX_FOLLOWUPS = 2
+HK_HOSTS = ("www.google.com.hk", "google.com.hk")
 KINDS = {"search": "搜索", "maps": "地图", "news": "新闻", "eco": "其他", "netprobe": "连通检查"}
 _HOSTS = frozenset((*CONSENT_HOSTS, "accounts.google.com", "google.com", "www.google.com",
                     "news.google.com", "music.youtube.com", "www.youtube.com", "about.google",
@@ -22,6 +23,9 @@ STOP_LABELS = {
     "locale": "语言或国家不一致", "encoding": "查询编码或格式异常",
     "navigation": "跳转或账号参数", "parameter": "附加参数不合规",
     "loop": "跳转循环", "limit": "达到跟随上限", "landing": "首页核验到此结束",
+    "wrapper_missing": "中转缺少目标", "wrapper_invalid": "中转目标格式异常",
+    "wrapper_https": "中转目标不是绝对 HTTPS 地址", "wrapper_host": "中转目标站点不符",
+    "wrapper_path": "中转目标不是搜索路径", "wrapper_nested": "重复嵌套中转",
     "unknown": "未记录原因",
 }
 ADJUST_LABELS = {
@@ -59,6 +63,20 @@ def adjusted_counts(outcome):
     if not isinstance(outcome, dict):
         return {}
     return _categories(outcome.get("adjustments"), ADJUST_LABELS, outcome.get("checked"))
+
+
+def wrapper_counts(outcome):
+    """Old data cannot distinguish /url from a direct HK search redirect."""
+    keys = ("wrapper_seen", "wrapper_followed", "wrapper_ok")
+    if not isinstance(outcome, dict) or any(
+            type(outcome.get(key)) is not int for key in (*keys, "known_target", "checked", "verified")):
+        return {}
+    seen, followed, ok = (outcome[key] for key in keys)
+    if (not 0 <= ok <= followed <= seen <= outcome["known_target"]
+            or ok > outcome["verified"] or followed > outcome["checked"]
+            or followed - ok > outcome["checked"] - outcome["verified"]):
+        return {}
+    return {key: outcome[key] for key in keys}
 
 
 _REASONS = {
@@ -132,7 +150,12 @@ def redirect_info(url, headers):
 
 def is_hk(info):
     return (isinstance(info, dict) and info.get("reason") == "regional"
-            and info.get("host") in ("www.google.com.hk", "google.com.hk"))
+            and info.get("host") in HK_HOSTS)
+
+
+def is_hk_wrapper(parts):
+    return (parts.scheme == "https" and parts.hostname in HK_HOSTS and parts.path == "/url"
+            and parts.netloc.lower() in (parts.hostname, parts.hostname + ":443"))
 
 
 def _news_edition(url, headers, *, observe_only):
@@ -228,6 +251,10 @@ def event(kind, url, status, headers, blocked):
     result = {"kind": kind, "http": status, "result": code}
     if status in REDIRECTS:
         result["redirect"] = redirect_info(url, headers)
+        if kind == "search" and status == 302 and result["redirect"].get("host") in HK_HOSTS:
+            target = resolve(url, location(headers))
+            if target and is_hk_wrapper(urlsplit(target)):
+                result["hk_wrapper"] = True
         if status == 302 and not blocked and _ordinary_redirect(kind, url, headers, result["redirect"]):
             result["ordinary_302"] = True
     return result
@@ -240,6 +267,8 @@ def describe(event):
     label = f"HTTP {status}"
     if status in REDIRECTS:
         label += " → " + redirect_label(event.get("redirect"))
+        if event.get("hk_wrapper") is True:
+            label += " [香港站 /url]"
     if event.get("result") == "blocked":
         label += " 受限停止"
     return label
@@ -404,6 +433,13 @@ def count_action(summary, item):
     if kind == "search":
         crossed = any(_cross_followed(hop) for hop in followed)
         totals["cross_followed"] = totals.get("cross_followed", 0) + int(crossed)
+        # Count an action once, even on a repeated wrapper. The HTTP client
+        # requests the verified search, never the intermediary URL itself.
+        if any(hop.get("hk_wrapper") is True for hop in path):
+            sent = any(hop.get("hk_wrapper") is True for hop in followed)
+            totals["wrapper_seen"] = totals.get("wrapper_seen", 0) + 1
+            totals["wrapper_followed"] = totals.get("wrapper_followed", 0) + int(sent)
+            totals["wrapper_ok"] = totals.get("wrapper_ok", 0) + int(sent and done)
         totals["landing_only"] = totals.get("landing_only", 0) + int(landing)
         totals["landing_ok"] = totals.get("landing_ok", 0) + int(landing and last["result"] == "ok")
         if last["result"] == "redirect":

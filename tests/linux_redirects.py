@@ -11,7 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest.mock import patch
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gip_compat
@@ -35,6 +35,22 @@ HK = "https://www.google.com.hk/search?q=secret-query"
 SEARCH_HK = ("www.google.com", "/search", 302, HK)
 COMPAT_HK = "https://www.google.com.hk/search?q=secret-keyword&ei=secret-id"
 EXTRA_HK = COMPAT_HK + "&sei=secret-id&sourceid=chrome&ie=UTF-8&opaque=secret-extra"
+
+
+def wrapped(target):
+    return ("www.google.com", "/search", 302, "https://www.google.com.hk/url?" + urlencode({"q": target}))
+
+
+def wrapper_counts(row, *, followed, completed):
+    summary = row["requests"]
+    event = summary["events"][-1]
+    assert event["http"] == 302 and event["hk_wrapper"] is True
+    assert ("followup" in event) == followed
+    counts = summary["outcomes"]["search"]
+    assert (counts["wrapper_seen"], counts["wrapper_followed"], counts["wrapper_ok"]) == (
+        1, int(followed), int(completed))
+    assert (counts["cross_followed"], counts["verified"]) == (int(followed), int(completed))
+    return event
 
 
 class Reply(BaseHTTPRequestHandler):
@@ -84,6 +100,7 @@ def exercise(server, state, family):
             host, path, status, value = replies[index]
             parts, expected = urlsplit(url), urlsplit(path)
             assert parts.scheme == "https" and parts.netloc == host
+            assert parts.path != "/url"
             assert parts.path == expected.path or (path == MAP[1] and parts.path.startswith(path))
             if host == NEWS:
                 assert sorted(parse_qsl(parts.query, keep_blank_values=True)) == sorted(parse_qsl(expected.query))
@@ -279,6 +296,40 @@ def exercise(server, state, family):
         assert summary["events"][0]["adjustment"] == "extra"
         assert gip_http.adjusted_counts(counts) == {"extra": 1}
         assert (row["jump"], row["yt_premium"], row["yt_music"]) == ("", "US", "")
+        # Mirror the observed HK /url structure with a synthetic term. Curl
+        # must go straight to /search, with no source cookie or Referer.
+        inner = "https://www.google.com.hk/search?q=secret-keyword"
+        wrapper = wrapped(inner)
+        log_start = output.tell()
+        row = run(["search"], [wrapper, (*hk, 200, "ok")], profile=first, reuse=True)
+        event = wrapper_counts(row, followed=True, completed=True)
+        assert event["followup"]["http"] == 200
+        summary = row["requests"]
+        assert (summary["attempted"], summary["succeeded"], summary["final_succeeded"]) == (1, 0, 1)
+        assert (row["jump"], row["yt_premium"], row["yt_music"]) == ("", "US", "")
+        assert "香港站 /url" in output.getvalue()[log_start:]
+        # Neither the outer nor inner opaque fields may appear on the wire.
+        decorated = wrapped(inner + "&ei=secret-inner&opaque=secret-value")
+        tagged = (*decorated[:3], decorated[3] + "&sa=U&usg=secret-outer")
+        row = run(["search"], [tagged, (*hk, 200, "ok")], profile=first, reuse=True)
+        wrapper_counts(row, followed=True, completed=True)
+        # A completed direct action keeps this mixed round observable while
+        # the other action rejects a different host or a replacement term.
+        for destination, reason in ((inner.replace("www.google.com.hk", "secret-host.invalid"), "wrapper_host"),
+                                    (HK, "query_changed")):
+            row = run(["search", "search"], [same_site, wrapped(destination)], profile=first, reuse=True)
+            event = wrapper_counts(row, followed=False, completed=False)
+            assert event["stop_reason"] == reason
+            summary = row["requests"]
+            assert (summary["attempted"], summary["final_succeeded"]) == (2, 1)
+            assert gip_http.stop_counts(summary["outcomes"]["search"]) == {reason: 1}
+        # Even when a wrapper is valid, a refusal on the destination must
+        # stop before the next action or any separate country probe.
+        for code, value in ((429, "secret-refusal"), (302, CONSENT)):
+            row = run(["search", "maps"], [wrapper, (*hk, code, value)], profile=first, reuse=True, blocked=True)
+            event = wrapper_counts(row, followed=True, completed=False)
+            assert event["followup"]["result"] == "blocked"
+            assert row["requests"]["final_succeeded"] == 0
         # A rejected URL must never consume another socket request. The next
         # expected transaction in each fixture belongs to the independent probe.
         unsafe = EXTRA_HK + "&next=https%3A%2F%2Fsecret-host.invalid%2Fsecret-path"
@@ -308,16 +359,24 @@ def exercise(server, state, family):
         row = run(["search"], [search])
         assert row["session"] == "redirect_only" and not row["requests"].get("compat")
         stopped(row, "standard")
+        row = run(["search"], [wrapper])
+        assert row["session"] == "redirect_only"
+        stopped(row, "standard")
+        wrapper_counts(row, followed=False, completed=False)
         assert not (state / gip_cookies.FILE).exists()
         history.quality(state)
         history.report(state)
         with redirect_stdout(StringIO()) as diagnostic:
             gip_diagnostics.diagnose(state, idle=False, halted=False, stopping=False)
         assert gip_http.ADJUST_LABELS["extra"] in diagnostic.getvalue()
-        for reason in ("navigation", "query_changed", "duplicate", "limit", "loop", "standard"):
+        assert "香港站 /url" in diagnostic.getvalue()
+        assert "命中 7 次  实际跟随 4 次" in diagnostic.getvalue()
+        assert "最终 2xx 占命中 2/7" in diagnostic.getvalue()
+        for reason in ("navigation", "wrapper_host", "query_changed", "duplicate", "limit", "loop", "standard"):
             assert gip_http.STOP_LABELS[reason] in diagnostic.getvalue(), reason
     stored = b"\n".join(p.read_bytes() for p in state.iterdir() if p.is_file())
-    for private in ("secret-", "opaque", ip, "34.0522354", "-118.2437", "US:en", "US%3Aen"):
+    for private in ("secret-", "opaque", "/url?q=", "https%3A%2F%2F", ip,
+                    "34.0522354", "-118.2437", "US:en", "US%3Aen"):
         assert private not in output.getvalue() and private not in quality.getvalue()
         assert private not in diagnostic.getvalue()
         assert private.encode() not in stored
@@ -364,6 +423,7 @@ def loopback(family, state):
     print(f"Verified IPv{family} six HK redirects plus two news redirects, 0/8 followed by probes and 429 stop.")
     print(f"Verified IPv{family} six profiles, isolated cookies, HK search follow-up, PARTIAL probes and 429 stop.")
     print(f"Verified IPv{family} sanitized HK search requests, redirect stop reasons and offline redaction.")
+    print(f"Verified IPv{family} HK /url search, wrapper counters, isolation, rejection and 429/consent stop.")
 
 
 if __name__ == "__main__":

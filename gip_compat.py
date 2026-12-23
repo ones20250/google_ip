@@ -12,7 +12,7 @@ import gip_http
 
 
 SETTING = "compat.json"
-SEARCH_HOSTS = ("www.google.com", "www.google.com.hk", "google.com.hk")
+SEARCH_HOSTS = ("www.google.com", *gip_http.HK_HOSTS)
 MAX_FOLLOWS = gip_http.MAX_FOLLOWUPS
 NOTICE = ("兼容模式使用上游 HTTP 预设和设备池，允许向 Google 香港站发送相同搜索词，"
           "同源 Referer 只带站点。未登录偏好 Cookie 最长使用 24 小时，可关联多轮请求。"
@@ -161,8 +161,8 @@ _SENSITIVE = frozenset({
 })
 
 
-def _search_query(before, query):
-    """Validate the echo. Only local q/hl/gl and recognized flags may leave the client."""
+def _search_fields(before, query, *, wrapper=False):
+    """Decode exactly one layer. Reject ambiguous targets before interpreting q."""
     if len(query) > 4096 or query.count("&") >= 32:
         return None, "length"
     if re.search(r"%(?![0-9a-fA-F]{2})", query):
@@ -180,10 +180,10 @@ def _search_query(before, query):
         return None, "duplicate"
     after = dict(pairs)
     if not after.get("q"):
-        return None, "query_missing"
-    if after["q"] != before.get("q"):
+        return None, "wrapper_missing" if wrapper else "query_missing"
+    if not wrapper and after["q"] != before.get("q"):
         return None, "query_changed"
-    clean = {"q": before["q"]}
+    clean = {"q": after["q"] if wrapper else before["q"]}
     for key, value in pairs:
         if key == "q":
             continue
@@ -209,7 +209,37 @@ def _search_query(before, query):
                 or not re.fullmatch(r"[A-Za-z0-9_.=,~-]{0,512}", value)):
             return None, "parameter"
         change = "flags" if key == "gws_rd" and change != "extra" else "extra"
-    return urlencode(clean), change
+    return clean, change
+
+
+def _wrapped_search(before, query):
+    """Unwrap only HK /url?q=<absolute HTTPS HK /search>. Never request the wrapper."""
+    outer, reason = _search_fields(before, query, wrapper=True)
+    if outer is None:
+        return None, reason
+    value = outer["q"]
+    # urlsplit can silently strip some control characters. Check before parsing.
+    if (not value.isprintable() or value != value.strip()
+            or "\\" in value or "#" in value):
+        return None, "wrapper_invalid"
+    try:
+        inner = urlsplit(value)
+    except ValueError:
+        return None, "wrapper_invalid"
+    if inner.scheme != "https" or not inner.netloc:
+        return None, "wrapper_https"
+    if ((inner.hostname or "").rstrip(".") in gip_http.CONSENT_HOSTS
+            or (inner.hostname in SEARCH_HOSTS and inner.path.startswith("/sorry"))):
+        return None, "wrapper_blocked"
+    if inner.hostname not in gip_http.HK_HOSTS:
+        return None, "wrapper_host"
+    if inner.netloc.lower() not in (inner.hostname, inner.hostname + ":443"):
+        return None, "wrapper_invalid"
+    if inner.path == "/url":
+        return None, "wrapper_nested"
+    if inner.path != "/search":
+        return None, "wrapper_path"
+    return inner, None
 
 
 def search_redirect(initial, current, headers):
@@ -231,18 +261,25 @@ def search_redirect(initial, current, headers):
         return None, "host"
     if dst.netloc.lower() not in (dst.hostname, dst.hostname + ":443"):
         return None, "port"
-    if src.path != "/search" or dst.path not in ("", "/", "/search"):
+    if src.path != "/search":
         return None, "path"
-    origin = "https://" + dst.hostname
     if dst.path in ("", "/"):
-        return (origin + "/", True), None
+        return ("https://" + dst.hostname + "/", True), None
     before = _params(src.query)
     if not before or not before.get("q"):
         return None, "encoding"
-    query, code = _search_query(before, dst.query)
-    if query is None:
+    if gip_http.is_hk_wrapper(dst):
+        dst, reason = _wrapped_search(before, dst.query)
+        if dst is None:
+            return None, reason
+    elif dst.path != "/search":
+        return None, "path"
+    # Direct and wrapped searches must pass the same keyword and region
+    # checks. Rebuild from local values, never forward the decoded URL.
+    fields, code = _search_fields(before, dst.query)
+    if fields is None:
         return None, code
-    return (origin + "/search?" + query, False), code
+    return ("https://" + dst.hostname + "/search?" + urlencode(fields), False), code
 
 
 def follow_target(kind, initial, current, headers):
