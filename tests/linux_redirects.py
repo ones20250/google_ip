@@ -233,6 +233,9 @@ def exercise(server, state, family):
         same_site = ("www.google.com", "/search", 200, "ok")
         row = run(["search"] * 2, [same_site, same_site], profile=first, reuse=True)
         assert row["requests"]["final_succeeded"] == 2
+        back = "https://www.google.com/search?q=secret-keyword&hl=en&gl=US"
+        row = run(["search"], [search, (*hk, 302, back)], profile=first, reuse=True)
+        assert row["session"] == "redirect_only" and row["requests"]["ordinary_302"] == 1
         row = run(["search", "maps"], [search, (*hk, 429, "secret-refusal")], profile=first, reuse=True, blocked=True)
         assert row["requests"]["events"][0]["followup"]["result"] == "blocked"
         assert row["requests"]["final_succeeded"] == 0

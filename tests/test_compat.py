@@ -129,6 +129,31 @@ class SessionTests(unittest.TestCase):
             worker._follow_action(t, "search", SEARCH, {}, event, fields)
             self.assertEqual(self.client.get.call_count, expected)
             self.assertEqual(worker.gip_http.last_event(event)["result"], "redirect")
+            stats = dict(attempted=0, succeeded=0, final_succeeded=0, kinds={}, outcomes={}, events=[])
+            worker.gip_http.count_action(stats, event)
+            self.assertEqual((stats["ordinary_302"], stats["final_succeeded"]), (1, 0))
+
+    def test_hk_back_to_home_is_not_a_failed_round_or_completed_search(self):
+        t = worker.Transport(ip_version="4")
+        t.session = self.session()
+        self.client.get.side_effect = [reply(302, HK + "/search?q=sample+word", cookie=True),
+                                       reply(302, "https://www.google.com/?q=secret"), reply()]
+        event, fields = worker._action_response(t, "search", SEARCH, {})
+        worker._follow_action(t, "search", SEARCH, {}, event, fields)
+        last = self.client.get.call_args_list[-1]
+        self.assertEqual(last.args[0], "https://www.google.com/")
+        self.assertNotIn("Cookie", last.kwargs["headers"])
+        self.assertNotIn("Referer", last.kwargs["headers"])
+        stats = dict(attempted=0, succeeded=0, final_succeeded=0, kinds={}, outcomes={}, events=[])
+        worker.gip_http.count_action(stats, event)
+        self.assertEqual((stats["ordinary_302"], stats["final_succeeded"]), (1, 0))
+        self.assertEqual(stats["outcomes"]["search"]["landing_ok"], 1)
+
+    def test_maintenance_skip_does_not_load_session_or_change_profile(self):
+        with patch.object(worker, "decide_maintain", return_value="skip"), patch.object(compat, "Session") as new:
+            self.run_worker([], [IP])
+            new.assert_not_called()
+            self.client.get.assert_not_called()
 
     def run_worker(self, responses, ips):
         self.client.get.reset_mock()

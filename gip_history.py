@@ -498,7 +498,7 @@ def _show_requests(row):
                 f"新增 ceid {c['ceid']} 次，同站校验 " +
                 (_rate(c["verified"], c["checked"]) if c["checked"] else "未执行"))
             print(f"  {gip_http.KINDS[key]}最终确认 2xx {_rate(c['final_succeeded'], n)}  {text}")
-            if key == "search" and (c["checked"] or n > c["final_succeeded"]):
+            if key == "search" and (summary.get("compat") is True or c["checked"] or n > c["final_succeeded"]):
                 totals = Counter()
                 gip_windows.add_requests(summary, key, kinds[key], totals)
                 print("    " + gip_windows.search_detail(totals))

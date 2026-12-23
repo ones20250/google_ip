@@ -939,10 +939,10 @@ def build_action(kind, region, kw, lang_qs, *, share_coordinates=False):
     return CONNECTIVITY_URL
 
 
-def _action_response(transport, kind, url, headers):
+def _action_response(transport, kind, url, headers, *, cookies=True):
     try:
         code, received, text, _ = _checked_get(
-            transport, url, headers=headers, cookies=True, allow_redirects=False)
+            transport, url, headers=headers, cookies=cookies, allow_redirects=False)
         blocked = is_blocked(code, transport.final_url, text, received)
         return gip_http.event(kind, url, code, received, blocked), received
     except Exception as error:
@@ -954,21 +954,25 @@ def _follow_action(t, kind, url, headers, event, received):
     """Never hand a remote Location to curl or carry the first host's headers across."""
     visited = {url}
     current = url
-    for _ in range(gip_compat.MAX_FOLLOWS):
+    for hop in range(gip_compat.MAX_FOLLOWS + 1):
         if event["result"] != "redirect" or event["http"] != 302:
             break
         next_step = gip_compat.follow_target(kind, url, current, received)
         if not next_step:
             break
         target, landing = next_step
-        if target in visited:
+        # Classify the final response even at the loop/depth boundary. Only
+        # validated search redirects can extend the ordinary-302 chain.
+        if kind == "search":
+            event["ordinary_302"] = True
+        if hop == gip_compat.MAX_FOLLOWS or target in visited:
             break
         visited.add(target)
         previous = _origin(current)
         if previous != _origin(target):
             event["cross_followed"] = True
-        t.previous_origin = previous
-        follow, received = _action_response(t, kind, target, headers)
+        t.previous_origin = None if landing else previous
+        follow, received = _action_response(t, kind, target, headers, cookies=not landing)
         event["followup"] = follow
         current, event = target, follow
         if landing:
@@ -1246,6 +1250,12 @@ def execute(args, ap, regions):
         ip = confirm_exit(args, initial_dual=dual)
     mode = None
     if args.cmd == "run":
+        mode = decide_maintain(region, args, log)
+        if mode == "skip":
+            history.health(STATE_DIR, "降频跳过", reason="尚未到下一次检查时间")
+            return
+        if mode == "light":
+            args.actions = MAINTAIN_LIGHT_ACTIONS
         token = gip_compat.generation(STATE_DIR)
         if token and HAVE_CFFI:
             args._compat = gip_compat.Session(STATE_DIR, token, ip, region, args)
@@ -1255,12 +1265,6 @@ def execute(args, ap, regions):
             from identity_state import publish
             options = {"profile": args._compat.name} if getattr(args, "_compat", None) else {}
             publish(STATE_DIR, region, args.exit_id, args.ip_version, **options)
-        mode = decide_maintain(region, args, log)
-        if mode == "skip":
-            history.health(STATE_DIR, "降频跳过", reason="尚未到下一次检查时间")
-            return
-        if mode == "light":
-            args.actions = MAINTAIN_LIGHT_ACTIONS
     # Direct cron calls still use the old offset. Managed runs are scheduled only by vps.py.
     if (args.cmd == "run" and os.environ.get("REANCHOR_MANAGED") != "1"
             and not sys.stdout.isatty() and not args.fast and not args.dry_run):
