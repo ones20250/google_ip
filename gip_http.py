@@ -12,6 +12,55 @@ _HOSTS = frozenset((*CONSENT_HOSTS, "accounts.google.com", "google.com", "www.go
                     "safety.google", "support.google.com", "connectivitycheck.gstatic.com"))
 _REGIONAL = re.compile(r"(?:(?:www|news)\.)?google\.(?:(?:co|com)\.)?[a-z]{2}")
 _CEID = re.compile(r"(?:^|&)ceid=")
+# All diagnostics are codes from these tables. Do not use URL parts,
+# query names, response bodies or exception messages as labels.
+STOP_LABELS = {
+    "standard": "标准模式", "status": "非 302 跳转", "location": "目标头缺失、为空或不唯一",
+    "invalid": "目标格式异常", "length": "地址或参数数量超限", "fragment": "带片段标记",
+    "https": "非 HTTPS", "host": "站点未获准", "port": "端口异常", "path": "非搜索或首页路径",
+    "query_missing": "缺少搜索词", "query_changed": "搜索词不一致", "duplicate": "参数重复",
+    "locale": "语言或国家不一致", "encoding": "查询编码或格式异常",
+    "navigation": "跳转或账号参数", "parameter": "附加参数不合规",
+    "loop": "跳转循环", "limit": "达到跟随上限", "landing": "首页核验到此结束",
+    "unknown": "未记录原因",
+}
+ADJUST_LABELS = {
+    "extra": "清除附加参数", "locale": "语言或国家大小写归一",
+    "format": "查询格式归一", "flags": "跳转标记归一",
+}
+
+
+def _category(event, key, labels):
+    code = event.get(key)
+    return code if isinstance(code, str) and code in labels else None
+
+
+def _categories(data, labels, maximum, *, exact=False):
+    if (not isinstance(data, dict) or len(data) > len(labels) or type(maximum) is not int
+            or any(k not in labels or type(n) is not int or not 0 < n <= maximum
+                   for k, n in data.items())):
+        return {}
+    total = sum(data.values())
+    if total > maximum or (exact and total != maximum):
+        return {}
+    return data
+
+
+def stop_counts(outcome):
+    if not isinstance(outcome, dict):
+        return {}
+    unresolved, landing = outcome.get("unresolved"), outcome.get("landing_ok", 0)
+    if type(unresolved) is not int or type(landing) is not int or not 0 <= landing <= unresolved:
+        return {}
+    return _categories(outcome.get("stop_reasons"), STOP_LABELS, unresolved - landing, exact=True)
+
+
+def adjusted_counts(outcome):
+    if not isinstance(outcome, dict):
+        return {}
+    return _categories(outcome.get("adjustments"), ADJUST_LABELS, outcome.get("checked"))
+
+
 _REASONS = {
     "regional": "区域域名，不能判定国家", "same_path": "同源同路径", "same_origin": "同源换路径",
     "consent": "同意页", "sorry": "访问限制页", "login": "登录页", "other_google": "其他已知主机",
@@ -229,9 +278,15 @@ def describe_action(item):
             step = "同站校验"
         else:
             step = "跨站跟随" if _cross_followed(current) else "同站跟随"
+            adjustment = _category(current, "adjustment", ADJUST_LABELS)
+            if adjustment:
+                step += "（" + ADJUST_LABELS[adjustment] + "）"
         label += f"，{step} " + describe(nxt)
     if path[-1].get("result") == "redirect":
         label += "，未跟随"
+        if item.get("kind") == "search":
+            reason = _category(path[-1], "stop_reason", STOP_LABELS)
+            label += "（" + STOP_LABELS[reason or "unknown"] + "）"
     if item.get("edition_reused") is True:
         label += "（本轮复用已核验的新闻地址）"
     return label
@@ -351,6 +406,18 @@ def count_action(summary, item):
         totals["cross_followed"] = totals.get("cross_followed", 0) + int(crossed)
         totals["landing_only"] = totals.get("landing_only", 0) + int(landing)
         totals["landing_ok"] = totals.get("landing_ok", 0) + int(landing and last["result"] == "ok")
+        if last["result"] == "redirect":
+            reason = _category(last, "stop_reason", STOP_LABELS) or "unknown"
+            reasons = totals.setdefault("stop_reasons", {})
+            reasons[reason] = reasons.get(reason, 0) + 1
+            if checked:
+                totals["followed_then_stopped"] = totals.get("followed_then_stopped", 0) + 1
+        for hop in followed:
+            code = _category(hop, "adjustment", ADJUST_LABELS)
+            if code:
+                adjustments = totals.setdefault("adjustments", {})
+                adjustments[code] = adjustments.get(code, 0) + 1
+                break
         result = _search_result(last)
         for key in _SEARCH_ERRORS:
             totals[key] = totals.get(key, 0) + int(result == key)

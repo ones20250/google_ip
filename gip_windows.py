@@ -49,6 +49,24 @@ def _legacy_details(summary, kind, tried, totals):
                 totals["ceid"] += 1
 
 
+def _search_stops(summary, outcome, details, totals):
+    # A 2xx from a separately visited homepage is unresolved for search, but
+    # it is not a stopped redirect. Count just one terminal reason per action.
+    stopped = details["unresolved"] - (outcome or {}).get("landing_ok", 0)
+    if stopped <= 0:
+        return
+    totals["stopped"] += stopped
+    if summary.get("compat") is True:
+        totals["compat_stopped"] += stopped
+    if outcome is None:
+        return
+    followed = outcome.get("followed_then_stopped")
+    if type(followed) is int and 0 < followed <= min(stopped, outcome["checked"] - outcome["verified"]):
+        totals["followed_then_stopped"] += followed
+    for reason, count in gip_http.stop_counts(outcome).items():
+        totals["stop", reason] += count
+
+
 def add_requests(summary, kind, counts, totals):
     """Use identical denominators for the time windows and grouped histories."""
     tried, ok = counts["attempted"], counts["succeeded"]
@@ -73,11 +91,14 @@ def add_requests(summary, kind, counts, totals):
                 totals["compat_ok"] += outcome["final_succeeded"]
             for key in gip_http.SEARCH_FOLLOWUPS:
                 totals[key] += outcome.get(key, 0)
+            for key, count in gip_http.adjusted_counts(outcome).items():
+                totals["adjust", key] += count
         details = gip_http.search_breakdown(summary, counts, outcome)
         if details is None:
             totals["unclassified"] += tried - (outcome["final_succeeded"] if outcome else ok)
         else:
             totals.update(details)
+            _search_stops(summary, outcome, details, totals)
 
 
 def search_detail(counts):
@@ -87,6 +108,10 @@ def search_detail(counts):
     if counts["checked"]:
         parts.append(f"跟随 {counts['checked']} 次，其中跨域跟随 {counts['cross_followed']} 次")
         parts.append("跟随后 2xx " + _ratio(counts["verified"], counts["checked"]))
+        adjusted = [f"{label} {counts['adjust', key]}" for key, label in gip_http.ADJUST_LABELS.items()
+                    if counts["adjust", key]]
+        if adjusted:
+            parts.append("调整后已跟随（每个搜索动作仅计首次调整）  " + "  ".join(adjusted))
     if counts["landing_only"]:
         parts.append("独立首页 2xx " + _ratio(counts["landing_ok"], counts["landing_only"])
                      + "，不计搜索成功")
@@ -96,7 +121,23 @@ def search_detail(counts):
     other = counts["unresolved"] - counts["cross_origin"] - counts["landing_ok"]
     if other > 0:
         parts.append(f"其他未确认跳转 {other}")
-    return "  ".join(parts)
+    detail = "  ".join(parts)
+    if counts["stopped"]:
+        # Use local labels only. A missing reason on an old cross-site redirect
+        # is not evidence of a disabled compatibility setting or rejected URL.
+        reasons = [(label, counts["stop", key]) for key, label in gip_http.STOP_LABELS.items()
+                   if counts["stop", key]]
+        old = counts["stopped"] - sum(value for _, value in reasons)
+        if old:
+            reasons.append(("旧版未记录或明细无效", old))
+        text = f"共 {counts['stopped']} 次"
+        if counts["compat_stopped"]:
+            text += f"，其中兼容模式 {counts['compat_stopped']} 次"
+        if counts["followed_then_stopped"]:
+            text += f"，已跟随后再次跳转 {counts['followed_then_stopped']} 次"
+        detail += f"\n       末跳未跟随原因（{text}）  "
+        detail += "  ".join(f"{label} {value}" for label, value in reasons)
+    return detail
 
 
 class _Window:

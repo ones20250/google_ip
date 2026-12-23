@@ -117,6 +117,84 @@ class WindowTest(unittest.TestCase):
             self.assertIn("仅兼容模式搜索最终 2xx 1/2", self.show(redacted=redacted))
         self.assertIn("搜索最终 2xx 1/3", self.show(redacted=True))
 
+    def test_stop_reasons_separate_old_data_modes_families_and_time_windows(self):
+        old = actions()
+        old["outcomes"]["search"].pop("stop_reasons", None)
+        self.write(3, requests=old)
+        legacy = actions()
+        del legacy["outcomes"]
+        self.write(30, requests=legacy)
+        for age, family, reason in ((4, "4", "query_changed"), (25, "4", "navigation"),
+                                     (80, "4", "standard"), (2, "6", "loop")):
+            batch = dict(actions(), compat=reason != "standard")
+            batch["outcomes"]["search"]["stop_reasons"] = {reason: 1}
+            self.write(age, family, requests=batch)
+        for redacted in (True, False):
+            output = self.show(redacted=redacted)
+            v4, v6 = output.split("IPv6 最近 24 小时")
+            self.assertIn("末跳未跟随原因（共 2 次，其中兼容模式 1 次）", v4)
+            self.assertIn("旧版未记录或明细无效 1", v4)
+            self.assertEqual(v4.count("旧版未记录或明细无效 2"), 2)
+            self.assertEqual(v4.count("搜索词不一致 1"), 3)
+            self.assertEqual(v4.count("跳转或账号参数 1"), 2)
+            self.assertEqual(v4.count("标准模式 1"), 1)
+            self.assertNotIn("跳转循环", v4)
+            self.assertEqual(v6.count("跳转循环 1"), 3)
+            self.assertNotIn("搜索词不一致", v6)
+            self.assertNotIn("已跟随后再次跳转", output)
+
+    def test_followed_then_redirected_counts_as_one_stop_and_one_adjustment(self):
+        summary = dict(attempted=0, succeeded=0, final_succeeded=0, planned=4,
+                       kinds={}, outcomes={}, events=[], compat=True)
+        chain = dict(http=302, result="redirect", redirect=HK, adjustment="flags",
+                     followup=dict(http=302, result="redirect", redirect=HK, stop_reason="limit"))
+        for adjustment, followup in (("extra", chain), (None, dict(http=200, result="ok", landing_only=True)),
+                                     ("locale", dict(http=200, result="ok")), (None, dict(http=429, result="blocked"))):
+            gip_http.count_action(summary, dict(kind="search", http=302, result="redirect",
+                                                redirect=HK, adjustment=adjustment, followup=followup))
+        self.write(1, requests=summary)
+        with redirect_stdout(StringIO()) as out:
+            history.quality(self.state)
+        for text in (self.show(), self.show(redacted=True), out.getvalue()):
+            self.assertIn("跟随后 2xx 1/3", text)
+            self.assertIn("独立首页 2xx 1/1", text)
+            self.assertIn("共 1 次，其中兼容模式 1 次，已跟随后再次跳转 1 次", text)
+            self.assertIn("达到跟随上限 1", text)
+            self.assertIn("调整后已跟随（每个搜索动作仅计首次调整）", text)
+            self.assertIn("清除附加参数 1", text)
+            self.assertIn("语言或国家大小写归一 1", text)
+            self.assertNotIn("跳转标记归一 1", text)  # quality also prints detail for individual hops.
+            self.assertNotIn("旧版未记录", text)
+
+    def test_invalid_stop_and_adjustment_fields_never_leak_or_change_totals(self):
+        bad = ({"private-parameter": 1}, {"loop": True}, {"loop": 1000}, {"loop": ["private"]})
+        for age, data in enumerate(bad):
+            summary = dict(actions(), compat=True)
+            summary["outcomes"]["search"].update(stop_reasons=data, followed_then_stopped=1,
+                                                  adjustments={"extra": 1, "private": 1})
+            self.write(age, requests=summary)
+        for redacted in (True, False):
+            text = self.show(redacted=redacted)
+            self.assertIn("仅兼容模式搜索最终 2xx 0/4", text)
+            self.assertIn("旧版未记录或明细无效 4", text)
+            self.assertNotIn("跳转循环", text)
+            self.assertNotIn("已跟随后再次跳转", text)
+            self.assertNotIn("调整后已跟随", text)
+
+    def test_corrupt_adjustments_do_not_turn_a_followup_into_a_stop(self):
+        for age, adjustment in enumerate(({"extra": 2}, {"flags": True}, {"private": 1})):
+            summary = dict(attempted=0, succeeded=0, final_succeeded=0, planned=1,
+                           kinds={}, outcomes={}, events=[], compat=True)
+            gip_http.count_action(summary, dict(kind="search", http=302, result="redirect",
+                                                redirect=HK, followup=dict(http=200, result="ok")))
+            summary["outcomes"]["search"].update(adjustments=adjustment, stop_reasons={"loop": 1})
+            self.write(age, requests=summary)
+        for redacted in (True, False):
+            text = self.show(redacted=redacted)
+            self.assertIn("跟随后 2xx 3/3", text)
+            self.assertNotIn("末跳未跟随原因", text)
+            self.assertNotIn("调整后已跟随", text)
+
     def show(self, *, redacted=False):
         with patch("socket.socket", side_effect=AssertionError), redirect_stdout(StringIO()) as capture:
             gip_windows.show(self.state, now=NOW, redacted=redacted)

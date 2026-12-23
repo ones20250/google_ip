@@ -658,7 +658,7 @@ def report(state, *, idle=False):
                 final = _rate(totals["final_succeeded"], totals["attempted"])
                 print(f"本组{gip_http.KINDS[kind]}成功 {ratio}，HTTP 302 / 有统计的请求 {redirects}（首跳），"
                       f"最终确认 2xx {final}")
-                if kind == "search" and (totals["checked"] or totals["landing_only"]):
+                if kind == "search" and (totals["checked"] or totals["landing_only"] or totals["stopped"]):
                     print("  " + gip_windows.search_detail(totals))
         if not legacy:
             print("最近样本的固定期望", _target_result(row))

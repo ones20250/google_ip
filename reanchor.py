@@ -973,9 +973,18 @@ def _follow_action(t, kind, url, headers, event, received):
     visited = {url}
     current = url
     for hop in range(gip_compat.MAX_FOLLOWS + 1):
-        if event["result"] != "redirect" or event["http"] != 302:
+        if event["result"] != "redirect":
             break
-        next_step = gip_compat.follow_target(kind, url, current, received)
+        if event["http"] != 302:
+            if kind == "search":
+                event["stop_reason"] = "status"
+            break
+        if kind == "search":
+            next_step, reason = gip_compat.search_redirect(url, current, received)
+            if not next_step:
+                event["stop_reason"] = reason
+        else:
+            next_step = gip_compat.follow_target(kind, url, current, received)
         if not next_step:
             break
         target, landing = next_step
@@ -984,7 +993,11 @@ def _follow_action(t, kind, url, headers, event, received):
         if kind == "search":
             event["ordinary_302"] = True
         if hop == gip_compat.MAX_FOLLOWS or target in visited:
+            if kind == "search":
+                event["stop_reason"] = "limit" if hop == gip_compat.MAX_FOLLOWS else "loop"
             break
+        if kind == "search" and reason:
+            event["adjustment"] = reason
         visited.add(target)
         previous = _origin(current)
         if previous != _origin(target):
@@ -995,6 +1008,8 @@ def _follow_action(t, kind, url, headers, event, received):
         current, event = target, follow
         if landing:
             follow["landing_only"] = True
+            if follow["result"] == "redirect":
+                follow["stop_reason"] = "landing"
             break
     return current
 
@@ -1068,6 +1083,8 @@ def run_session(region, args, log, ip):
                     edition = target
         elif session and kind != "news":
             current = _follow_action(t, kind, current, headers, event, received)
+        elif kind == "search" and event["result"] == "redirect":
+            event["stop_reason"] = "standard"
         gip_http.count_action(summary, event)
         last = gip_http.last_event(event)
         if session and last["result"] == "ok":

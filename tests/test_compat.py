@@ -203,6 +203,92 @@ class SessionTests(unittest.TestCase):
             stats = dict(attempted=0, succeeded=0, final_succeeded=0, kinds={}, outcomes={}, events=[])
             worker.gip_http.count_action(stats, event)
             self.assertEqual((stats["ordinary_302"], stats["final_succeeded"]), (1, 0))
+            reason = "loop" if expected == 2 else "limit"
+            self.assertEqual(worker.gip_http.stop_counts(stats["outcomes"]["search"]), {reason: 1})
+
+    def test_search_metadata_is_removed_and_never_replayed(self):
+        dest = HK + "/search?q=sample%20word"
+        for suffix, clean, reason in (
+                ("&sei=secret&sourceid=chrome&ie=UTF-8&extra=secret", "", "extra"),
+                ("&gl=us&hl=EN", "&gl=US&hl=en", "locale"),
+                ("&ei=secret&gws_rd=ssl,cr", "&gws_rd=ssl%2Ccr", None),
+                ("&gws_rd=ssl,new", "", "flags"), ("&", "", "format"),
+                ("&" + "&".join(f"x{i}=value" for i in range(15)), "", "extra")):
+            with self.subTest(suffix=suffix):
+                step, code = compat.search_redirect(SEARCH, SEARCH, {"Location": dest + suffix})
+                self.assertEqual(step, (HK + "/search?q=sample+word" + clean, False))
+                self.assertEqual(code, reason)
+        original = SEARCH.replace("sample+word", "%E7%90%83%E8%B5%9B%2Btest%26test")
+        step, code = compat.search_redirect(original, original, {
+            "Location": "//google.com.hk:443/search?q=球赛%2btest%26test&client=secret"})
+        self.assertEqual(step, ("https://google.com.hk/search?q=%E7%90%83%E8%B5%9B%2Btest%26test", False))
+        self.assertEqual(code, "extra")
+
+    def test_rejection_reasons_are_fixed_and_have_no_user_data(self):
+        dest = HK + "/search?q=sample+word"
+        for location, code in (
+                (None, "location"), (dest + "#secret", "fragment"),
+                ("https://private@www.google.com.hk/search", "invalid"),
+                (dest.replace("https:", "http:"), "https"),
+                (dest.replace(".hk", ".hk.example"), "host"),
+                (dest.replace(".hk", ".hk:123"), "port"), (HK + "/secret", "path"),
+                (HK + "/search?ei=secret", "query_missing"), (HK + "/search?q=secret", "query_changed"),
+                (dest + "&%71=sample+word", "duplicate"), (dest + "&hl=en&HL=en", "duplicate"),
+                (dest + "&gl=HK", "locale"), (dest + "&hl=zh", "locale"),
+                (dest + "&next=secret", "navigation"), (dest + "&%61uthuser=secret", "navigation"),
+                (dest + "&noturl=https%3A%2F%2Fsecret.invalid", "parameter"),
+                (dest + "&secret=value%0D%0A", "parameter"), (dest + "&broken%", "encoding"),
+                (dest + "&broken=%ff", "encoding"), (dest + "&nested=%252F", "parameter"),
+                (dest + "&flag", "encoding"), (dest + "&x" * 33, "length"),
+                (dest + "&long=" + "s" * 4608, "length")):
+            with self.subTest(code=code):
+                t = worker.Transport(ip_version="4")
+                t.session = self.session()
+                fields = {"Location": location} if location else {}
+                item = worker.gip_http.event("search", SEARCH, 302, fields, False)
+                worker._follow_action(t, "search", SEARCH, {}, item, fields)
+                self.assertEqual(item["stop_reason"], code)
+                self.client.get.assert_not_called()
+                label = worker.gip_http.describe_action(item)
+                self.assertIn(worker.gip_http.STOP_LABELS[code], label)
+                for private in ("secret", "sample+word", "noturl", "private@", "nested", "://"):
+                    self.assertNotIn(private, json.dumps(item) + label)
+        self.assertEqual(compat.search_redirect(SEARCH, SEARCH, {"Location": dest, "location": dest}),
+                         (None, "location"))
+
+    def test_non_search_policy_and_protected_stops_are_unchanged(self):
+        for kind in ("news", "netprobe", "eco", "maps"):
+            self.assertIsNone(compat.follow_target(kind, SEARCH, SEARCH, {"Location": SEARCH + "&extra=value"}))
+        for response, expected in ((reply(301, HK + "/search?q=sample+word"), "status"),
+                                   (reply(302, "https://consent.google.com/"), None),
+                                   (reply(302, HK + "/sorry/"), None), (reply(429), None)):
+            self.client.get.reset_mock()
+            self.client.get.return_value = response
+            t = worker.Transport(ip_version="4")
+            t.session = self.session()
+            event, fields = worker._action_response(t, "search", SEARCH, {})
+            worker._follow_action(t, "search", SEARCH, {}, event, fields)
+            self.assertEqual(self.client.get.call_count, 1)
+            self.assertEqual(event.get("stop_reason"), expected)
+            if expected is None:
+                self.assertEqual(event["result"], "blocked")
+
+    def test_homepage_redirect_only_and_reason_redaction(self):
+        t = worker.Transport(ip_version="4")
+        t.session = self.session()
+        self.client.get.side_effect = [reply(302, HK + "/?q=secret"), reply(302, SEARCH)]
+        item, fields = worker._action_response(t, "search", SEARCH, {})
+        worker._follow_action(t, "search", SEARCH, {}, item, fields)
+        self.assertEqual(self.client.get.call_count, 2)
+        self.assertEqual(item["followup"]["stop_reason"], "landing")
+        summary = dict(attempted=0, succeeded=0, final_succeeded=0, kinds={}, outcomes={}, events=[])
+        worker.gip_http.count_action(summary, item)
+        out = summary["outcomes"]["search"]
+        self.assertEqual(worker.gip_http.stop_counts(out), {"landing": 1})
+        self.assertEqual((out["checked"], out["verified"], out["landing_ok"]), (0, 0, 0))
+        for bad in ([], "secret", {"secret": 1}, False):
+            item["followup"]["stop_reason"] = item["adjustment"] = bad
+            self.assertNotIn("secret", worker.gip_http.describe_action(item))
 
     def test_hk_back_to_home_is_not_a_failed_round_or_completed_search(self):
         t = worker.Transport(ip_version="4")

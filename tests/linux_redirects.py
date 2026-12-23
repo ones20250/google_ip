@@ -16,7 +16,9 @@ from urllib.parse import parse_qsl, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gip_compat
 import gip_cookies
+import gip_diagnostics
 import gip_history as history
+import gip_http
 import identity_state
 import reanchor as worker
 import reanchor_upstream as upstream
@@ -32,11 +34,13 @@ MAP = ("www.google.com", "/maps/search/", 200, "ok")
 HK = "https://www.google.com.hk/search?q=secret-query"
 SEARCH_HK = ("www.google.com", "/search", 302, HK)
 COMPAT_HK = "https://www.google.com.hk/search?q=secret-keyword&ei=secret-id"
+EXTRA_HK = COMPAT_HK + "&sei=secret-id&sourceid=chrome&ie=UTF-8&opaque=secret-extra"
 
 
 class Reply(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.received = self.headers
+        self.server.received_target = self.path
         status, value = self.server.reply
         self.send_response(status)
         if status == 302:
@@ -89,8 +93,13 @@ def exercise(server, state, family):
             assert opts[worker.CurlOpt.IPRESOLVE] == expected_family
             opts[worker.CurlOpt.PROXY] = b""
             server.reply = status, value
-            server.received = None
-            result = real_get(f"http://{literal}:{server.server_port}/{index}", **kwargs)
+            server.received = server.received_target = None
+            # Send the synthetic search path through curl so the assertions
+            # below cover the request received on the other side of the socket.
+            target = f"/{index}"
+            if parts.path == "/search":
+                target = parts.path + ("?" + parts.query if parts.query else "")
+            result = real_get(f"http://{literal}:{server.server_port}{target}", **kwargs)
             if profile:
                 # Inspect what curl actually sent, including any automatic headers.
                 wire = server.received
@@ -99,8 +108,10 @@ def exercise(server, state, family):
                 assert wire.get_all("Referer", []) == (["https://www.google.com/"] if same_origin else [])
                 if parts.path == "/search":
                     assert kwargs["impersonate"] == profile[2] and wire.get_all("User-Agent") == [profile[3]]
-                    if host == "www.google.com.hk":
-                        assert parse_qsl(parts.query) == [("q", "secret-keyword")]
+                    if host in ("www.google.com.hk", "google.com.hk"):
+                        received = urlsplit(server.received_target)
+                        assert received.path == "/search"
+                        assert parse_qsl(received.query, keep_blank_values=True) == [("q", "secret-keyword")]
                 else:
                     assert "impersonate" not in kwargs and wire["User-Agent"] == worker.HTTP_USER_AGENT
                 expect_cookie = reuse and host == "www.google.com" and parts.path == "/search"
@@ -138,6 +149,17 @@ def exercise(server, state, family):
         if blocked:
             assert (row["requests"]["attempted"], row["requests"]["succeeded"]) == (1, 0)
         return row
+
+    def stopped(row, reason, *, followed=False):
+        summary = row["requests"]
+        event, = summary["events"]
+        counts = summary["outcomes"]["search"]
+        assert gip_http.last_event(event)["stop_reason"] == reason
+        assert counts["stop_reasons"] == gip_http.stop_counts(counts) == {reason: 1}
+        assert (counts["checked"], counts["cross_followed"]) == (int(followed), int(followed))
+        assert counts.get("followed_then_stopped", 0) == int(followed)
+        assert (summary["attempted"], summary["final_succeeded"], counts["unresolved"]) == (1, 0, 1)
+        assert gip_http.STOP_LABELS[reason] in output.getvalue()
 
     with (patch.dict(os.environ, REANCHOR_MANAGED="1", GIP_DUAL_FAMILY=family),
           patch.object(worker, "STATE_DIR", state),
@@ -245,9 +267,38 @@ def exercise(server, state, family):
         same_site = ("www.google.com", "/search", 200, "ok")
         row = run(["search"] * 2, [same_site, same_site], profile=first, reuse=True)
         assert row["requests"]["final_succeeded"] == 2
+        # The source has a saved NID. The HK socket must receive only the
+        # original query and no cookies, tracking parameters or Referer.
+        extra = ("www.google.com", "/search", 302, EXTRA_HK)
+        row = run(["search"], [extra, (*hk, 200, "ok")], profile=first, reuse=True)
+        summary = row["requests"]
+        counts = summary["outcomes"]["search"]
+        assert (summary["attempted"], summary["succeeded"], summary["final_succeeded"]) == (1, 0, 1)
+        assert (counts["checked"], counts["cross_followed"], counts["verified"]) == (1, 1, 1)
+        assert not gip_http.stop_counts(counts)
+        assert summary["events"][0]["adjustment"] == "extra"
+        assert gip_http.adjusted_counts(counts) == {"extra": 1}
+        assert (row["jump"], row["yt_premium"], row["yt_music"]) == ("", "US", "")
+        # A rejected URL must never consume another socket request. The next
+        # expected transaction in each fixture belongs to the independent probe.
+        unsafe = EXTRA_HK + "&next=https%3A%2F%2Fsecret-host.invalid%2Fsecret-path"
+        for target, reason in ((unsafe, "navigation"), (HK, "query_changed"),
+                               (EXTRA_HK + "&q=secret-keyword", "duplicate")):
+            row = run(["search"], [("www.google.com", "/search", 302, target)], profile=first, reuse=True)
+            stopped(row, reason)
+        # A later refusal after following a valid first hop counts once per
+        # search action. No other request may be sent to the rejected target.
+        other_hk = "https://google.com.hk/search?q=secret-keyword"
+        row = run(["search"], [extra, (*hk, 302, other_hk + "&authuser=secret-account")],
+                  profile=first, reuse=True)
+        stopped(row, "navigation", followed=True)
+        end = ("google.com.hk", "/search", 302, "https://www.google.com/search?q=secret-keyword&hl=en")
+        row = run(["search"], [extra, (*hk, 302, other_hk), end], profile=first, reuse=True)
+        stopped(row, "limit", followed=True)
         back = "https://www.google.com/search?q=secret-keyword&hl=en&gl=US"
         row = run(["search"], [search, (*hk, 302, back)], profile=first, reuse=True)
         assert row["session"] == "redirect_only" and row["requests"]["ordinary_302"] == 1
+        stopped(row, "loop", followed=True)
         row = run(["search", "maps"], [search, (*hk, 429, "secret-refusal")], profile=first, reuse=True, blocked=True)
         assert row["requests"]["events"][0]["followup"]["result"] == "blocked"
         assert row["requests"]["final_succeeded"] == 0
@@ -256,12 +307,19 @@ def exercise(server, state, family):
         assert (state / gip_compat.SETTING).is_file()
         row = run(["search"], [search])
         assert row["session"] == "redirect_only" and not row["requests"].get("compat")
+        stopped(row, "standard")
         assert not (state / gip_cookies.FILE).exists()
         history.quality(state)
         history.report(state)
+        with redirect_stdout(StringIO()) as diagnostic:
+            gip_diagnostics.diagnose(state, idle=False, halted=False, stopping=False)
+        assert gip_http.ADJUST_LABELS["extra"] in diagnostic.getvalue()
+        for reason in ("navigation", "query_changed", "duplicate", "limit", "loop", "standard"):
+            assert gip_http.STOP_LABELS[reason] in diagnostic.getvalue(), reason
     stored = b"\n".join(p.read_bytes() for p in state.iterdir() if p.is_file())
-    for private in ("secret-", ip, "34.0522354", "-118.2437", "US:en", "US%3Aen"):
+    for private in ("secret-", "opaque", ip, "34.0522354", "-118.2437", "US:en", "US%3Aen"):
         assert private not in output.getvalue() and private not in quality.getvalue()
+        assert private not in diagnostic.getvalue()
         assert private.encode() not in stored
 
     # The optional check must issue a new plain homepage GET, never a search
@@ -305,6 +363,7 @@ def loopback(family, state):
     print(f"Verified local IPv{family} regional redirect, one ceid check, reuse, 429 and consent stop.")
     print(f"Verified IPv{family} six HK redirects plus two news redirects, 0/8 followed by probes and 429 stop.")
     print(f"Verified IPv{family} six profiles, isolated cookies, HK search follow-up, PARTIAL probes and 429 stop.")
+    print(f"Verified IPv{family} sanitized HK search requests, redirect stop reasons and offline redaction.")
 
 
 if __name__ == "__main__":

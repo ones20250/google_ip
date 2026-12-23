@@ -151,8 +151,104 @@ def _params(text):
     return dict(pairs)
 
 
+_SENSITIVE = frozenset({
+    "authuser", "account", "accounts", "login", "signin", "logout", "session", "sid",
+    "token", "access_token", "code", "oauth", "state", "password", "pass", "key",
+    "continue", "next", "return", "returnto", "return_to", "returnurl", "redirect",
+    "redirect_uri", "redirect_url", "redirecturl", "dest", "destination", "target",
+    "link", "url", "u", "uri", "goto", "callback", "followup", "service", "consent",
+    "captcha", "sorry", "challenge", "flowname", "flowentry", "uule", "location",
+})
+
+
+def _search_query(before, query):
+    """Validate the echo. Only local q/hl/gl and recognized flags may leave the client."""
+    if len(query) > 4096 or query.count("&") >= 32:
+        return None, "length"
+    if re.search(r"%(?![0-9a-fA-F]{2})", query):
+        return None, "encoding"
+    # A trailing separator or more than ten fields used to invalidate even
+    # an otherwise identical search. Keep duplicate and malformed values out.
+    normalized = query.rstrip("&")
+    change = "format" if normalized != query or query.count("&") >= 10 else None
+    try:
+        pairs = parse_qsl(normalized, keep_blank_values=True, strict_parsing=True,
+                          errors="strict", max_num_fields=32)
+    except (ValueError, UnicodeError):
+        return None, "encoding"
+    if len({k.lower() for k, _ in pairs}) != len(pairs):
+        return None, "duplicate"
+    after = dict(pairs)
+    if not after.get("q"):
+        return None, "query_missing"
+    if after["q"] != before.get("q"):
+        return None, "query_changed"
+    clean = {"q": before["q"]}
+    for key, value in pairs:
+        if key == "q":
+            continue
+        if key in ("hl", "gl"):
+            original = before.get(key)
+            if not original or not value.isascii() or value.lower() != original.lower():
+                return None, "locale"
+            clean[key] = original
+            if original != value:
+                change = change or "locale"
+            continue
+        if key == "gws_rd" and re.fullmatch(r"(?:cr|ssl)(?:,(?:cr|ssl))?", value):
+            clean[key] = value
+            continue
+        if key in ("ei", "ved") and re.fullmatch(r"[a-zA-Z0-9_=-]{1,256}", value):
+            continue
+        # Drop inert metadata even if a new name is introduced. Never replay
+        # an arbitrary key, nested URL, account directive or opaque token.
+        if key.lower() in _SENSITIVE:
+            return None, "navigation"
+        if (key.lower() in ("q", "hl", "gl", "gws_rd") and key != "gws_rd"
+                or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", key)
+                or not re.fullmatch(r"[A-Za-z0-9_.=,~-]{0,512}", value)):
+            return None, "parameter"
+        change = "flags" if key == "gws_rd" and change != "extra" else "extra"
+    return urlencode(clean), change
+
+
+def search_redirect(initial, current, headers):
+    """Return (approved step, adjustment) or (None, fixed refusal category)."""
+    value = gip_http.location(headers)
+    if not isinstance(value, str) or not value.strip():
+        return None, "location"
+    if len(value) > 4608:
+        return None, "length"
+    if "#" in value:
+        return None, "fragment"
+    destination = gip_http.resolve(current, value)
+    if not destination:
+        return None, "invalid"
+    src, dst = urlsplit(initial), urlsplit(destination)
+    if src.scheme != "https" or dst.scheme != "https":
+        return None, "https"
+    if src.netloc.lower() not in ("www.google.com", "www.google.com:443") or dst.hostname not in SEARCH_HOSTS:
+        return None, "host"
+    if dst.netloc.lower() not in (dst.hostname, dst.hostname + ":443"):
+        return None, "port"
+    if src.path != "/search" or dst.path not in ("", "/", "/search"):
+        return None, "path"
+    origin = "https://" + dst.hostname
+    if dst.path in ("", "/"):
+        return (origin + "/", True), None
+    before = _params(src.query)
+    if not before or not before.get("q"):
+        return None, "encoding"
+    query, code = _search_query(before, dst.query)
+    if query is None:
+        return None, code
+    return (origin + "/search?" + query, False), code
+
+
 def follow_target(kind, initial, current, headers):
     """Rebuild approved HTTPS destinations. Do not fetch arbitrary Location strings."""
+    if kind == "search":
+        return search_redirect(initial, current, headers)[0]
     value = gip_http.location(headers)
     if not isinstance(value, str) or len(value) > 4608 or "#" in value:
         return None
@@ -163,15 +259,7 @@ def follow_target(kind, initial, current, headers):
     if (dst.scheme != "https" or src.scheme != "https" or not dst.hostname
             or dst.netloc.lower() not in (dst.hostname, dst.hostname + ":443")):
         return None
-    if kind == "search":
-        if src.hostname != "www.google.com" or src.path != "/search" or dst.hostname not in SEARCH_HOSTS:
-            return None
-        if dst.path in ("", "/"):
-            # A homepage is not a search result. Discard the entire query.
-            return "https://" + dst.hostname + "/", True
-        if dst.path != "/search":
-            return None
-    elif kind in ("maps", "eco", "netprobe"):
+    if kind in ("maps", "eco", "netprobe"):
         # No cross-site coordinates or paths derived from an untrusted response.
         if src.hostname != dst.hostname or prev.hostname != dst.hostname or src.path != dst.path:
             return None
@@ -180,10 +268,7 @@ def follow_target(kind, initial, current, headers):
     before, after = _params(src.query), _params(dst.query)
     if before is None or after is None:
         return None
-    if kind == "search" and (not before.get("q") or after.get("q") != before["q"]):
-        return None
-    # Preserve the literal search and locale. Never forward new navigation
-    # targets, account parameters, tracking tokens or nested URLs.
+    # Non-search actions retain the stricter same-site parameter policy.
     clean = {}
     for key, v in after.items():
         if key in ("q", "hl", "gl") and before.get(key) == v:
