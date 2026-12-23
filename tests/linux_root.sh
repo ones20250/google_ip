@@ -474,10 +474,25 @@ state = Path(sys.argv[2])
 src = "https://www.google.com/search?q=fixture&hl=en&gl=US"
 hk = "https://www.google.com.hk/search?q=fixture"
 headers = {"Location": hk + "&sei=fixture-id&sourceid=chrome&ie=UTF-8"}
-wrapped = {"Location": "https://www.google.com.hk/url?" + urlencode({"q": hk})}
+def wrap(search, **metadata):
+    return {"Location": "https://www.google.com.hk/url?" + urlencode(dict(q=search, **metadata))}
+
+wrapped = wrap(hk)
+localized = hk + "&hl=en-US&gl=HK"
+original = hk + "&hl=en&gl=US"
+locale_cases = (
+    (wrap(hk, hl="zh-CN", gl="HK"), hk),
+    (wrap(localized), original),
+    (wrap(localized, hl="zh-CN", gl="HK"), original),
+)
 step = gip_compat.follow_target("search", src, src, headers)
 if sys.argv[3] == "before":
-    if sys.argv[4].startswith("4d2eb9e"):
+    if sys.argv[4].startswith("22b3082"):
+        assert step == (hk, False)
+        assert gip_compat.search_redirect(src, src, wrapped)[0] == (hk, False)
+        for response, _ in locale_cases:
+            assert gip_compat.search_redirect(src, src, response) == (None, "locale")
+    elif sys.argv[4].startswith("4d2eb9e"):
         assert step == (hk, False)
         assert gip_compat.search_redirect(src, src, wrapped) == (None, "path")
     else:
@@ -492,10 +507,14 @@ else:
     assert step == (hk, False)
     assert gip_compat.search_redirect(src, src, headers) == (step, "extra")
     assert gip_compat.search_redirect(src, src, wrapped)[0] == (hk, False)
+    for response, expected in locale_cases:
+        assert gip_compat.search_redirect(src, src, response)[0] == (expected, False)
 PY
 }
 preserved=("${identity_files[@]}" compat.json anonymous-preferences.json)
-for release in bb2f986c00b926b43e4bad86736c531729d90e78 4d2eb9e9c7de50dac154ab08984cb4e39d54e352; do
+for release in bb2f986c00b926b43e4bad86736c531729d90e78 \
+               4d2eb9e9c7de50dac154ab08984cb4e39d54e352 \
+               22b30825e70368e36ca484274faa5ba3fdf089db; do
     install_cli_release "$release"
     start_waiting_job
     gip compat on
@@ -513,7 +532,7 @@ for release in bb2f986c00b926b43e4bad86736c531729d90e78 4d2eb9e9c7de50dac154ab08
     check_waiting_job
     gip uninstall
     check_clean
-    echo "Verified ${release:0:7} live upgrade, HK search metadata and wrapped URL, unchanged dual identities, preferences, deadline, next slot, history and clean uninstall."
+    echo "Verified ${release:0:7} live upgrade, HK search metadata and wrapper locales, unchanged dual identities, preferences, deadline, next slot, history and clean uninstall."
 done
 
 # The old logs command printed worker.log last, so a previous stop appeared

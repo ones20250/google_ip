@@ -24,6 +24,7 @@ Google IP 地区检查
  20  手动恢复上次任务（保留原截止时间）
  21  一键脱敏诊断（离线，可复制分享）    22  单独核验 Google 首页跳转（联网）
  23  上游兼容模式（默认开启，查看、切换、清理 Cookie）
+ 24  快速检查双栈搜索跳转（联网，空闲或轮次之间）
   0  退出菜单（后台继续运行）
 
 选项 10 和 13 会查询 ipify 和 ipwho.is。仅检查本机可用 gip identity --offline。
@@ -290,6 +291,12 @@ def menu(base: Path) -> None:
                 if choice_compat not in ("1", "2"):
                     continue
                 args = ["compat", "on" if choice_compat == "1" else "off"]
+            elif choice == "24":
+                print("使用标准 HTTP，IPv4、IPv6 各搜索一次 weather，可能跟随至香港站。不写入后台历史。")
+                country = _country("搜索国家或地区")
+                if not country:
+                    continue
+                args = ["check-search", country]
             elif choice in _COMMANDS:
                 args = _COMMANDS[choice]
             else:
@@ -300,7 +307,7 @@ def menu(base: Path) -> None:
                 result = subprocess.run([*command, "--private"], input=json.dumps(args), text=True, check=False)
             else:
                 result = subprocess.run([*command, *args], check=False)
-            if choice in ("10", "13") and result.returncode in (3, 4):
+            if choice in ("10", "13", "24") and result.returncode in (3, 4):
                 print("请参考上方核对结果，检查不会更改系统或后台任务。")
             elif result.returncode:
                 print(f"命令退出码 {result.returncode}，请查看上方提示。")

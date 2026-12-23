@@ -7,6 +7,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlencode
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
     import gip_history as history
@@ -82,9 +83,71 @@ class Diagnosis(unittest.TestCase):
         self.assertEqual(history.read_health(self.state)["dual"]["6"], row)
 
     def test_cli_rejects_extra_args(self):
-        for args in (["diagnose","--browser"],["check-google"],["check-google","--ipv4","--ipv6"]):
+        for args in (["diagnose","--browser"],["check-google"],["check-google","--ipv4","--ipv6"],
+                     ["check-search"], ["check-search","USA"], ["check-search","US","--browser"],
+                     ["check-search","/?"]):
             with self.assertRaises(SystemExit):
                 vps.main(args)
+
+
+class SearchCheck(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.state = Path(temp.name)
+        for context in (patch.object(reanchor, "STATE_DIR", self.state),
+                        patch.object(reanchor, "HAVE_CFFI", True),
+                        patch.dict("os.environ", {"GIP_COMPAT_DEFAULT": "1"}, clear=True)):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def check(self, replies):
+        calls = []
+        def request(client, url, headers, jar):
+            calls.append((client.ip_version, url, headers, jar, client.trust_env))
+            return replies[len(calls)-1]
+        with patch.object(reanchor.Transport, "_request", request), redirect_stdout(StringIO()) as out:
+            rc = reanchor.check_search("us")
+        self.assertFalse(any(jar is not None or trust for _, _, _, jar, trust in calls))
+        for secret in ("private", "https://", "zh-CN", "gl=HK"):
+            self.assertNotIn(secret, out.getvalue())
+        return rc, calls, out.getvalue()
+
+    def test_dual_uses_same_search_policy_and_keeps_all_state_untouched(self):
+        path = "/search?q=weather&hl=en&gl=US"
+        inner = "https://www.google.com.hk/search?q=weather&hl=en_US&gl=HK&ei=private"
+        target = "https://www.google.com.hk/url?" + urlencode(dict(q=inner, hl="zh-CN", gl="HK"))
+        rc, calls, out = self.check([(302, {"location":target}, ""), (200, {}, "ok")] * 2)
+        self.assertEqual(rc, 0)
+        self.assertEqual([(v, url) for v, url, *_ in calls], [
+            (v, "https://www.google.com" + suffix + path) for v in "46" for suffix in ("", ".hk")])
+        self.assertTrue(all(headers["Accept-Language"] == "en-US,en;q=0.9" for _, _, headers, *_ in calls))
+        self.assertEqual(out.count("香港站 /url 已跟随"), 2)
+        self.assertEqual(out.count("忽略中转地区，搜索沿用原设置"), 2)
+        self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_no_claim_for_direct_ok_homepage_or_challenge(self):
+        home = (302, {"location":"https://www.google.com.hk/"}, "")
+        ok = (200, {}, "ok")
+        rc, calls, out = self.check([home, ok, ok])
+        self.assertEqual((rc, len(calls)), (4, 3))
+        self.assertIn("不计搜索成功", out)
+        self.assertIn("未遇到香港站 /url", out)
+        self.assertNotIn("/url 已跟随", out)
+        for reply in ((302, {"location":"https://consent.google.com/"}, ""), (429, {}, "private")):
+            rc, calls, out = self.check([reply])
+            self.assertEqual((rc, len(calls)), (3, 1))
+            self.assertNotIn("/url 已跟随", out)
+
+    def test_opt_out_proxy_and_unverified_settings_make_no_requests(self):
+        with patch.dict("os.environ", {"HTTPS_PROXY": "private"}):
+            self.assertEqual(self.check([])[:2], (4, []))
+        setting = self.state / "compat.json"
+        for contents in ('{"version":1,"enabled":false}', "broken"):
+            setting.write_text(contents)
+            setting.chmod(0o600)
+            self.assertEqual(self.check([])[:2], (4, []))
+            self.assertEqual(setting.read_text(), contents)
 
 
 class GoogleCheck(unittest.TestCase):

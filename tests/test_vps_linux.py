@@ -75,6 +75,34 @@ class VpsLinuxTest(unittest.TestCase):
             "assert 'LD_LIBRARY_PATH' not in os.environ\n"
             "print(json.dumps([os.environ['GIP_ACTIVE'], os.environ['GIP_DUAL_ACTIVE'], sys.argv[1:]]))\n")
 
+    def test_search_check_only_uses_a_confirmed_idle_window(self):
+        import fcntl
+        from datetime import datetime, timezone
+        (self.project / "reanchor.py").write_text(
+            "import sys,os\nassert os.environ['GIP_COMPAT_DEFAULT']=='1'\n"
+            "assert sys.argv[1:]==['check-search','US']\nprint('fixture search')\n")
+        args = ("check-search", "US")
+        self.assertIn("fixture search", self.cli(*args))
+        (self.data / "halted").touch()
+        self.assertIn("保护停止", self.cli(*args, success=False))
+        (self.data / "halted").unlink()
+        plan = self.data / "schedule.txt"
+        with (self.data / "active.lock").open("r+b") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            stream.write(b"1")
+            stream.flush()
+            (self.data / "until").write_text("持续运行")
+            label = "IPv4 / IPv6 双栈轮流运行（仅轻量 HTTP）。"
+            plan.write_text(label + "IPv4 本轮执行中")
+            self.assertIn("未搜索", self.cli(*args, success=False))
+            for delay in (5, 120):
+                stamp = datetime.fromtimestamp(time.time() + delay, timezone.utc).isoformat(timespec="seconds")
+                text = label + f"下次启动 IPv6 {stamp}，本次额外等待 16 秒"
+                plan.write_text(text)
+                self.assertIn("未搜索" if delay == 5 else "fixture search", self.cli(*args, success=delay > 5))
+                self.assertEqual(plan.read_text(), text)
+        self.assertIn("待恢复", self.cli(*args, success=False))
+
     def test_dual_keeps_running_during_http_identity_and_rejects_browser_commands(self):
         import fcntl
         self.browser_fixture()

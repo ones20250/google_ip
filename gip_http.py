@@ -21,6 +21,8 @@ STOP_LABELS = {
     "https": "非 HTTPS", "host": "站点未获准", "port": "端口异常", "path": "非搜索或首页路径",
     "query_missing": "缺少搜索词", "query_changed": "搜索词不一致", "duplicate": "参数重复",
     "locale": "语言或国家不一致", "encoding": "查询编码或格式异常",
+    "outer_invalid_hl": "中转语言格式异常", "outer_invalid_gl": "中转国家格式异常",
+    "inner_invalid_hl": "内层搜索语言格式异常", "inner_invalid_gl": "内层搜索国家格式异常",
     "navigation": "跳转或账号参数", "parameter": "附加参数不合规",
     "loop": "跳转循环", "limit": "达到跟随上限", "landing": "首页核验到此结束",
     "wrapper_missing": "中转缺少目标", "wrapper_invalid": "中转目标格式异常",
@@ -30,6 +32,9 @@ STOP_LABELS = {
 }
 ADJUST_LABELS = {
     "extra": "清除附加参数", "locale": "语言或国家大小写归一",
+    "outer_hl": "忽略中转语言", "outer_gl": "忽略中转国家", "outer_both": "忽略中转语言和国家",
+    "inner_hl": "搜索沿用原语言", "inner_gl": "搜索沿用原国家",
+    "inner_both": "搜索沿用原语言和国家", "both_layers": "忽略中转地区，搜索沿用原设置",
     "format": "查询格式归一", "flags": "跳转标记归一",
 }
 
@@ -289,6 +294,10 @@ def _chain(item):
 
 def last_event(item):
     return _chain(item)[-1]
+
+
+def saw_hk_wrapper(item):
+    return any(hop.get("hk_wrapper") is True for hop in _chain(item))
 
 
 def _cross_followed(item):

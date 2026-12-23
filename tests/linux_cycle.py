@@ -9,7 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 
 def fixture_worker():
@@ -19,6 +19,21 @@ def fixture_worker():
     sys.path.insert(0, str(project))
     import cycle_engine as worker
     sys.modules["reanchor"] = worker  # identity_state imports this name when publishing.
+
+    if sys.argv[1:] == ["check-search", "US"]:
+        def search_reply(transport, url, headers, jar):
+            assert not transport.trust_env and jar is None
+            path = "/search?q=weather&hl=en&gl=US"
+            if url == "https://www.google.com" + path:
+                inner = "https://www.google.com.hk/search?q=weather&hl=en-US&gl=HK"
+                wrapper = "https://www.google.com.hk/url?" + urlencode(dict(q=inner, hl="zh-CN"))
+                return 302, {"location": wrapper}, ""
+            assert url == "https://www.google.com.hk" + path
+            return 200, {}, "ok"
+        with (patch.object(worker.Transport, "_request", search_reply),
+              patch.object(worker.cffi_requests, "get", side_effect=AssertionError("unexpected curl request")),
+              patch("socket.socket", side_effect=AssertionError("unexpected socket"))):
+            return worker.main()
 
     family = os.environ["GIP_DUAL_FAMILY"]
     assert family in ("4", "6") and sys.argv[1:] == ["run", "--expect-country", "US", "--ipv" + family]
@@ -103,6 +118,13 @@ def exercise(home, original):
         assert not (runtime / "state/compat.json").exists()
         gip("start", "--dual-stack", "--interval-minutes", "1", "--jitter-seconds", "0", "--expect-country", "US")
         first, supervisor, t4 = await_slot("4", "6", 20)
+        def snapshot():
+            return {p: p.read_bytes() for p in [runtime / "schedule.txt", runtime / "until",
+                    *(runtime / "state").iterdir()] if p.is_file()}
+        before = snapshot()
+        checked = gip("check-search", "US")
+        assert checked.count("香港站 /url 已跟随") == 2 and snapshot() == before
+        print("Verified installed check-search between dual slots, unchanged schedule, history and runtime state.")
         assert "后台 运行中" in gip("diagnose")
         assert "已有后台任务" in gip("check-google", "--ipv6", reject=True)
         assert "已有后台任务" in gip("start", "--dual-stack", reject=True)

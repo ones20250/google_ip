@@ -45,6 +45,12 @@ def generation(state):
     return _preference(state)[1]
 
 
+def search_check_enabled(state):
+    """Read the managed preference without creating a session or touching cookies."""
+    mode, _ = _preference(state)
+    return mode == "on" or (mode == "default" and os.environ.get("GIP_COMPAT_DEFAULT") == "1")
+
+
 @contextmanager
 def _exclusive(state):
     # Serialize a disable/clear with the worker's final write, never with HTTP I/O.
@@ -161,7 +167,7 @@ _SENSITIVE = frozenset({
 })
 
 
-def _search_fields(before, query, *, wrapper=False):
+def _search_fields(before, query, *, layer="direct"):
     """Decode exactly one layer. Reject ambiguous targets before interpreting q."""
     if len(query) > 4096 or query.count("&") >= 32:
         return None, "length"
@@ -179,18 +185,29 @@ def _search_fields(before, query, *, wrapper=False):
     if len({k.lower() for k, _ in pairs}) != len(pairs):
         return None, "duplicate"
     after = dict(pairs)
+    wrapper = layer == "outer"
     if not after.get("q"):
         return None, "wrapper_missing" if wrapper else "query_missing"
     if not wrapper and after["q"] != before.get("q"):
         return None, "query_changed"
     clean = {"q": after["q"] if wrapper else before["q"]}
+    changed = set()
     for key, value in pairs:
         if key == "q":
             continue
         if key in ("hl", "gl"):
             original = before.get(key)
-            if not original or not value.isascii() or value.lower() != original.lower():
-                return None, "locale"
+            if not original or value.lower() != original.lower() or not value.isascii():
+                if layer == "direct":
+                    return None, "locale"
+                # A wrapper can localize the intermediary and the embedded
+                # search independently. Neither is authority for our region.
+                pattern = r"[A-Za-z]{2}" if key == "gl" else r"[A-Za-z]{2,3}(?:[-_][a-zA-Z0-9]{2,8}){0,3}"
+                if value and not re.fullmatch(pattern, value):
+                    return None, layer + "_invalid_" + key
+                changed.add(key)
+            if wrapper or not original:
+                continue
             clean[key] = original
             if original != value:
                 change = change or "locale"
@@ -209,12 +226,14 @@ def _search_fields(before, query, *, wrapper=False):
                 or not re.fullmatch(r"[A-Za-z0-9_.=,~-]{0,512}", value)):
             return None, "parameter"
         change = "flags" if key == "gws_rd" and change != "extra" else "extra"
+    if changed:
+        change = layer + "_" + ("both" if len(changed) == 2 else changed.pop())
     return clean, change
 
 
 def _wrapped_search(before, query):
     """Unwrap only HK /url?q=<absolute HTTPS HK /search>. Never request the wrapper."""
-    outer, reason = _search_fields(before, query, wrapper=True)
+    outer, reason = _search_fields(before, query, layer="outer")
     if outer is None:
         return None, reason
     value = outer["q"]
@@ -239,7 +258,7 @@ def _wrapped_search(before, query):
         return None, "wrapper_nested"
     if inner.path != "/search":
         return None, "wrapper_path"
-    return inner, None
+    return inner, reason if reason and reason.startswith("outer_") else None
 
 
 def search_redirect(initial, current, headers):
@@ -268,17 +287,21 @@ def search_redirect(initial, current, headers):
     before = _params(src.query)
     if not before or not before.get("q"):
         return None, "encoding"
-    if gip_http.is_hk_wrapper(dst):
-        dst, reason = _wrapped_search(before, dst.query)
+    wrapped = gip_http.is_hk_wrapper(dst)
+    outer_adjustment = None
+    if wrapped:
+        dst, outer_adjustment = _wrapped_search(before, dst.query)
         if dst is None:
-            return None, reason
+            return None, outer_adjustment
     elif dst.path != "/search":
         return None, "path"
-    # Direct and wrapped searches must pass the same keyword and region
-    # checks. Rebuild from local values, never forward the decoded URL.
-    fields, code = _search_fields(before, dst.query)
+    # The keyword always has to match. Never forward a supplied locale,
+    # and never add a field absent from the inner search.
+    fields, code = _search_fields(before, dst.query, layer="inner" if wrapped else "direct")
     if fields is None:
         return None, code
+    if outer_adjustment:
+        code = "both_layers" if code and code.startswith("inner_") else outer_adjustment
     return ("https://" + dst.hostname + "/search?" + urlencode(fields), False), code
 
 

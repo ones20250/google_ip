@@ -66,6 +66,7 @@ gip report                              查看地区变化与双栈 24 / 72 小�
 gip diagnose                            一键脱敏诊断，仅输出本地汇总（离线）
 gip compat [on|off]                     上游兼容默认开启，关闭时清理兼容 Cookie 并记住设置
 gip check-google --ipv4 或 --ipv6        单独核验 Google 首页和香港站落地（联网，后台停止时）
+gip check-search US                     独立双栈搜索跳转检查（联网，空闲或轮次之间）
 gip keywords [US]                       查看最近或指定国家的词库状态（离线）
 gip quality                             分线路查看请求完成率和地区核对结果（离线）
 gip probe --expect-country US           按出口定位，与固定期望美国对照
@@ -1031,6 +1032,21 @@ def restore(active, control):
         raise SystemExit("开机恢复失败，请查看 gip status。") from None
 
 
+def _check_search_window(active, idle):
+    """The manager lock serializes manual checks, but the supervisor keeps its own clock."""
+    if HALTED.exists() or (not idle and STOP.exists()) or (idle and pending_job(active)):
+        raise SystemExit("后台正在停止、已保护停止或待恢复，未搜索。请查看 gip status。")
+    if not idle:
+        try:
+            since = os.fstat(active).st_mtime_ns
+            label, _, text = _read_schedule(PLAN, since_ns=since).partition("。")
+            slot = resume.update_slot(text, _read_schedule(UNTIL), DUAL_DESCRIPTION in label, 3600)
+        except (OSError, ValueError, OverflowError):
+            raise SystemExit("无法确认后台空闲时间，未搜索。请查看 gip status。") from None
+        if not slot or slot[1] is None or slot[1] - time.time() < 45:
+            raise SystemExit("后台没有足够的空闲时间，未搜索。请在一轮结束后核验，无需停止后台。")
+
+
 def dispatch(action, args, control, original=False):
     if action not in ("uninstall", "stop", "status") and os.path.lexists(HOME / ".uninstalling"):
         raise SystemExit("上次卸载未完成，请继续执行 gip uninstall。")
@@ -1161,7 +1177,7 @@ def dispatch(action, args, control, original=False):
             if os.path.lexists(HOME / ".uninstalling"):
                 print("上次卸载未完成，请继续执行 gip uninstall。")
             return
-        if not idle and (action != "identity" or browser):
+        if not idle and action != "check-search" and (action != "identity" or browser):
             raise SystemExit("已有后台任务，请先运行 gip stop 或在菜单选 7 停止。")
         if (idle and not original and action in ("probe", "run") and "--dry-run" not in args
                 and pending_job(active)):
@@ -1193,6 +1209,13 @@ def dispatch(action, args, control, original=False):
         if action == "start":
             return launch(args, active, control, original)
         with child_guard():
+            if action == "check-search":
+                _check_search_window(active, idle)
+                try:
+                    rc = subprocess.call(command([action, *args]), pass_fds=(active,), timeout=35)
+                except subprocess.TimeoutExpired:
+                    raise SystemExit("独立检查已超时，后台计划不变。") from None
+                raise SystemExit(rc)
             if action == "identity":
                 dual = False
                 if not idle:
@@ -1249,6 +1272,9 @@ def main(argv):
     elif action == "check-google":
         if args not in (["--ipv4"], ["--ipv6"]):
             raise SystemExit("用法：gip check-google --ipv4 或 gip check-google --ipv6")
+    elif action == "check-search":
+        if len(args) != 1 or not (len(args[0]) == 2 and args[0].isascii() and args[0].isalpha()):
+            raise SystemExit("用法：gip check-search US")
     elif action == "keywords":
         if len(args) > 1 or (args and not (len(args[0]) == 2 and args[0].isascii() and args[0].isalpha())):
             raise SystemExit("用法：gip keywords [US]")

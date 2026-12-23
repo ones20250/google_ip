@@ -1,5 +1,5 @@
 """Exercise the installed HTTP worker with local IPv4 and IPv6 responses only."""
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import StringIO
@@ -128,7 +128,8 @@ def exercise(server, state, family):
                     if host in ("www.google.com.hk", "google.com.hk"):
                         received = urlsplit(server.received_target)
                         assert received.path == "/search"
-                        assert parse_qsl(received.query, keep_blank_values=True) == [("q", "secret-keyword")]
+                        clean = [("q", "secret-keyword"), *parse_qsl(expected.query)]
+                        assert sorted(parse_qsl(received.query, keep_blank_values=True)) == sorted(clean)
                 else:
                     assert "impersonate" not in kwargs and wire["User-Agent"] == worker.HTTP_USER_AGENT
                 expect_cookie = reuse and host == "www.google.com" and parts.path == "/search"
@@ -313,6 +314,17 @@ def exercise(server, state, family):
         tagged = (*decorated[:3], decorated[3] + "&sa=U&usg=secret-outer")
         row = run(["search"], [tagged, (*hk, 200, "ok")], profile=first, reuse=True)
         wrapper_counts(row, followed=True, completed=True)
+        # The wrapper cannot supply a missing language/country. If the inner
+        # search supplies them, the destination must receive our original values.
+        for echoed, expected, reason in (("", "", "outer_both"),
+                                        ("&hl=en-US&gl=HK", "?hl=en&gl=US", "both_layers")):
+            item = wrapped(inner + echoed + "&ei=secret-inner")
+            tagged = (*item[:3], item[3] + "&hl=zh-CN&gl=HK&usg=secret-outer")
+            dest = (hk[0], hk[1] + expected, 200, "ok")
+            row = run(["search"], [tagged, dest], profile=first, reuse=True)
+            event = wrapper_counts(row, followed=True, completed=True)
+            assert event["adjustment"] == reason
+            assert (row["jump"], row["yt_premium"], row["yt_music"]) == ("", "US", "")
         # A completed direct action keeps this mixed round observable while
         # the other action rejects a different host or a replacement term.
         for destination, reason in ((inner.replace("www.google.com.hk", "secret-host.invalid"), "wrapper_host"),
@@ -368,10 +380,11 @@ def exercise(server, state, family):
         history.report(state)
         with redirect_stdout(StringIO()) as diagnostic:
             gip_diagnostics.diagnose(state, idle=False, halted=False, stopping=False)
-        assert gip_http.ADJUST_LABELS["extra"] in diagnostic.getvalue()
+        for reason in ("extra", "outer_both", "both_layers"):
+            assert gip_http.ADJUST_LABELS[reason] in diagnostic.getvalue()
         assert "香港站 /url" in diagnostic.getvalue()
-        assert "命中 7 次  实际跟随 4 次" in diagnostic.getvalue()
-        assert "最终 2xx 占命中 2/7" in diagnostic.getvalue()
+        assert "命中 9 次  实际跟随 6 次" in diagnostic.getvalue()
+        assert "最终 2xx 占命中 4/9" in diagnostic.getvalue()
         for reason in ("navigation", "wrapper_host", "query_changed", "duplicate", "limit", "loop", "standard"):
             assert gip_http.STOP_LABELS[reason] in diagnostic.getvalue(), reason
     stored = b"\n".join(p.read_bytes() for p in state.iterdir() if p.is_file())
@@ -406,7 +419,8 @@ def exercise(server, state, family):
     print(f"Verified IPv{family} isolated home page check, no cookie, query or redirect replay.")
 
 
-def loopback(family, state):
+@contextmanager
+def listening(family):
     class LocalServer(HTTPServer):
         address_family = socket.AF_INET if family == "4" else socket.AF_INET6
 
@@ -415,10 +429,60 @@ def loopback(family, state):
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            exercise(server, state, family)
+            yield server
         finally:
             server.shutdown()
             thread.join()
+
+
+def quick_search(state):
+    """Check both families in one invocation without using the managed job's state."""
+    real_get = worker.cffi_requests.get
+    query = "/search?q=weather&hl=en&gl=US"
+    original = "https://www.google.com" + query
+    target = "https://www.google.com.hk" + query
+    inner = "https://www.google.com.hk/search?q=weather&hl=en-US&gl=HK&ei=secret-inner"
+    redirect = wrapped(inner)[3] + "&hl=zh-CN&gl=HK&usg=secret-outer"
+    with (listening("4") as v4, listening("6") as v6, patch.object(worker, "STATE_DIR", state),
+          patch.dict(os.environ, {"GIP_COMPAT_DEFAULT": "1"}, clear=True)):
+        routes = [(v4, "127.0.0.1", worker.CurlIpResolve.V4), (v6, "[::1]", worker.CurlIpResolve.V6)]
+        for fail_at in (None, 0, 1):
+            seen = []
+
+            def local_get(url, **kwargs):
+                index = len(seen)
+                seen.append(False)
+                server, host, family = routes[index // 2]
+                opts = kwargs["curl_options"]
+                assert opts[worker.CurlOpt.IPRESOLVE] == family
+                assert not kwargs["allow_redirects"] and "impersonate" not in kwargs
+                assert url == (target if index % 2 else original)
+                opts[worker.CurlOpt.PROXY] = b""
+                server.reply = (200, "ok") if index % 2 else (302, redirect)
+                if index == fail_at:
+                    server.reply = (429, "secret-refusal")
+                server.received = server.received_target = None
+                parts = urlsplit(url)
+                result = real_get(f"http://{host}:{server.server_port}{parts.path}?{parts.query}", **kwargs)
+                assert server.received_target == query
+                assert server.received.get_all("User-Agent") == [worker.HTTP_USER_AGENT]
+                assert server.received.get_all("Accept-Language") == ["en-US,en;q=0.9"]
+                assert "Cookie" not in server.received and "Referer" not in server.received
+                seen[index] = True
+                return result
+
+            with patch.object(worker.cffi_requests, "get", local_get), redirect_stdout(StringIO()) as out:
+                result = worker.check_search("US")
+            assert seen == [True] * (4 if fail_at is None else fail_at + 1), seen
+            assert result == (0 if fail_at is None else 3), out.getvalue()
+            assert "secret-" not in out.getvalue() and "https://" not in out.getvalue()
+            assert not list(state.iterdir())
+    print("Verified dual-stack check-search, local language and country, no persisted data and early 429 stop.")
+
+
+def loopback(family, state):
+    with listening(family) as server:
+        exercise(server, state, family)
     print(f"Verified local IPv{family} regional redirect, one ceid check, reuse, 429 and consent stop.")
     print(f"Verified IPv{family} six HK redirects plus two news redirects, 0/8 followed by probes and 429 stop.")
     print(f"Verified IPv{family} six profiles, isolated cookies, HK search follow-up, PARTIAL probes and 429 stop.")
@@ -429,6 +493,9 @@ def loopback(family, state):
 if __name__ == "__main__":
     assert Path("/.dockerenv").exists() and os.geteuid() != 0 and worker.HAVE_CFFI
     with TemporaryDirectory() as temp:
+        check_state = Path(temp) / "check"
+        check_state.mkdir(mode=0o700)
+        quick_search(check_state)
         for version in ("4", "6"):
             state = Path(temp) / version
             state.mkdir(mode=0o700)

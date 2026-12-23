@@ -252,7 +252,10 @@ class SessionTests(unittest.TestCase):
             (good + "&%71=duplicate", "duplicate"),
             (good + "&next=private", "navigation"),
             (good + "&authuser=private", "navigation"),
-            (good + "&gl=CA", "locale"),
+            (good + "&gl=H%26K", "outer_invalid_gl"),
+            (good + "&hl=zh-CN%0Atest", "outer_invalid_hl"),
+            (good + "&hl=zh&HL=en", "duplicate"),
+            (good + "&gl=HK&gl=US", "duplicate"),
             (good + "#private", "fragment"),
             (good.replace(HK, "https://www.google.com", 1), "path"),
             (wrap("http://www.google.com.hk/search?q=sample+word"), "wrapper_https"),
@@ -269,7 +272,10 @@ class SessionTests(unittest.TestCase):
             (wrap(good), "wrapper_nested"), (wrap(HK + "/search?hl=en"), "query_missing"),
             (wrap(HK + "/search?q=private"), "query_changed"),
             (wrap(short + "&q=sample+word"), "duplicate"),
-            (wrap(short + "&hl=zh"), "locale"), (wrap(short + "&gl=HK"), "locale"),
+            (wrap(short + "&hl=zh%26next%3Dx"), "inner_invalid_hl"),
+            (wrap(short + "&gl=US%2F"), "inner_invalid_gl"),
+            (wrap(short + "&gl=HK&%67l=US"), "duplicate"),
+            (wrap(short + "&hl=zh&gl=HK&authuser=1") + "&gl=HK", "navigation"),
             (wrap(short + "&continue=private"), "navigation"),
             (wrap(short + "&next=%FF"), "encoding"),
         ]
@@ -285,6 +291,64 @@ class SessionTests(unittest.TestCase):
                     self.assertNotIn(part, rendered)
         for kind in ("news", "maps", "eco", "netprobe"):
             self.assertIsNone(compat.follow_target(kind, SEARCH, SEARCH, {"Location": good}))
+
+    def test_wrapper_locale_matrix_only_sends_original_values_present_in_inner_link(self):
+        # The same 22b3082 refusal covered all four fields. Vary them
+        # independently, including a wrapper with no locale of its own.
+        languages = (None, "", "en", "EN", "en-US", "en_US", "zh", "zh-CN", "zh-Hant-HK")
+        countries = (None, "", "US", "us", "HK", "CA")
+        locales = [{k: v for k, v in (("hl", h), ("gl", g)) if v is not None}
+                   for h in languages for g in countries]
+        local = {"hl": "en", "gl": "US"}
+        base = HK + "/search?q=sample+word"
+        for outer in locales:
+            for inner in locales:
+                target = wrap(base + "&" + urlencode(inner) + ("&" if inner else "") + "source=private")
+                target += "&" + urlencode(outer) + ("&" if outer else "") + "usg=private"
+                expected = base + "".join(f"&{key}={local[key]}" for key in inner)
+                step, label = compat.search_redirect(SEARCH, SEARCH, {"Location": target})
+                self.assertEqual(step, (expected, False), (outer, inner))
+                self.assertIn(label, worker.gip_http.ADJUST_LABELS)
+        self.client.get.assert_not_called()
+
+    def test_wrapper_locale_changes_are_reported_without_weakening_other_checks(self):
+        base = HK + "/search?q=sample+word"
+        for outer, inner, code in (
+                ("&hl=zh-CN", "", "outer_hl"), ("&gl=HK", "", "outer_gl"),
+                ("&hl=zh&gl=HK", "", "outer_both"), ("", "&hl=en-US", "inner_hl"),
+                ("", "&gl=HK", "inner_gl"), ("", "&hl=zh&gl=HK", "inner_both"),
+                ("&hl=zh", "&hl=en-US&gl=HK", "both_layers")):
+            step, actual = compat.search_redirect(SEARCH, SEARCH, {"location": wrap(base + inner) + outer})
+            self.assertIsNotNone(step)
+            self.assertEqual(actual, code)
+        # Never invent local fields, even when the reply asserts a locale.
+        src = SEARCH.split("&hl=")[0]
+        step, _ = compat.search_redirect(src, src, {"location": wrap(base + "&hl=zh&gl=HK")})
+        self.assertEqual(step, (base, False))
+        for bad in (base.replace("sample+word", "different"), base.replace(".hk", ".hk.other.invalid"),
+                    base + "&next=secret", base + "&q=extra", wrap(base)):
+            step, _ = compat.search_redirect(SEARCH, SEARCH, {"location": wrap(bad + "&hl=zh") + "&gl=HK"})
+            self.assertIsNone(step)
+        self.client.get.assert_not_called()
+
+    def test_wrapper_locale_differences_cannot_make_a_redirect_loop_look_successful(self):
+        same = HK + "/search?q=sample+word&hl=en&gl=US"
+        self.client.get.side_effect = [
+            reply(302, wrap(same.replace("gl=US", "gl=HK")) + "&hl=zh"),
+            reply(302, wrap(same.replace("hl=en", "hl=zh")) + "&gl=HK"),
+        ]
+        t = worker.Transport(ip_version="4")
+        t.session = self.session()
+        event, fields = worker._action_response(t, "search", SEARCH, {})
+        worker._follow_action(t, "search", SEARCH, {}, event, fields)
+        self.assertEqual([c.args[0] for c in self.client.get.call_args_list], [SEARCH, same])
+        self.assertEqual(event["followup"]["stop_reason"], "loop")
+        summary = dict(attempted=0, succeeded=0, final_succeeded=0, kinds={}, outcomes={}, events=[])
+        worker.gip_http.count_action(summary, event)
+        result = summary["outcomes"]["search"]
+        self.assertEqual((result["wrapper_seen"], result["wrapper_followed"], result["wrapper_ok"]), (1, 1, 0))
+        self.assertEqual(worker.gip_http.adjusted_counts(result), {"both_layers": 1})
+        self.assertNotIn("sample", worker.gip_http.describe_action(event))
 
     def test_hk_wrapped_search_cannot_expand_budget_or_override_a_protected_stop(self):
         short = HK + "/search?q=sample+word"

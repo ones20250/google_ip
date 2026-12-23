@@ -145,6 +145,10 @@ class MenuTest(unittest.TestCase):
         self.assertEqual(self.interact("22", "1", "22", "2", "0"),
                          [command("check-google", "--ipv4"), command("check-google", "--ipv6")])
 
+    def test_dual_search_check_is_explicit_and_takes_no_private_arguments(self):
+        self.assertEqual(self.interact("24", "0", "24", "us", "0"), [command("check-search", "US")])
+        self.assertIn("各搜索一次 weather", self.output)
+
     def test_browser_identity_needs_explicit_choice_and_installed_browser(self):
         self.assertEqual(self.interact("13", "10", "0"), [command("identity")])
         self.assertIn("请先选菜单 8", self.output)

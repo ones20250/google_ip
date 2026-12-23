@@ -980,7 +980,7 @@ def _search_step(initial, current, received, event):
     return step, reason
 
 
-def _follow_action(t, kind, url, headers, event, received):
+def _follow_action(t, kind, url, headers, event, received, *, cookies=True):
     """Never hand a remote Location to curl or carry the first host's headers across."""
     visited = {url}
     current = url
@@ -1010,7 +1010,7 @@ def _follow_action(t, kind, url, headers, event, received):
         if previous != _origin(target):
             event["cross_followed"] = True
         t.previous_origin = None if landing else previous
-        follow, received = _action_response(t, kind, target, headers, cookies=not landing)
+        follow, received = _action_response(t, kind, target, headers, cookies=cookies and not landing)
         event["followup"] = follow
         current, event = target, follow
         if landing:
@@ -1019,6 +1019,53 @@ def _follow_action(t, kind, url, headers, event, received):
                 follow["stop_reason"] = "landing"
             break
     return current
+
+
+def check_search(country):
+    """One independent, bounded check per family, without a managed session or history."""
+    from vps_resume import proxy_settings
+
+    if not re.fullmatch("[a-zA-Z]{2}", country):
+        print("请指定两位国家代码。")
+        return 4
+    if not HAVE_CFFI or proxy_settings():
+        print("无法确保直连指定协议族。请检查代理环境变量和 curl_cffi 安装。")
+        return 4
+    if not gip_compat.search_check_enabled(STATE_DIR):
+        print("兼容模式已关闭或设置不可用，未发起搜索。可用 gip compat 查看。")
+        return 4
+    code = "GB" if country.upper() == "UK" else country.upper()
+    # A country may have both "en" and "en-US" presets. Prefer an existing
+    # short tag and keep Accept-Language regional, independent of file order.
+    region = min((item for item in load_regions().values() if geo_code(item) == code),
+                 key=lambda item: (len(item["hl"]), item["hl"]), default=None)
+    if region is None:
+        region = {"hl": COUNTRY_LANGUAGE.get(code, "en"), "gl": code, "language_source": "fallback"}
+    params = urllib.parse.urlencode({"hl": region["hl"], "gl": code})
+    url = build_action("search", region, "weather", params)
+    headers = {"Accept-Language": accept_language(region)}
+    print("独立双栈检查，标准 HTTP，每条线路搜索一次 weather，可能跟随至香港站。"
+          "不读取后台身份、Cookie 或坐标，不计入后台统计。", flush=True)
+    complete = True
+    for family in ("4", "6"):
+        client = Transport(ip_version=family, trust_env=False, timeout=5, body_limit=PAGE_BYTES)
+        event, received = _action_response(client, "search", url, headers, cookies=False)
+        _follow_action(client, "search", url, headers, event, received, cookies=False)
+        print(f"IPv{family}", gip_http.describe_action(event), flush=True)
+        last = gip_http.last_event(event)
+        if last["result"] == "blocked":
+            print("遇到访问限制或同意页，本次核验停止。")
+            return 3
+        ok = last["result"] == "ok" and not last.get("landing_only")
+        complete = complete and ok
+        if not ok:
+            print("  未确认搜索成功。")
+        elif gip_http.saw_hk_wrapper(event):
+            print("  香港站 /url 已跟随，搜索最终 2xx。")
+        else:
+            print("  搜索最终 2xx，本次未遇到香港站 /url。")
+    print("本次只核对 HTTP 响应。后台实绩和地区读数请看 gip diagnose。")
+    return 0 if complete else 4
 
 
 def run_session(region, args, log, ip):
@@ -1156,6 +1203,8 @@ def main():
     add_ip_version(fp)
     google = sub.add_parser("check-google", allow_abbrev=False, help="独立核验 Google 首页跳转")
     add_ip_version(google)
+    search = sub.add_parser("check-search", allow_abbrev=False, help="独立核验双栈搜索跳转")
+    search.add_argument("country", help="内容地区的两位代码")
     for name in ("probe", "run"):
         p = sub.add_parser(name, allow_abbrev=False)
         p.add_argument("--auto-location", action="store_true", help="按出口 IP 估算经纬度（默认）")
@@ -1182,6 +1231,8 @@ def main():
 
     if args.cmd == "check-google":
         sys.exit(check_google(args.ip_version))
+    if args.cmd == "check-search":
+        sys.exit(check_search(args.country))
     if args.cmd == "exits":
         show_exits(args.bind)
         return
