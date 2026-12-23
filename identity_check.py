@@ -16,6 +16,7 @@ from threading import Thread
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import reanchor
+import reanchor_upstream
 import identity_state
 import ip_location
 
@@ -263,7 +264,6 @@ def _worker_identity(task, checks):
 
     # Match digests to local constants only. A changed or unknown header
     # must never be copied from traffic or guessed from the configured UA.
-    import reanchor_upstream
     profiles = {key: (preset, ua) for _, key, preset, ua, _ in reanchor_upstream.PERSONAS}
     profiles["standard"] = ("standard", reanchor.HTTP_USER_AGENT)
     expected_preset, expected_ua = profiles.get(name, (None, None))
