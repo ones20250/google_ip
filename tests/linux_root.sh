@@ -148,10 +148,7 @@ for ip in 127.0.0.1 ::1; do
     echo "$ip api.ipify.org api6.ipify.org api64.ipify.org ipwho.is" >> /etc/hosts
 done
 runtime=$src/.google-ip-vps
-start_waiting_job() {
-service_uid=$(id -u "$account")
-seed_history
-gip autostart | grep -F '开机自启已开启'
+run_offline_ipv4() {
 worker cat "$src/reanchor.py" > /root/old-worker
 worker bash -c 'cat > "$1"' _ "$src/reanchor.py" <<'PY'
 import os
@@ -168,6 +165,12 @@ for _ in {1..60}; do
 done
 worker grep -F '下次启动 IPv6' "$runtime/schedule.txt"
 worker bash -c 'cat > "$1"' _ "$src/reanchor.py" < /root/old-worker
+}
+start_waiting_job() {
+service_uid=$(id -u "$account")
+seed_history
+gip autostart | grep -F '开机自启已开启'
+run_offline_ipv4
 test "$(worker cat "$state/offline-calls")" = 4
 test "$(worker stat -c %a "$runtime/resume.json")" = 600
 files=(resume.json until schedule.txt state/probe_history.jsonl.1 state/probe_history.jsonl)
@@ -373,6 +376,90 @@ for release in 28df371ca727e86640a51db2632dc98267f6ce74 4526e04aaeee14ed0f70bbd3
     check_waiting_job_and_remove compat
     echo "Verified ${release:0:7} live upgrade, notice, defaults, menu 23, persistent opt-out, unchanged plan and clean uninstall."
 done
+
+# Publish both summaries using the installed release's schema. The synthetic
+# turns fall inside the active session, with IPv4 last and IPv6 scheduled next.
+install_cli_release 8c712730611917b72d88327b5cbb6c0aece04db6
+start_waiting_job
+worker python3 -I -B - "$src" "$state" <<'PY'
+from datetime import datetime, timezone
+import json, os, sys, time
+from pathlib import Path
+state = Path(sys.argv[2])
+os.environ.update(REANCHOR_HOME=str(state), REANCHOR_MANAGED="1")
+sys.path.insert(0, sys.argv[1])
+import gip_history, identity_state, reanchor
+start = json.loads((state / "log-session.json").read_bytes())["start"]
+previous = datetime.strptime(start, "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
+point = dict(lat=34.0522, lon=-118.2437, gl="US")
+region = reanchor.region_from_point(point, reanchor.load_regions())
+region["expected_country"] = "US"
+for family, profile in (("6", "iphone-safari"), ("4", "win-chrome")):
+    time.sleep(1)  # The old release stores whole seconds.
+    os.environ["GIP_DUAL_FAMILY"] = family
+    gip_history.health(state, "开始", family=family)
+    identity_state.publish(state, region, family * 16, family, profile=profile)
+    gip_history.health(state, "部分完成", family=family, verdict="PARTIAL", evidence=True)
+    row = identity_state.read(state, family)
+    assert row["profile"] == profile and "ua" not in row and "tls" not in row
+    observed = datetime.fromisoformat(row["observed"])
+    assert previous < observed <= datetime.now(timezone.utc)
+    previous = observed
+PY
+identity_files=(active-identity.json active-identity-4.json active-identity-6.json)
+for file in "${identity_files[@]}"; do
+    worker cat "$state/$file" > "/root/legacy-$file"
+done
+update_to_candidate
+check_waiting_job
+for file in "${identity_files[@]}"; do
+    test "$(worker stat -c %a "$state/$file")" = 600
+    worker cmp "$state/$file" - < "/root/legacy-$file"
+done
+offline_identity() {
+    local rc=0
+    gip identity --offline "$@" > /root/identity-check || rc=$?
+    [[ "$rc" == 4 ]]
+    if grep -Eq 'Mozilla/5\.0|chrome142|safari184_ios|4444444444444444|6666666666666666' /root/identity-check; then
+        echo 'Legacy summary inferred a UA or TLS preset, or exposed an exit identifier'
+        exit 1
+    fi
+}
+offline_identity
+for label in 'IPv4 后台' 'IPv6 后台' win-chrome iphone-safari; do grep -F "$label" /root/identity-check; done
+offline_identity --ipv4
+grep -F 'IPv4 后台' /root/identity-check
+grep -F 'win-chrome' /root/identity-check
+if grep -Eq 'IPv6 后台|iphone-safari' /root/identity-check; then exit 1; fi
+offline_identity --ipv6
+grep -F 'IPv6 后台' /root/identity-check
+grep -F 'iphone-safari' /root/identity-check
+if grep -Eq 'IPv4 后台|win-chrome' /root/identity-check; then exit 1; fi
+check_waiting_job
+check_identity_clear() {
+    local file
+    for file in "${identity_files[@]}"; do
+        worker test ! -e "$state/$file"
+        worker test ! -L "$state/$file"
+    done
+}
+gip stop
+check_identity_clear
+restore_legacy_identity() {
+    local file
+    for file in "${identity_files[@]}"; do
+        worker bash -c 'umask 077; cat > "$1"' _ "$state/$file" < "/root/legacy-$file"
+    done
+}
+# Simulate stale files at a new start. The offline worker publishes no identity.
+restore_legacy_identity
+run_offline_ipv4
+test "$(worker cat "$state/offline-calls")" = $'4\n4'
+check_identity_clear
+restore_legacy_identity
+gip uninstall
+check_clean
+echo "Verified 8c71273 live dual identity handoff, offline family selection, stop, fresh start and uninstall."
 
 # The old logs command printed worker.log last, so a previous stop appeared
 # after the actions of a running job. Upgrade between IPv4 and IPv6 slots.

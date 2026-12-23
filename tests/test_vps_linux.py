@@ -33,7 +33,7 @@ class VpsLinuxTest(unittest.TestCase):
         self.project = self.home / "project"
         self.project.mkdir()
         for filename in ("vps.sh", "vps.py", "vps_children.py", "vps_source.py", "vps_menu.py",
-                         "vps_launcher.py", "vps_libs.py", "identity_state.py", "gip_history.py", "gip_http.py",
+                         "vps_launcher.py", "vps_libs.py", "identity_state.py", "identity_wire.py", "gip_history.py", "gip_http.py",
                          "gip_windows.py", "gip_logs.py", "gip_diagnostics.py", "gip_compat.py", "gip_cookies.py", "vps_memory.py",
                          "vps_resume.py"):
             shutil.copyfile(ROOT / filename, self.project / filename)
@@ -73,7 +73,7 @@ class VpsLinuxTest(unittest.TestCase):
         (self.project / "identity_check.py").write_text(
             "import json, os, sys\n"
             "assert 'LD_LIBRARY_PATH' not in os.environ\n"
-            "print(json.dumps([os.environ['GIP_ACTIVE'], sys.argv[1:]]))\n")
+            "print(json.dumps([os.environ['GIP_ACTIVE'], os.environ['GIP_DUAL_ACTIVE'], sys.argv[1:]]))\n")
 
     def test_dual_keeps_running_during_http_identity_and_rejects_browser_commands(self):
         import fcntl
@@ -91,11 +91,13 @@ class VpsLinuxTest(unittest.TestCase):
                 if time.monotonic() >= deadline:
                     self.fail(self.cli("logs"))
                 time.sleep(0.05)
-            self.assertEqual(json.loads(self.cli("identity")), ["1", []])
+            self.assertEqual(json.loads(self.cli("identity")), ["1", "1", []])
             for args in (("install", "--browser"), ("browser-uninstall",), ("identity", "--browser")):
                 with self.subTest(args=args):
                     self.assertIn("已有后台任务", self.cli(*args, success=False))
-            self.assertEqual(json.loads(self.cli("identity", "--ipv6")), ["1", ["--ipv6"]])
+            self.assertEqual(json.loads(self.cli("identity", "--ipv6")), ["1", "1", ["--ipv6"]])
+            for args in (("--offline", "--ipv4"), ("--ipv6", "--offline")):
+                self.assertEqual(json.loads(self.cli("identity", *args)), ["1", "1", list(args)])
             self.assertIn("后台运行中", self.cli("status"))
             self.assertEqual(json.loads(calls.read_text())[1], ["run", "--ipv4"])
             with calls.open() as stream, self.assertRaises(BlockingIOError):
@@ -104,6 +106,7 @@ class VpsLinuxTest(unittest.TestCase):
             self.assertTrue((self.data / "native/unexpected").is_file())
         finally:
             self.cli("stop")
+        self.assertEqual(json.loads(self.cli("identity", "--offline")), ["0", "0", ["--offline"]])
 
     def test_browser_uninstall_without_pip_keeps_http_and_history(self):
         self.browser_fixture()
@@ -120,7 +123,7 @@ class VpsLinuxTest(unittest.TestCase):
         self.assertTrue((self.data / ".ready").is_file())
         self.assertEqual(self.cli("history").strip(), "state")
         self.assertEqual(self.cli("upstream", "history").strip(), "upstream")
-        self.assertEqual(json.loads(self.cli("identity", "--offline")), ["0", ["--offline"]])
+        self.assertEqual(json.loads(self.cli("identity", "--offline")), ["0", "0", ["--offline"]])
         self.assertIn("gip install --browser", self.cli("identity", "--browser", success=False))
         self.assertFalse((self.data / "browsers").exists())
 
@@ -145,9 +148,11 @@ class VpsLinuxTest(unittest.TestCase):
 
     def test_browser_arguments_require_explicit_unambiguous_commands(self):
         self.browser_fixture()
-        for args in (("--browser", "--offline"), ("--ipv4", "--browser"), ("--browser", "--ipv6")):
-            self.assertEqual(json.loads(self.cli("identity", *args)), ["0", list(args)])
-        for args in (("identity", "--browser", "--browser"), ("identity", "--browser", "--offline", "--ipv4"),
+        for args in (("--browser", "--offline"), ("--ipv4", "--browser"), ("--browser", "--ipv6"),
+                     ("--browser", "--offline", "--ipv4"), ("--ipv6", "--offline", "--browser")):
+            self.assertEqual(json.loads(self.cli("identity", *args)), ["0", "0", list(args)])
+        for args in (("identity", "--browser", "--browser"), ("identity", "--offline", "--ipv4", "--ipv6"),
+                     ("identity", "--offline", "--offline"), ("identity", "--offline", "--ipv4", "--ipv4"),
                      ("install", "--light", "--browser"), ("browser-uninstall", "--force"),
                      ("uninstall", "--browser")):
             with self.subTest(args=args):
@@ -198,8 +203,10 @@ class VpsLinuxTest(unittest.TestCase):
         import fcntl
         snapshot = self.data / "state/active-identity.json"
         snapshot.write_text("stale")
+        self.env["GIP_DUAL_ACTIVE"] = "1"
         (self.project / "identity_check.py").write_text(
-            'import os, sys\nprint(os.environ["GIP_ACTIVE"], sys.argv[1])\n')
+            'import os, sys\nassert os.environ["GIP_DUAL_ACTIVE"] == "0"\n'
+            'print(os.environ["GIP_ACTIVE"], sys.argv[1])\n')
 
         start = ("start", "7", "--region", "JP-Tokyo", "--ipv4")
         calls = self.project / "calls.jsonl"
@@ -222,7 +229,7 @@ class VpsLinuxTest(unittest.TestCase):
         self.assertNotIn(end, self.cli("status"))
         self.assertFalse(snapshot.exists())
         self.assertEqual(self.cli("identity", "--ipv6").strip(), "0 --ipv6")
-        self.cli("identity", "--offline", "--ipv4", success=False)
+        self.assertEqual(self.cli("identity", "--offline", "--ipv4").strip(), "0 --offline")
         # The worker holds a shared lock until it exits. An orphan would block this.
         with calls.open() as stream:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -480,7 +487,10 @@ def proxy_settings(): return {}
             self.assertIn("等待定时器", self.cli("status"))
             self.assertEqual((self.data / "schedule.txt").read_text(), progress)
         try:
+            stale = self.data / "state/active-identity-4.json"
+            stale.write_text("old boot")
             self.assertIn("已启动", self.cli("_resume"))
+            self.assertFalse(stale.exists())
             self.assertNotIn("已启动", self.cli("_resume"))
             self.assertIn("恢复运行", self.cli("logs", "--current"))
             self.assertEqual((self.data / "until").read_text(), end)
@@ -533,7 +543,10 @@ def proxy_settings(): return {}
             self.assertIn("含坐标授权", status)
             self.assertNotIn("34.0522", status)
             self.cli("autostart", "off")
+            stale = self.data / "state/active-identity-6.json"
+            stale.write_text("old job")
             self.assertIn("已启动", self.cli("resume"))
+            self.assertFalse(stale.exists())
             self.assertNotIn("34.0522", self.cli("status") + self.cli("logs"))
             self.assertEqual(json.loads(active.read_text())["args"], args)
             self.assertFalse(saved.exists())
@@ -590,7 +603,10 @@ def proxy_settings(): return {}
 
     def test_protective_stop_withdraws_permission_before_next_boot(self):
         plan = self.prepare_boot()
-        (self.project / "reanchor.py").write_text("raise SystemExit(2)\n")
+        (self.project / "reanchor.py").write_text(
+            'import os\nfrom pathlib import Path\n'
+            'Path(os.environ["REANCHOR_HOME"], "active-identity.json").write_text("temporary")\n'
+            'raise SystemExit(2)\n')
         self.cli("_resume")
         for _ in range(60):
             if "已保护停止" in self.cli("status"):
@@ -598,6 +614,7 @@ def proxy_settings(): return {}
             time.sleep(.1)
         self.assertIn("已保护停止", self.cli("status"))
         self.assertFalse(plan.exists())
+        self.assertFalse((self.data / "state/active-identity.json").exists())
         self.assertIn("退出码 2", self.cli("logs"))
         self.cli("_resume")
         self.assertIn("已保护停止", self.cli("status"))

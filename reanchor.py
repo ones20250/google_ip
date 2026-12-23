@@ -107,6 +107,7 @@ class Transport:
         self.timeout = TIMEOUT if timeout is None else timeout
         self._jars = {}
         self.session = None
+        self.identity = None
         self.previous_origin = None
         self.final_url = ""
 
@@ -158,6 +159,16 @@ class Transport:
             opts = _ipresolve(self.ip_version) or {}
             if not self.trust_env:
                 opts[CurlOpt.PROXY] = b""
+            sample = None
+            if self.identity is not None and url.startswith("https://"):
+                # Observe the existing transfer. Never enable curl's default
+                # verbose printer or issue an extra request for diagnostics.
+                try:
+                    from identity_wire import Sample
+                    sample = Sample()
+                    opts.update({CurlOpt.DEBUGFUNCTION: sample, CurlOpt.VERBOSE: 1})
+                except (ImportError, AttributeError):
+                    self.identity = sample = None
             if opts:
                 kw["curl_options"] = opts
             # Bound the decompressed body while receiving it. Keep the
@@ -170,6 +181,13 @@ class Transport:
 
                 kw["content_callback"] = receive
             response = cffi_requests.get(url, **kw)
+            if sample is not None:
+                observe, self.identity = self.identity, None
+                try:
+                    observe(sample.summary(kw.get("impersonate", "standard")))
+                except Exception:
+                    # Diagnostic storage failure must not alter response handling.
+                    pass
             status = response.status_code
             text = data.decode("utf-8", "replace") if self.body_limit is not None and data else response.text
             # 保留独立的 Set-Cookie 字段，让 CookieJar 处理路径、过期与删除。
@@ -1007,6 +1025,7 @@ def run_session(region, args, log, ip):
     summary["planned"] = total
     headers = {"Accept-Language": accept_language(region)}
     t = Transport(args.bind, ipv, body_limit=PAGE_BYTES)
+    t.identity = getattr(args, "_identity", None)
     if session:
         t.session = session
         t._jars = session.jars
@@ -1264,7 +1283,10 @@ def execute(args, ap, regions):
         if os.environ.get("REANCHOR_MANAGED") == "1":
             from identity_state import publish
             options = {"profile": args._compat.name} if getattr(args, "_compat", None) else {}
-            publish(STATE_DIR, region, args.exit_id, args.ip_version, **options)
+            try:
+                args._identity = publish(STATE_DIR, region, args.exit_id, args.ip_version, **options)
+            except (OSError, ValueError):
+                log("WARN", "无法写入本轮身份摘要，请核对摘要时间和运行目录权限。")
     # Direct cron calls still use the old offset. Managed runs are scheduled only by vps.py.
     if (args.cmd == "run" and os.environ.get("REANCHOR_MANAGED") != "1"
             and not sys.stdout.isatty() and not args.fast and not args.dry_run):

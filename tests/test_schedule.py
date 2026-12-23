@@ -14,6 +14,20 @@ spec.loader.exec_module(vps)
 
 
 class ScheduleTest(unittest.TestCase):
+    def test_offline_identity_accepts_one_family_and_rejects_ambiguous_flags(self):
+        with (patch.object(vps, "dispatch") as dispatch, patch.object(vps, "lock", return_value=True),
+              patch.object(vps.os, "umask"), patch.object(vps.os, "O_DIRECTORY", 0, create=True),
+              patch.object(vps.os, "open", return_value=42), patch.object(vps.os, "close")):
+            for args in (["--offline", "--ipv4"], ["--ipv6", "--offline"], ["--offline", "--browser", "--ipv6"]):
+                vps.main(["identity", *args])
+                dispatch.assert_called_once_with("identity", args, 42, False)
+                dispatch.reset_mock()
+            for args in (["--offline", "--ipv4", "--ipv6"], ["--offline", "--offline"],
+                         ["--ipv4", "--ipv4"], ["--offline", "--unknown"]):
+                with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "gip identity"):
+                    vps.main(["identity", *args])
+                dispatch.assert_not_called()
+
     def test_scheduler_settings_never_reach_the_worker(self):
         for options in (["--region", "US-Los_Angeles", "--ipv4"],
                         ["--lat", "34.0522", "--lon", "-118.2437", "--gl", "US", "--ip-version", "6"]):

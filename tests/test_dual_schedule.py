@@ -113,6 +113,23 @@ class DualTest(unittest.TestCase):
                          [(0, "4"), (60, "6"), (120, "4"), (180, "6"), (240, "4"), (300, "6")])
         self.assertFalse(self.halted.exists())
 
+    def test_last_observation_survives_a_missed_turn_until_replaced(self):
+        region = reanchor.load_regions()["US-Los_Angeles"]
+        previous = {}
+
+        def observe(index, family):
+            self.assertEqual(identity_state.read(self.root, family), previous.get(family))
+            if index in (2, 3):
+                return  # No new identity was resolved.
+            with patch.dict(os.environ, REANCHOR_MANAGED="1", GIP_DUAL_FAMILY=family):
+                identity_state.publish(self.root, region, str(index) * 16, family)
+            previous[family] = identity_state.read(self.root, family)
+
+        self.simulate([0, 0, 75, 0, 0], observe=observe)
+        self.assertEqual(identity_state.read(self.root, "4")["exit_id"], "4" * 16)
+        self.assertEqual(identity_state.read(self.root, "6")["exit_id"], "1" * 16)
+        self.assertEqual(identity_state.read(self.root), previous["4"])
+
     def test_missing_seven_samples_are_explained_by_completed_turns_across_restore(self):
         def observe(i, family):
             if codes[i] == 75:

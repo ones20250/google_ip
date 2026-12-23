@@ -27,6 +27,19 @@ def profile_label(profile):
     return _PROFILES.get(profile) if isinstance(profile, str) else None
 
 
+_PRESETS = {"standard", "chrome142", "chrome131_android", "safari184_ios", "firefox133", "safari184"}
+_FIELDS = {"observed", "country", "expected_country", "mode", "language", "source",
+           "exit_id", "family", "profile", "wire"}
+
+
+def _valid_wire(wire):
+    return (isinstance(wire, dict) and set(wire) == {"preset", "ua", "ja3"}
+            and isinstance(wire["preset"], str) and wire["preset"] in _PRESETS
+            and all(wire[k] is None or (isinstance(wire[k], str)
+                    and re.fullmatch(r"[a-f0-9]+", wire[k]) and len(wire[k]) == n)
+                    for k, n in (("ua", 64), ("ja3", 32))))
+
+
 def clear_family(directory, family):
     (directory / FAMILIES[family]).unlink(missing_ok=True)
     current = read(directory)
@@ -69,13 +82,48 @@ def publish(directory: Path, region, exit_id, family, *, profile="standard"):
     if os.environ.get("REANCHOR_MANAGED") == "1" and os.environ.get("GIP_DUAL_FAMILY") == family:
         names.insert(0, FAMILIES[family])
     for target in names:
-        fd, name = tempfile.mkstemp(dir=directory)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(record, stream)
-            os.replace(name, directory / target)
-        finally:
-            Path(name).unlink(missing_ok=True)
+        _write(directory, target, record)
+
+    def observe(wire):
+        # The supervisor may have cleared the session. Never recreate a
+        # cleared slot or attach a measurement to a different worker.
+        if _valid_wire(wire):
+            for target in names:
+                if _read(directory, target) == record:
+                    _write(directory, target, dict(record, wire=wire))
+    return observe
+
+
+def _write(directory, target, record):
+    fd, name = tempfile.mkstemp(dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(record, stream)
+        os.replace(name, directory / target)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def snapshot(directory, *, dual):
+    """In-memory handoff from a verified live task only, before the old worker stops."""
+    result = {}
+    slots = {None: NAME}
+    if dual:
+        slots.update(FAMILIES)
+    for family, name in slots.items():
+        record = _read(directory, name)
+        if record and (family is None or family == record["family"]):
+            result[name] = record
+    return result
+
+
+def restore(directory, snapshot):
+    if directory.is_symlink():
+        raise ValueError("运行目录异常")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    for name in (NAME, *FAMILIES.values()):
+        if name in snapshot and _valid(snapshot[name]):
+            _write(directory, name, snapshot[name])
 
 
 def read(directory: Path, family=None):
@@ -104,16 +152,23 @@ def _read(directory, name):
                     or (hasattr(os, "getuid") and (info.st_uid != os.getuid() or info.st_mode & 0o077))):
                 return None
             data = json.loads(stream.read(1025))
-        if (not isinstance(data, dict) or data["family"] not in ("4", "6")
-                or ("profile" in data and not profile_label(data["profile"]))
-                or data["mode"] not in ("manual", "preset", "ip")
-                or data["source"] not in ("manual", "country", "preset", "fallback")
-                or not re.fullmatch(r"[A-Z]{2}", data["country"])
-                or not _valid_expected(data.get("expected_country"))
-                or not re.fullmatch(r"[a-f0-9]{16}", data["exit_id"])
-                or not re.fullmatch(r"[a-zA-Z0-9,.;=\-]{1,128}", data["language"])
-                or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", data["observed"])):
-            return None
-        return data
+        return data if _valid(data) else None
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
         return None
+
+
+def _valid(data):
+    try:
+        return bool(isinstance(data, dict) and data.keys() <= _FIELDS
+                    and data["family"] in ("4", "6")
+                    and ("wire" not in data or ("profile" in data and _valid_wire(data["wire"])))
+                    and ("profile" not in data or profile_label(data["profile"]))
+                    and data["mode"] in ("manual", "preset", "ip")
+                    and data["source"] in ("manual", "country", "preset", "fallback")
+                    and re.fullmatch(r"[A-Z]{2}", data["country"])
+                    and _valid_expected(data.get("expected_country"))
+                    and re.fullmatch(r"[a-f0-9]{16}", data["exit_id"])
+                    and re.fullmatch(r"[a-zA-Z0-9,.;=\-]{1,128}", data["language"])
+                    and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", data["observed"], re.ASCII))
+    except (ValueError, TypeError, KeyError):
+        return False

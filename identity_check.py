@@ -244,11 +244,69 @@ class Checks:
         return 0
 
 
+def _worker_identity(task, checks):
+    label = "IPv" + task["family"]
+    mode = {"ip": "按 IP 定位", "manual": "手动坐标", "preset": "预设城市"}[task["mode"]]
+    print(f"{label} 后台常规请求    {task['observed']}  {mode}")
+    print("任务定位国家  " if task["mode"] == "ip" else "任务配置国家  ", task["country"])
+    print("任务期望国家  ", task.get("expected_country") or
+          ("未指定" if "expected_country" in task else "旧版摘要未记录"))
+    print("任务内容语言  ", task["language"])
+    name = task.get("profile")
+    profile = identity_state.profile_label(name)
+    print("任务传输预设  ", f"{profile}  {name}" if profile else "摘要未记录有效预设")
+    wire = task.get("wire")
+    if not wire:
+        print("本条摘要未实测后台 UA 或 TLS 指纹。请等该线路下一次常规 HTTPS 请求。")
+        checks.unknown.append(label + " 后台请求实测")
+        return
+
+    # Match digests to local constants only. A changed or unknown header
+    # must never be copied from traffic or guessed from the configured UA.
+    import reanchor_upstream
+    profiles = {key: (preset, ua) for _, key, preset, ua, _ in reanchor_upstream.PERSONAS}
+    profiles["standard"] = ("standard", reanchor.HTTP_USER_AGENT)
+    expected_preset, expected_ua = profiles.get(name, (None, None))
+    observed = next((ua for _, ua in profiles.values()
+                     if hashlib.sha256(ua.encode("ascii")).hexdigest() == wire["ua"]), None)
+    print("后台实发 UA   ", observed or ("未匹配内置 UA，已隐藏" if wire["ua"] else "未取得"))
+    checks.compare(label + " 实发 UA 与设备预设",
+                   observed == expected_ua if wire["ua"] and expected_ua else None)
+    print("TLS 传输预设  ", wire["preset"])
+    checks.compare(label + " 传输参数与设备预设",
+                   wire["preset"] == expected_preset if expected_preset else None)
+    print("TLS 指纹 JA3  ", wire["ja3"] or "未取得明确的 ClientHello")
+    if not wire["ja3"]:
+        checks.unknown.append(label + " TLS 指纹")
+
+
+def _workers(active, args, family, checks):
+    if not active:
+        print("无运行中的后台任务。")
+        return None
+    dual = not args.family and os.environ.get("GIP_DUAL_ACTIVE") == "1"
+    tasks = {}
+    for version in ("4", "6") if dual else (family,):
+        task = identity_state.read(reanchor.STATE_DIR, version)
+        if task:
+            tasks[task["family"]] = task
+            _worker_identity(task, checks)
+        else:
+            label = f"IPv{version} 后台" if version else "后台"
+            print(label + "任务尚无可用的增强版摘要，请等该线路下一轮运行。")
+            checks.compare(label + "任务", None)
+    if any(t.get("wire") for t in tasks.values()):
+        print("JA3 取自本轮一次本机出站握手。扩展顺序可能变化，指纹不用于判定地区或真实设备。")
+    if family:
+        return tasks.get(family)
+    return max(tasks.values(), key=lambda row: row["observed"], default=None)
+
+
 def main(argv=()) -> int:
     parser = argparse.ArgumentParser(prog="gip identity", allow_abbrev=False)
     parser.add_argument("--browser", action="store_true", help="另启动 Chromium 核对浏览器环境（系统路由）")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--offline", action="store_true")
+    parser.add_argument("--offline", action="store_true")
     mode.add_argument("--ipv4", action="store_const", dest="family", const="4")
     mode.add_argument("--ipv6", action="store_const", dest="family", const="6")
     args = parser.parse_args(argv)
@@ -273,21 +331,14 @@ def main(argv=()) -> int:
             checks.compare("出口地区", None)
 
     family = args.family or (str(ip_address(address).version) if address else None)
-    task = identity_state.read(reanchor.STATE_DIR, family) if active else None
     print("\n2  当前后台任务与普通 HTTP 客户端")
+    task = _workers(active, args, family, checks)
     if task:
-        mode_name = {"ip": "按 IP 定位", "manual": "手动坐标", "preset": "预设城市"}[task["mode"]]
-        print("最近解析时间  ", task["observed"], mode_name, "IPv" + task["family"])
-        print("任务定位国家  " if task["mode"] == "ip" else "任务配置国家  ", task["country"])
         expected = task.get("expected_country")
-        print("任务期望国家  ", expected or ("未指定" if "expected_country" in task else "旧版摘要未记录"))
-        profile = identity_state.profile_label(task.get("profile"))
-        print("任务传输预设  ", profile or "摘要未记录有效预设")
-        if profile and task["profile"] != "standard":
-            print("预设仅表示最近一轮常规请求的配置，未实测后台 UA 或 TLS 指纹。")
         language = task["language"]
         source = task["source"]
         if not args.offline:
+            print("当前出口核对    IPv" + task["family"])
             same = hashlib.sha256(address.encode()).hexdigest()[:16] == task["exit_id"] if address else None
             checks.compare("任务与本次 HTTP 出口", same)
             if same is False:
@@ -298,14 +349,11 @@ def main(argv=()) -> int:
                 checks.compare("期望国家与当前出口国家",
                                expected == region["gl"] if same and region else None)
     else:
-        if active:
-            label = "IPv" + family if family else ""
-            print(f"后台任务尚无可用的{label}增强版摘要，不推断任务配置。")
-            checks.compare("后台任务", None)
-        else:
-            print("无运行中的后台任务。")
         language = reanchor.accept_language(region) if region else local_tag
         source = region["language_source"] if region else "local"
+    print("\n标准 HTTP 客户端回环自检（独立于后台常规请求）")
+    if task:
+        print("本机自检语言取自 IPv" + task["family"] + " 摘要。")
     print("内容语言来源  ", _SOURCES.get(source, "当前运行时设置（仅本机自检）"))
     if source == "fallback":
         checks.compare("内容语言的地区依据", None)
@@ -316,7 +364,6 @@ def main(argv=()) -> int:
         checks.compare("内容语言标签地区与配置国家", tag_country == target)
     try:
         actual = _http_identity(language)
-        print("标准 HTTP 客户端回环自检")
         print("配置 UA       ", reanchor.HTTP_USER_AGENT)
         print("配置语言      ", language or "未指定")
         match = actual["ua"] == reanchor.HTTP_USER_AGENT

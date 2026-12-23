@@ -1,5 +1,6 @@
 """Exercise in-place replacement and recovery with temporary, offline installations."""
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stdout
+from datetime import datetime, timedelta, timezone
 import hashlib
 from io import StringIO
 import json
@@ -60,6 +61,73 @@ class EntryTest(unittest.TestCase):
             pause.assert_not_called()
             fetch.assert_not_called()
             self.assertFalse(list(Path(tmp).iterdir()))
+
+
+class LiveIdentityTest(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.home = Path(stack.enter_context(TemporaryDirectory()))
+        self.state = self.home / "state"
+        self.state.mkdir()
+        self.sample = dict(observed=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                           family="4", exit_id="abcd0123"*2, mode="ip", source="country",
+                           country="US", language="en-US", profile="win-chrome")
+        self.path = self.state / vps.identity_state.FAMILIES["4"]
+        vps.history.save_json(self.path, self.sample)
+        self.schedule = self.home / "schedule.txt"
+        self.plan = dict(version=1, args=["--dual-stack"], original=False, until="持续运行", boot="a"*64)
+        when = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec="seconds")
+        self.schedule.write_text(f"说明。下次启动 IPv6 {when}，本次额外等待 0 秒", encoding="utf-8")
+        until = self.home / "until"
+        until.write_text(self.plan["until"], encoding="utf-8")
+        vps.history.save_json(self.home / vps.resume.PLAN, self.plan)
+        stack.enter_context(redirect_stdout(StringIO()))
+        stack.enter_context(patch.multiple(vps, STATE=self.state, PLAN=self.schedule, UNTIL=until, HOME=self.home))
+        stack.enter_context(patch.object(vps, "_update_context", side_effect=lambda _: nullcontext(42)))
+        stack.enter_context(patch.object(vps, "_read_schedule", lambda path: path.read_text(encoding="utf-8")))
+        schedule = vps.Schedule(None, self.plan["args"], 20, 0)
+        stack.enter_context(patch.object(vps, "_update_settings", return_value=(schedule, None)))
+        self.boot = stack.enter_context(patch.object(vps.resume, "boot", return_value=self.plan["boot"]))
+        stack.enter_context(patch.object(vps.resume, "enabled", return_value=True))
+        stack.enter_context(patch.object(vps, "runtime_environment"))
+        stack.enter_context(patch.object(vps, "check_env"))
+        self.launch = stack.enter_context(patch.object(vps, "launch", return_value=True))
+        self.idle = False
+        stack.enter_context(patch.object(vps, "lock", side_effect=lambda _: self.idle))
+        stack.enter_context(patch.object(vps, "pending_job", side_effect=lambda _: not self.idle))
+        self.stop = stack.enter_context(patch.object(vps, "stop", side_effect=self.old_stop))
+        self.snapshot = stack.enter_context(patch.object(vps.identity_state, "snapshot", wraps=vps.identity_state.snapshot))
+
+    def old_stop(self, _):
+        self.snapshot.assert_called_once_with(self.state, dual=True)
+        vps.identity_state.clear(self.state)
+        self.idle = True
+
+    def test_only_the_live_pause_result_can_carry_observations(self):
+        saved = []
+        plan = vps.update_pause(ROOT, save=saved.append)
+        self.stop.assert_called_once()
+        self.assertFalse(self.path.exists())
+        self.assertEqual(saved, [plan])
+        self.assertNotIn(self.sample["exit_id"], json.dumps(plan))
+        self.assertTrue(vps.update_resume(ROOT, 41, plan))
+        records = self.launch.call_args.kwargs["live_identities"]
+        self.assertEqual(records, {self.path.name: self.sample})
+        # Even a plan with injected extra fields cannot restore observations.
+        disk_plan = dict(plan, identities=records)
+        self.assertTrue(vps.update_resume(ROOT, 41, disk_plan))
+        self.assertIsNone(self.launch.call_args.kwargs["live_identities"])
+        self.boot.return_value = "b"*64
+        self.assertTrue(vps.update_resume(ROOT, 41, plan))
+        self.assertIsNone(self.launch.call_args.kwargs["live_identities"])
+
+    def test_slot_change_during_snapshot_does_not_stop_the_task(self):
+        self.snapshot.side_effect = lambda *a, **kw: self.schedule.write_text("说明。IPv6 本轮执行中", encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "轮次已变化"):
+            vps.update_pause(ROOT)
+        self.stop.assert_not_called()
+        self.launch.assert_not_called()
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux directory and permission checks")

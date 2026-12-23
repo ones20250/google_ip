@@ -1,5 +1,6 @@
 """Exercise the installed HTTP worker with local IPv4 and IPv6 responses only."""
 from contextlib import redirect_stdout
+import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import StringIO
 import json
@@ -16,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gip_compat
 import gip_cookies
 import gip_history as history
+import identity_state
 import reanchor as worker
 import reanchor_upstream as upstream
 
@@ -121,6 +123,13 @@ def exercise(server, state, family):
         # The worker can catch request exceptions. Assert every expected socket
         # transaction separately so a swallowed assertion cannot mask a failure.
         assert seen == [True] * len(replies), (family, len(seen), len(replies))
+        sample = identity_state.read(state, family)
+        expected_ua = profile[3] if profile else worker.HTTP_USER_AGENT
+        assert sample["profile"] == (profile[1] if profile else "standard")
+        # The socket fixture replaced HTTPS with HTTP. Never infer a TLS hash
+        # from a selected preset, or overwrite this UA with a later probe.
+        assert sample["wire"] == dict(preset=profile[2] if profile else "standard",
+                                      ua=hashlib.sha256(expected_ua.encode()).hexdigest(), ja3=None)
         rows = [record for record, _ in history.records(state)]
         assert len(rows) == before + 1
         row = rows[-1]

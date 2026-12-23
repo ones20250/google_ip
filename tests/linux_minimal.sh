@@ -8,7 +8,7 @@ cat <<'CONTAINER'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update
-apt-get -qq -y --no-install-recommends install sudo curl ca-certificates >/dev/null
+apt-get -qq -y --no-install-recommends install sudo curl ca-certificates openssl >/dev/null
 # Bootstrap a disposable sudo user only inside this container.
 mkdir /tmp/skel
 useradd -m -k /tmp/skel -s /bin/bash tester
@@ -57,6 +57,7 @@ gip keywords US | grep -F '国家 US 本地种子 100'
 gip quality | grep -F '暂无地区采样记录'
 "$HOME/google-ip/.google-ip-vps/venv/bin/python" -I -B "$HOME/google-ip/tests/linux_dual.py"
 "$HOME/google-ip/.google-ip-vps/venv/bin/python" -I -B "$HOME/google-ip/tests/linux_redirects.py"
+"$HOME/google-ip/.google-ip-vps/venv/bin/python" -I -B "$HOME/google-ip/tests/linux_identity_tls.py"
 python3 -I -B "$HOME/google-ip/tests/linux_cycle.py"
 test -x /usr/local/bin/gip
 test -f "$HOME/google-ip/.google-ip-vps/.ready"

@@ -16,6 +16,9 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
 
 URL = "http://127.0.0.1:8080/local"
 HEADERS = {"ua": "HeadlessChrome/129.0", "language": "en-US"}
+STANDARD = {"profile": "standard", "wire": {
+    "preset": "standard", "ja3": "d" * 32,
+    "ua": identity.hashlib.sha256(identity.reanchor.HTTP_USER_AGENT.encode()).hexdigest()}}
 PAGE = {**HEADERS, "platform": "Linux", "timezone": "UTC", "viewport": [1280, 720],
         "screen": [1280, 720], "touch": 0, "webdriver": True, "activated": False,
         "permission": "prompt", "same_exit": True}
@@ -157,12 +160,14 @@ class IdentityTest(unittest.TestCase):
                                ({"profile": "iphone-safari"}, "上游内置 Safari（iOS）"),
                                ({"profile": "private"}, "摘要未记录有效预设")):
             with self.subTest(label=label):
-                self.assertEqual(self.report(task={**task, **profile}, argv=["--ipv6"]), 0)
+                self.assertEqual(self.report(task={**task, **profile}, argv=["--ipv6"]), 4)
                 self.assertIn("任务传输预设   " + label, self.output)
                 self.assertIn("标准 HTTP 客户端回环自检", self.output)
                 self.assertIn("HTTP UA 与配置    一致", self.output)
                 self.assertNotIn("private", self.output)
-                self.assertEqual("未实测后台 UA 或 TLS 指纹" in self.output, profile.get("profile") == "iphone-safari")
+                self.assertIn("未实测后台 UA 或 TLS 指纹", self.output)
+                self.assertNotIn("Mozilla/", self.output)
+                self.assertNotIn("TLS 指纹 JA3", self.output)
 
     def test_missing_or_ambiguous_http_language_does_not_certify_agreement(self):
         for language in ("", "*", "en-US,fr", "en-US;q=0", "en;q=1.5"):
@@ -177,7 +182,7 @@ class IdentityTest(unittest.TestCase):
         self.assertIn("HTTP 语言与配置    有差异", self.output)
 
     def test_ipv6_browser_compares_against_ipv6_http_and_task(self):
-        task = {"mode": "ip", "family": "6", "observed": "2026-12-20T08:00:00+00:00",
+        task = {**STANDARD, "mode": "ip", "family": "6", "observed": "2026-12-20T08:00:00+00:00",
                 "country": "US", "language": "en-US", "source": "preset",
                 "exit_id": identity.hashlib.sha256(b"2001:db8::8").hexdigest()[:16]}
         self.assertEqual(self.report(task=task, argv=["--ipv6"]), 0)
@@ -276,7 +281,7 @@ class IdentityTest(unittest.TestCase):
         self.assertNotIn("存在差异", self.output)
 
     def test_expected_country_distinct_from_resolved_country_and_content(self):
-        task = {"mode": "ip", "family": "4", "observed": "2026-12-20T08:00:00+00:00",
+        task = {**STANDARD, "mode": "ip", "family": "4", "observed": "2026-12-20T08:00:00+00:00",
                 "country": "US", "language": "en-US,en;q=0.9", "source": "preset",
                 "exit_id": identity.hashlib.sha256(b"192.0.2.8").hexdigest()[:16]}
         for expected, status in (("CA", 3), ("US", 0), (None, 0)):

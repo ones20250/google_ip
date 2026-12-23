@@ -53,13 +53,14 @@ BROWSER_PACKAGES = ("playwright", "greenlet")
 PENDING = b"1"
 DEFAULT_INTERVAL = 20
 DEFAULT_JITTER = 180
+DUAL_DESCRIPTION = "IPv4 / IPv6 双栈轮流运行（仅轻量 HTTP）"
 
 HELP = """gip                                     打开中文菜单
 gip check-update                        检查一键安装版是否有更新（联网）
 gip update                              更新并按原截止时间继续运行
 gip identity                            仅用 HTTP 核对当前出口、后台目标和本机环境（联网）
-gip identity --browser                  另开独立 Chromium 自检，可配合下列任一选项
-gip identity --offline                  仅在本机检查，不查询出口
+gip identity --browser                  另开独立 Chromium 自检，可配合下列选项
+gip identity --offline [--ipv4|--ipv6]  仅在本机检查，可指定线路，不查询出口
 gip identity --ipv4 或 --ipv6           指定 HTTP 协议族，浏览器沿用系统路由
 gip report                              查看地区变化与双栈 24 / 72 小时、7 天统计（离线）
 gip diagnose                            一键脱敏诊断，仅输出本地汇总（离线）
@@ -545,7 +546,8 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
         else:
             if dual:
                 env["GIP_DUAL_FAMILY"] = family
-                identity_state.clear_family(STATE, family)
+                # The last observed identity remains useful while the next
+                # turn is resolving its exit, or if it obtains no new sample.
                 history.health(STATE, "开始", family=family)
             options = [*args, "--ipv" + family] if dual else args
             rc = run_child(options, deadline, active, original, env.copy(), on_start)
@@ -609,7 +611,8 @@ def write_plan(text, *, restart=False, manual=False, durable=False):
             os.fsync(home)
 
 
-def launch(args, active, control, original=False, *, resume_until=None, handoff=None, manual=False, reboot=False):
+def launch(args, active, control, original=False, *, resume_until=None, handoff=None, manual=False, reboot=False,
+           live_identities=None):
     if resume_until is None:
         days, options, interval, jitter = schedule(args, original)
     else:
@@ -636,7 +639,7 @@ def launch(args, active, control, original=False, *, resume_until=None, handoff=
     mode = "上游原版，脚本内部等待 0–180 秒" if original else f"增强版，额外随机等待 0–{jitter} 秒"
     dual = not original and "--dual-stack" in options
     if dual:
-        mode += "，IPv4 / IPv6 双栈轮流运行（仅轻量 HTTP）"
+        mode += "，" + DUAL_DESCRIPTION
     description = f"基础间隔 {interval} 分钟，{mode}"
     if os.fstat(active).st_size and not pending_job(active):
         raise SystemExit("运行锁内容异常，请核对安装目录。")
@@ -665,6 +668,11 @@ def launch(args, active, control, original=False, *, resume_until=None, handoff=
         raise OSError("写入任务标记失败")
     os.fsync(active)
     identity_state.clear(STATE)
+    if live_identities and handoff and not (original or manual or reboot):
+        try:
+            identity_state.restore(STATE, live_identities)
+        except (OSError, ValueError):
+            print("未能恢复全部身份摘要，后续按新的观测结果显示。", file=sys.stderr)
     if not original and not handoff and not manual:
         history.begin_job(STATE, dual)
     STOP.unlink(missing_ok=True)
@@ -884,6 +892,14 @@ def manual_resume(args, active, control):
         raise SystemExit("原计划已到期，保持停止。")
 
 
+class _LivePlan(dict):
+    """Keep observations in memory only. A plan loaded from disk cannot supply them."""
+
+    def __init__(self, plan, identities):
+        super().__init__(plan)
+        self.identities = identities
+
+
 def update_pause(base, *, save=None):
     """Quiesce only a live, validated job, after the worker reaches a safe boundary."""
     with _update_context(base) as active:
@@ -923,6 +939,9 @@ def update_pause(base, *, save=None):
             time.sleep(0.5)
         if history.read_json(HOME / resume.PLAN, private=True, limit=resume.LIMIT) != plan:
             raise SystemExit("任务配置已变化，请重新检查运行状态。")
+        # Even an old supervisor clears every summary on STOP. Read while
+        # paused between turns, then recheck the slot and lock before stopping.
+        identities = {} if plan["original"] else identity_state.snapshot(STATE, dual=dual)
         plan["slot"] = text
         if save:
             save(plan)
@@ -941,7 +960,7 @@ def update_pause(base, *, save=None):
             if HALTED.exists():
                 return None
             raise SystemExit("未能确认任务已正常暂停，请先查看 gip status。")
-        return plan
+        return _LivePlan(plan, identities)
 
 
 def update_resume(base, control, plan):
@@ -955,7 +974,8 @@ def update_resume(base, control, plan):
         if remaining is not None and remaining <= 0:
             print("原运行计划已到期，保持停止。")
             return False
-        if plan["boot"] != resume.boot() and not resume.enabled(HOME):
+        same_boot = plan["boot"] == resume.boot()
+        if not same_boot and not resume.enabled(HOME):
             print("系统已重启且自启未生效，保持停止。")
             return False
         text = plan.get("slot")
@@ -966,7 +986,8 @@ def update_resume(base, control, plan):
         runtime_environment(browser="--browser" in spec.options)
         check_env()
         return launch(plan["args"], active, control, plan["original"],
-                      resume_until=plan["until"], handoff=(text, *slot))
+                      resume_until=plan["until"], handoff=(text, *slot),
+                      live_identities=plan.identities if same_boot and isinstance(plan, _LivePlan) else None)
 
 
 def tail(path):
@@ -1173,9 +1194,17 @@ def dispatch(action, args, control, original=False):
             return launch(args, active, control, original)
         with child_guard():
             if action == "identity":
+                dual = False
+                if not idle:
+                    try:
+                        # Use the live schedule, never a previous job's health file.
+                        dual = DUAL_DESCRIPTION in _read_schedule(PLAN).partition("。")[0]
+                    except (OSError, ValueError):
+                        pass  # The task can finish during this read.
                 raise SystemExit(subprocess.call(
                     [PYTHON, "-I", "-B", BASE / "identity_check.py", *args],
-                    env=dict(os.environ, GIP_ACTIVE="0" if idle else "1"), pass_fds=(active,)))
+                    env=dict(os.environ, GIP_ACTIVE="0" if idle else "1",
+                             GIP_DUAL_ACTIVE="1" if dual else "0"), pass_fds=(active,)))
             with worker_command([action, *args], original) as (cmd, stream):
                 raise SystemExit(subprocess.call(cmd, stdin=stream, pass_fds=(active,)))
 
@@ -1213,9 +1242,10 @@ def main(argv):
                 or ("--browser" in args and "--light" in args)):
             raise SystemExit(HELP)
     elif action == "identity":
-        modes = [arg for arg in args if arg != "--browser"]
-        if args.count("--browser") > 1 or modes not in ([], ["--offline"], ["--ipv4"], ["--ipv6"]):
-            raise SystemExit("用法：gip identity [--offline | --ipv4 | --ipv6] [--browser]")
+        modes = set(args)
+        if (len(modes) != len(args) or modes - {"--browser", "--offline", "--ipv4", "--ipv6"}
+                or {"--ipv4", "--ipv6"} <= modes):
+            raise SystemExit("用法：gip identity [--offline] [--ipv4 | --ipv6] [--browser]")
     elif action == "check-google":
         if args not in (["--ipv4"], ["--ipv6"]):
             raise SystemExit("用法：gip check-google --ipv4 或 gip check-google --ipv6")
