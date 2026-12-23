@@ -18,6 +18,18 @@ with patch.object(sys, "path", [str(ROOT), *sys.path]):
 
 
 class EntryTest(unittest.TestCase):
+    def test_privacy_notice_can_be_cancelled_before_touching_the_job(self):
+        with (TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as output,
+              patch.object(vps, "STATE", Path(tmp)), patch.object(vps, "_update_context"),
+              patch.object(vps, "lock") as lock, patch.object(output, "isatty", return_value=True),
+              patch.object(vps.time, "sleep", side_effect=KeyboardInterrupt) as sleep):
+            with self.assertRaises(KeyboardInterrupt):
+                vps.update_pause(ROOT)
+            self.assertIn("上游兼容模式将默认开启", output.getvalue())
+            sleep.assert_called_once_with(5)
+            lock.assert_not_called()
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
     def test_bootstrap_pins_the_helper_and_dedicated_manager(self):
         script = (ROOT / "update.sh").read_text("utf-8")
         for filename in ("gip_root.py", "vps_update.py"):
@@ -101,6 +113,16 @@ class TransactionTest(unittest.TestCase):
         with self.assertRaises(OSError):
             update.apply(self.base, 42, self.work)
         self.verify("old")
+        self.resume.assert_called_once_with(self.base, 42, self.plan)
+
+    def test_manual_off_survives_version_replacement(self):
+        state = self.home / "state"
+        vps.gip_compat.configure(state, "off")
+        update.apply(self.base, 42, self.work)
+        self.verify("new")
+        with patch.dict(os.environ, GIP_COMPAT_DEFAULT="1"):
+            self.assertIsNone(vps.gip_compat.worker_generation(state, self.fail))
+        self.assertFalse(vps.gip_compat.update_notice(state))
         self.resume.assert_called_once_with(self.base, 42, self.plan)
 
     def test_interrupted_swap_restores_original_on_retry_without_stale_restart(self):

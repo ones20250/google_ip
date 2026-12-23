@@ -3,7 +3,7 @@
 """
 Google IP 地区核对工具，基于 IP-Sentinel 的 Google 模块。
 
-默认 HTTP 请求使用工具自己的标识。上游兼容模式只改变常规动作，独立探针仍用标准客户端。
+gip 默认将上游兼容模式用于常规动作。独立探针仍用标准客户端。
 fingerprint 是第三方预设测试，结果仅描述测试请求。
 
 用法：
@@ -1036,7 +1036,7 @@ def run_session(region, args, log, ip):
             if event["result"] != "ok":
                 edition = None
         # News retains its single edition check. Search terms may go to the
-        # approved Google HK search host only with explicit compatibility consent.
+        # approved Google HK search host only when compatibility is enabled.
         if kind == "news" and not news_checked and event["http"] == 302 and event["result"] == "redirect":
             target = gip_http.news_target(url, received)
             if target:
@@ -1256,7 +1256,7 @@ def execute(args, ap, regions):
             return
         if mode == "light":
             args.actions = MAINTAIN_LIGHT_ACTIONS
-        token = gip_compat.generation(STATE_DIR)
+        token = gip_compat.worker_generation(STATE_DIR, log) if HAVE_CFFI else gip_compat.generation(STATE_DIR)
         if token and HAVE_CFFI:
             args._compat = gip_compat.Session(STATE_DIR, token, ip, region, args)
         elif token:

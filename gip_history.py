@@ -46,11 +46,11 @@ def read_json(path, *, limit=1024 * 1024, private=False):
     return {}
 
 
-def save_json(path, data):
+def save_json(path, data, *, durable=False):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     file = tempfile.NamedTemporaryFile(dir=path.parent, delete=False, encoding="utf-8", mode="w")
     tmp = Path(file.name)
-    durable = (path.name == HEALTH and "dual" in data and hasattr(os, "O_DIRECTORY"))
+    durable = (durable or (path.name == HEALTH and "dual" in data)) and hasattr(os, "O_DIRECTORY")
     try:
         with file:
             json.dump(data, file, ensure_ascii=False)
@@ -59,8 +59,7 @@ def save_json(path, data):
                 os.fsync(file.fileno())
         tmp.replace(path)
         if durable:
-            # A boot slot depends on the health file in state/, not only on
-            # the separately persisted schedule in its parent directory.
+            # Persist the name replacement, too, for boot state and privacy choices.
             folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 os.fsync(folder)

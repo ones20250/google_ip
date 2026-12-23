@@ -1,4 +1,4 @@
-"""Explicitly enabled upstream compatibility for regular actions only."""
+"""Upstream compatibility for ordinary HTTP actions of managed installations."""
 from contextlib import contextmanager
 import hashlib
 import json
@@ -19,14 +19,30 @@ NOTICE = ("兼容模式使用上游 HTTP 预设和设备池，允许向 Google �
           "地图偏移仅在已授权发送坐标时使用。")
 
 
-def generation(state):
-    if state.is_symlink():
-        return None
-    config = history.read_json(state / SETTING, limit=256, private=True)
+def _preference(state):
+    """Only a genuinely absent setting gets the default. Invalid settings fail closed."""
+    path = state / SETTING
+    try:
+        if state.is_symlink():
+            return "invalid", None
+        path.lstat()
+    except FileNotFoundError:
+        return "default", None
+    except OSError:
+        return "invalid", None
+    config = history.read_json(path, limit=256, private=True)
+    if type(config.get("version")) is not int or config["version"] != 1:
+        return "invalid", None
+    if config.get("enabled") is False:
+        return "off", None
     token = config.get("generation")
-    if config.get("version") == 1 and isinstance(token, str) and re.fullmatch("[a-f0-9]{32}", token):
-        return token
-    return None
+    if config.get("enabled", True) is True and isinstance(token, str) and re.fullmatch("[a-f0-9]{32}", token):
+        return "on", token
+    return "invalid", None
+
+
+def generation(state):
+    return _preference(state)[1]
 
 
 @contextmanager
@@ -47,9 +63,47 @@ def _exclusive(state):
         os.close(fd)
 
 
+def _enable(state):
+    import gip_cookies
+    if not gip_cookies.clear(state):
+        raise OSError("旧偏好文件异常")
+    token = secrets.token_hex(16)
+    history.save_json(state / SETTING, {"version": 1, "generation": token}, durable=True)
+    return token
+
+
+def worker_generation(state, log):
+    """Create a key only at the first managed round, serialized with on/off."""
+    try:
+        mode, token = _preference(state)
+        if mode == "default" and os.environ.get("GIP_COMPAT_DEFAULT") == "1":
+            with _exclusive(state):
+                mode, token = _preference(state)
+                if mode == "default":
+                    return _enable(state)
+        if mode != "invalid":
+            return token
+    except OSError:
+        pass
+    log("WARN", "无法安全读取或初始化上游兼容设置，本轮使用标准 HTTP。请检查 gip compat。")
+    return None
+
+
 def describe(state):
-    print("上游兼容模式已开启（增强版常规 HTTP）。" if generation(state)
-          else "上游兼容模式未开启（标准 HTTP）。")
+    mode, _ = _preference(state)
+    print({"default": "上游兼容模式已开启（默认，增强版常规 HTTP）。",
+           "on": "上游兼容模式已开启（增强版常规 HTTP）。",
+           "off": "上游兼容模式已关闭（标准 HTTP）。",
+           "invalid": "上游兼容设置异常，已回退至标准 HTTP，请检查设置文件和权限。"}[mode])
+
+
+def update_notice(state):
+    if _preference(state)[0] != "default":
+        return False
+    print("隐私提示：本次更新后上游兼容模式将默认开启。旧版未设置和已关闭无法区分。", flush=True)
+    print(NOTICE, flush=True)
+    print("如需保留标准 HTTP，请先停止任务再更新，更新后执行 gip compat off，再按需恢复。", flush=True)
+    return True
 
 
 def configure(state, mode):
@@ -68,13 +122,13 @@ def configure(state, mode):
             if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
                 raise OSError("设置文件异常")
             if mode == "off":
-                path.unlink(missing_ok=True)
+                # Missing means the default. Persist a negative choice before
+                # clearing the jar so an interrupted cleanup cannot re-enable it.
+                history.save_json(path, {"version": 1, "enabled": False}, durable=True)
                 if not gip_cookies.clear(state):
                     raise SystemExit("兼容模式已关闭，但偏好文件未能安全清理，请检查文件权限。")
             elif not generation(state):
-                if not gip_cookies.clear(state):
-                    raise SystemExit("旧偏好文件异常，未开启兼容模式。")
-                history.save_json(path, {"version": 1, "generation": secrets.token_hex(16)})
+                _enable(state)
     except OSError:
         raise SystemExit("无法安全修改上游兼容设置，请检查运行目录或文件权限。") from None
     describe(state)

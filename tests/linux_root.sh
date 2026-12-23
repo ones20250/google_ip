@@ -217,6 +217,12 @@ PY
 gip stop
 install_app
 gip status | grep -F '已安装，后台未运行'
+if [[ ${1:-} == compat ]]; then
+    check_compat_off
+    # Leave a real preference and an enabled setting for uninstall to remove.
+    gip compat on
+    seed_compat_preference
+fi
 gip uninstall
 check_clean
 for path in /etc/systemd/system/{"gip-resume-$service_uid".service,"gip-resume-$service_uid".timer,timers.target.wants/"gip-resume-$service_uid".timer}; do
@@ -271,7 +277,12 @@ GIT
     gip check-update > /root/cli-versions
     grep -F "当前版本 $installed" /root/cli-versions
     grep -F "最新版本 $REV" /root/cli-versions
-    gip update
+    if [[ ${1:-} == compat ]]; then
+        gip update 2>&1 | tee /root/compat-update
+        check_compat_upgrade
+    else
+        gip update
+    fi
     gip update | grep -F '已是最新版本'
 )
 install_cli_release af93fb97bf69659fb2b912a1355b027bd5ef1e00
@@ -292,16 +303,26 @@ worker bash -c 'umask 077; touch "$1"/dual_turns.jsonl{,.1}' _ "$state"
 check_waiting_job_and_remove
 echo "Verified ef1398a live upgrade, offline diagnosis, unchanged schedule, data and cleanup."
 
-# Switch compatibility between scheduled turns. Use an offline preference of
-# the service user so that disable and uninstall both have real data to clear.
-install_cli_release 28df371ca727e86640a51db2632dc98267f6ce74
-start_waiting_job
-update_to_candidate
-check_compat_off() {
-    gip compat | grep -F '上游兼容模式未开启'
-    worker test ! -e "$state/compat.json"
+# A missing legacy setting differs from a new explicit opt-out. Never depend
+# on an active network request to create the generation or populate cookies.
+check_compat_default() {
+    gip compat | grep -F '上游兼容模式已开启'
+    gip status | grep -F '上游兼容模式已开启'
     worker test ! -e "$state/anonymous-preferences.json"
-    check_waiting_job
+}
+check_compat_off() {
+    gip compat | grep -F '上游兼容模式已关闭'
+    gip status | grep -F '上游兼容模式已关闭'
+    worker python3 -I -B - "$state/compat.json" <<'PY'
+import json, os, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+st = path.lstat()
+assert not path.is_symlink() and st.st_uid == os.getuid() and st.st_mode & 0o777 == 0o600
+data = json.loads(path.read_bytes())
+assert data == {"version": 1, "enabled": False} and data["enabled"] is False
+PY
+    worker test ! -e "$state/anonymous-preferences.json"
 }
 seed_compat_preference() {
     gip status | grep -F '上游兼容模式已开启'
@@ -325,19 +346,33 @@ for name in (gip_compat.SETTING, gip_cookies.FILE):
 PY
     gip diagnose > /root/compat-diagnostic
     if grep -qF 'gip-fixture-only' /root/compat-diagnostic; then echo 'Preference leaked'; exit 1; fi
+}
+check_compat_upgrade() {
+    awk '/上游兼容模式将默认开启/ { if (!notice) notice = NR }
+         /^已启动。/ { start = NR }
+         /^更新完成 / { finish = NR }
+         END { exit !(notice && notice < start && start < finish) }' /root/compat-update
+    check_compat_default
+    check_waiting_job
+    printf '23\n1\n0\n' | gip menu > /root/compat-on
+    grep -F '上游兼容模式已开启' /root/compat-on
+    seed_compat_preference
+    check_waiting_job
+    printf '23\n2\n0\n' | gip menu > /root/compat-off
+    grep -F '兼容 Cookie 已清理' /root/compat-off
+    check_compat_off
     check_waiting_job
 }
-check_compat_off
-printf '23\n1\n0\n' | gip menu > /root/compat-on
-grep -F '上游兼容模式未开启' /root/compat-on
-seed_compat_preference
-printf '23\n2\n0\n' | gip menu > /root/compat-off
-grep -F '兼容 Cookie 已清理' /root/compat-off
-check_compat_off
-gip compat on
-seed_compat_preference
-check_waiting_job_and_remove
-echo "Verified 28df371 live upgrade with compatibility initially off, menu 23, private preferences, clearing, plan preservation and clean uninstall."
+for release in 28df371ca727e86640a51db2632dc98267f6ce74 4526e04aaeee14ed0f70bbd37b309de0311c438b; do
+    install_cli_release "$release"
+    start_waiting_job
+    worker test ! -e "$state/compat.json"
+    update_to_candidate compat
+    # The repeated update above and the repair below must retain explicit off.
+    check_compat_off
+    check_waiting_job_and_remove compat
+    echo "Verified ${release:0:7} live upgrade, notice, defaults, menu 23, persistent opt-out, unchanged plan and clean uninstall."
+done
 
 # The old logs command printed worker.log last, so a previous stop appeared
 # after the actions of a running job. Upgrade between IPv4 and IPv6 slots.
@@ -461,6 +496,7 @@ unlink /usr/bin/systemctl
 rmdir /run/systemd/system
 
 install_app
+check_compat_default
 test ! -e "$src/.google-ip-vps/.browser-ready"
 test ! -e "$src/.google-ip-vps/browsers"
 rc=0

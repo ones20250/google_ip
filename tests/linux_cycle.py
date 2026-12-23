@@ -99,6 +99,8 @@ def exercise(home, original):
     assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
     started = time.monotonic()
     try:
+        assert "上游兼容模式已开启" in gip("compat")
+        assert not (runtime / "state/compat.json").exists()
         gip("start", "--dual-stack", "--interval-minutes", "1", "--jitter-seconds", "0", "--expect-country", "US")
         first, supervisor, t4 = await_slot("4", "6", 20)
         assert "后台 运行中" in gip("diagnose")
@@ -110,6 +112,9 @@ def exercise(home, original):
         rows = [json.loads(line) for line in (runtime / "state/probe_history.jsonl").read_text().splitlines()]
         assert [(r["route"], r["ip_version"]) for r in rows] == [("dual", "4"), ("dual", "6")]
         assert all(r["verdict"] == "OK" and r["session"] == "done" for r in rows)
+        assert all(r["requests"].get("compat") is True for r in rows)
+        assert (runtime / "state/compat.json").stat().st_mode & 0o777 == 0o600
+        print("Verified default compatibility active on both scheduled workers without a separate enable command.")
         assert [r["requests"]["source"] for r in rows] == ["trends+seed", "cache"]
         quality = gip("quality")
         diagnostics = gip("diagnose")

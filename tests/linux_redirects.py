@@ -219,7 +219,9 @@ def exercise(server, state, family):
             assert row["requests"]["final_succeeded"] == 0
         # Every preset must work over the real local socket. Reuse only the
         # first profile, then verify a refusal during a redirect ends the run.
-        gip_compat.configure(state, "on")
+        # A first regular managed action must pick the default on its own.
+        assert not (state / gip_compat.SETTING).exists()
+        os.environ["GIP_COMPAT_DEFAULT"] = "1"
         search = ("www.google.com", "/search", 302, COMPAT_HK)
         hk = ("www.google.com.hk", "/search")
         first = upstream.PERSONAS[0]
@@ -227,6 +229,7 @@ def exercise(server, state, family):
             row = run(["search"], [search, (*hk, 200, "ok")], profile=profile, reuse=i == len(upstream.PERSONAS))
             assert (row["jump"], row["yt_premium"], row["yt_music"]) == ("", "US", "")
             summary = row["requests"]
+            assert summary["compat"] is True
             assert (summary["attempted"], summary["succeeded"], summary["final_succeeded"]) == (1, 0, 1)
             event, = summary["events"]
             assert event["http"] == 302 and event["followup"]["http"] == 200
@@ -240,6 +243,10 @@ def exercise(server, state, family):
         assert row["requests"]["events"][0]["followup"]["result"] == "blocked"
         assert row["requests"]["final_succeeded"] == 0
         gip_compat.configure(state, "off")
+        assert not (state / gip_cookies.FILE).exists()
+        assert (state / gip_compat.SETTING).is_file()
+        row = run(["search"], [search])
+        assert row["session"] == "redirect_only" and not row["requests"].get("compat")
         assert not (state / gip_cookies.FILE).exists()
         history.quality(state)
         history.report(state)
@@ -295,5 +302,7 @@ if __name__ == "__main__":
     assert Path("/.dockerenv").exists() and os.geteuid() != 0 and worker.HAVE_CFFI
     with TemporaryDirectory() as temp:
         for version in ("4", "6"):
-            loopback(version, Path(temp))
+            state = Path(temp) / version
+            state.mkdir(mode=0o700)
+            loopback(version, state)
     print("Verified local curl 302 diagnostics, 200/204 counts, partial evidence, consent stop and redaction.")

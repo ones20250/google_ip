@@ -63,7 +63,7 @@ gip identity --offline                  仅在本机检查，不查询出口
 gip identity --ipv4 或 --ipv6           指定 HTTP 协议族，浏览器沿用系统路由
 gip report                              查看地区变化与双栈 24 / 72 小时、7 天统计（离线）
 gip diagnose                            一键脱敏诊断，仅输出本地汇总（离线）
-gip compat [on|off]                     查看或切换上游兼容功能，关闭时清理兼容 Cookie
+gip compat [on|off]                     上游兼容默认开启，关闭时清理兼容 Cookie 并记住设置
 gip check-google --ipv4 或 --ipv6        单独核验 Google 首页和香港站落地（联网，后台停止时）
 gip keywords [US]                       查看最近或指定国家的词库状态（离线）
 gip quality                             分线路查看请求完成率和地区核对结果（离线）
@@ -137,7 +137,9 @@ def runtime_environment(browser=False):
             raise SystemExit("运行目录不能是符号链接")
         directory.mkdir(mode=0o700, exist_ok=True)
     profile = HOME / "profile"
-    os.environ.update(HOME=str(profile), TMPDIR=str(HOME / "tmp"),
+    # Both foreground actions and supervisors restored by an update or boot
+    # pass through here. Standalone source invocations retain their old default.
+    os.environ.update(HOME=str(profile), TMPDIR=str(HOME / "tmp"), GIP_COMPAT_DEFAULT="1",
                       PLAYWRIGHT_BROWSERS_PATH=str(HOME / "browsers"),
                       XDG_CACHE_HOME=str(profile / ".cache"), XDG_CONFIG_HOME=str(profile / ".config"),
                       XDG_DATA_HOME=str(profile / ".local/share"), XDG_STATE_HOME=str(profile / ".local/state"))
@@ -285,6 +287,9 @@ def install(browser=False):
     else:
         print("轻量环境已就绪。需要 Chromium 时可在菜单选 8。")
     print("安装完成，未启动后台任务。")
+    gip_compat.describe(STATE)
+    print(gip_compat.NOTICE)
+    print("可在菜单 23 或用 gip compat off 关闭并清理兼容 Cookie。")
 
 
 def has_browser_packages():
@@ -882,6 +887,9 @@ def manual_resume(args, active, control):
 def update_pause(base, *, save=None):
     """Quiesce only a live, validated job, after the worker reaches a safe boundary."""
     with _update_context(base) as active:
+        if gip_compat.update_notice(STATE) and sys.stdout.isatty():
+            print("5 秒后继续更新，按 Ctrl+C 可取消并保留原任务。", flush=True)
+            time.sleep(5)
         if lock(active):
             return None
         plan = history.read_json(HOME / resume.PLAN, private=True, limit=resume.LIMIT)

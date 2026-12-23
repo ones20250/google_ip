@@ -23,7 +23,7 @@ Google IP 地区检查
  18  检查更新（联网）                     19  一键更新并继续运行
  20  手动恢复上次任务（保留原截止时间）
  21  一键脱敏诊断（离线，可复制分享）    22  单独核验 Google 首页跳转（联网）
- 23  上游兼容模式（查看、开启、关闭并清理 Cookie）
+ 23  上游兼容模式（默认开启，查看、切换、清理 Cookie）
   0  退出菜单（后台继续运行）
 
 选项 10 和 13 会查询 ipify 和 ipwho.is。仅检查本机可用 gip identity --offline。
@@ -206,6 +206,8 @@ def _check_args(base: Path, background: bool, *, dual_stack: bool = False) -> li
     if background or mode != 1:
         print("自动搜索可能触发验证码或限流，也可能影响同一出口的其他用户。")
         if background:
+            print("菜单 23 可关闭默认的上游兼容模式。开启时可能向 Google 香港站发送同一搜索词，"
+                  "并在本机保存最长使用 24 小时的偏好 Cookie。授权的地图请求会在基准位置附近偏移。")
             print("一键安装版将运行参数（含手动坐标）存入本机私有文件。停止后可在 20 恢复或清除。自启开关见 17。")
             print("1 运行，普通 HTTP 地图请求不发送坐标（推荐）")
             print("2 运行，同意普通 HTTP 地图请求向 Google 发送坐标。请勿使用家庭住址。")

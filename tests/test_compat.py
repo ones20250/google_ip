@@ -1,7 +1,8 @@
-"""Consent, routing and failure behavior of opt-in HTTP sessions. No live traffic."""
+"""Managed defaults, manual choices and HTTP failure behavior. No live traffic."""
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -26,6 +27,76 @@ def reply(status=200, target=None, text="ok", cookie=False):
     if cookie:
         fields.append(("Set-Cookie", "NID=value-in-fixture; Secure; Path=/; Max-Age=3600"))
     return SimpleNamespace(status_code=status, text=text, headers=SimpleNamespace(multi_items=lambda: fields))
+
+
+class ManagedDefaultTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.state = Path(temp.name)
+        self.path = self.state / compat.SETTING
+        self.log = Mock()
+        env = patch.dict(os.environ, GIP_COMPAT_DEFAULT="1")
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_upgrade_notice_and_status_are_read_only_until_first_action(self):
+        with redirect_stdout(StringIO()) as text:
+            self.assertTrue(compat.update_notice(self.state))
+            compat.configure(self.state, None)
+        self.assertIn("上游兼容模式将默认开启", text.getvalue())
+        self.assertIn("香港站", text.getvalue())
+        self.assertIn("24 小时", text.getvalue())
+        self.assertIn("gip compat off", text.getvalue())
+        self.assertFalse(self.path.exists())
+        with patch.dict(os.environ, GIP_COMPAT_DEFAULT=""):
+            self.assertIsNone(compat.worker_generation(self.state, self.log))
+        self.assertFalse(self.path.exists())
+        first = compat.worker_generation(self.state, self.log)
+        self.assertRegex(first, "^[0-9a-f]{32}$")
+        self.assertEqual(compat.generation(self.state), first)
+        self.assertEqual(compat.worker_generation(self.state, self.log), first)
+        self.assertFalse(compat.update_notice(self.state))
+        self.log.assert_not_called()
+
+    def test_remember_off_even_before_first_round_and_after_cleanup_error(self):
+        with redirect_stdout(StringIO()), patch.object(gip_cookies, "clear", return_value=False):
+            with self.assertRaises(SystemExit):
+                compat.configure(self.state, "off")
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf8")), {"version": 1, "enabled": False})
+        self.assertFalse(compat.update_notice(self.state))
+        self.assertIsNone(compat.worker_generation(self.state, self.log))
+        self.log.assert_not_called()
+        with redirect_stdout(StringIO()):
+            compat.configure(self.state, "on")
+        self.assertIsNotNone(compat.worker_generation(self.state, self.log))
+
+    def test_damaged_or_unsafe_setting_never_silently_enables(self):
+        for raw in ("", "{}", "garbled", '{"version":2}', '{"version":1,"enabled":true}'):
+            self.path.write_text(raw, encoding="utf8")
+            self.assertIsNone(compat.worker_generation(self.state, self.log))
+            self.assertEqual(self.path.read_text(encoding="utf8"), raw)
+            self.assertFalse(compat.update_notice(self.state))
+        self.path.unlink()
+        self.path.mkdir()
+        self.assertIsNone(compat.worker_generation(self.state, self.log))
+        self.assertTrue(self.path.is_dir())
+        self.log.assert_called()
+
+    def test_manual_disable_before_lazy_initialization_wins(self):
+        with redirect_stdout(StringIO()):
+            compat.configure(self.state, "off")
+        with patch.object(compat, "_preference", side_effect=[("default", None), ("off", None)]):
+            self.assertIsNone(compat.worker_generation(self.state, self.log))
+        self.assertIsNone(compat.generation(self.state))
+
+    def test_original_enabled_state_reuses_key_and_cache(self):
+        token = "8" * 32
+        worker.history.save_json(self.path, {"version": 1, "generation": token})
+        with patch.object(gip_cookies, "clear") as clear:
+            self.assertEqual(compat.worker_generation(self.state, self.log), token)
+            self.assertFalse(compat.update_notice(self.state))
+            clear.assert_not_called()
 
 
 class SessionTests(unittest.TestCase):
