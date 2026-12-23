@@ -65,6 +65,58 @@ class WindowTest(unittest.TestCase):
             self.write(i, signals={"yt_music": {"source": source}})
         self.assertIn("YouTube Music 页面提示地区不可用 1  未找到国家字段 1  请求异常 1", self.show())
 
+    def test_followed_search_and_independent_homepage_keep_separate_denominators(self):
+        old = actions()
+        for key in gip_http.SEARCH_FOLLOWUPS:
+            del old["outcomes"]["search"][key]
+        self.write(2, requests=old)
+        summary = dict(attempted=0, succeeded=0, final_succeeded=0, planned=4, kinds={}, outcomes={}, events=[])
+        for followup in (dict(http=200, result="ok", cookie="private", url="private"),
+                         dict(http=200, result="ok", landing_only=True), dict(http=429, result="blocked")):
+            gip_http.count_action(summary, dict(kind="search", http=302, result="redirect", redirect=HK,
+                                                followup=followup))
+        gip_http.count_action(summary, dict(kind="search", http=200, result="ok"))
+        self.write(1, requests=summary)
+        full, redacted = self.show(), self.show(redacted=True)
+        for text in (full, redacted):
+            for label in ("跟随后 2xx 1/2", "其中跨域跟随 2", "独立首页 2xx 1/1",
+                          "访问受限 1", "跨域未跟随 1", "未知 2", "跳香港 4/5"):
+                self.assertEqual(text.count(label), 3)
+            self.assertNotIn("其他未确认跳转", text)
+        self.assertIn("搜索 首跳 2xx 1/5", full)
+        self.assertIn("最终确认 2xx 2/5", full)
+        self.assertIn("三路符合 US 0/2", full)
+        self.assertIn("搜索最终 2xx 2/5", redacted)
+        self.assertNotIn("US", redacted)
+        with redirect_stdout(StringIO()) as out:
+            history.quality(self.state)
+            history.report(self.state)
+        self.assertIn("搜索最终确认 2xx 2/4", out.getvalue())
+        self.assertIn("本组搜索成功 1/5", out.getvalue())
+        self.assertNotIn("private", out.getvalue().replace("private-exit", ""))
+
+    def test_all_verified_searches_still_show_followup_count(self):
+        summary = dict(attempted=0, succeeded=0, final_succeeded=0, planned=1, kinds={}, outcomes={}, events=[])
+        gip_http.count_action(summary, dict(kind="search", http=302, result="redirect", redirect=HK,
+                                            followup=dict(http=200, result="ok")))
+        self.write(1, requests=summary)
+        with redirect_stdout(StringIO()) as output:
+            history.quality(self.state)
+        self.assertIn("跟随后 2xx 1/1", output.getvalue())
+        self.assertIn("搜索最终确认 2xx 1/1", output.getvalue())
+        self.assertIn("Google 独立判断 符合 US 0  不符 0  未知 1", self.show())
+
+    def test_only_opted_in_samples_in_compat_ratio(self):
+        self.write(4, requests=actions())
+        batch = dict(actions(), compat=True)
+        gip_http.count_action(batch, dict(kind="search", http=302, result="redirect", redirect=HK,
+                                         followup=dict(http=200, result="ok")))
+        batch["planned"] += 1
+        self.write(1, requests=batch)
+        for redacted in (True, False):
+            self.assertIn("仅兼容模式搜索最终 2xx 1/2", self.show(redacted=redacted))
+        self.assertIn("搜索最终 2xx 1/3", self.show(redacted=True))
+
     def show(self, *, redacted=False):
         with patch("socket.socket", side_effect=AssertionError), redirect_stdout(StringIO()) as capture:
             gip_windows.show(self.state, now=NOW, redacted=redacted)

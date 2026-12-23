@@ -3,6 +3,7 @@ from collections import Counter, deque
 from datetime import datetime, timezone, timedelta
 
 import gip_history as history
+import gip_compat
 import gip_windows
 
 
@@ -104,6 +105,7 @@ def diagnose(state, *, idle, halted, stopping):
     status = ("已保护停止" if halted else "未运行") if idle else ("正在停止" if stopping else "运行中")
     print("=== gip 脱敏诊断（本地离线）===")
     print("后台", status, "｜ 下列统计可能包含历史任务，不含原始日志和位置参数。")
+    gip_compat.describe(state)
     info = history.read_health(state)
     if "dual" in info:
         for v in ("4", "6"):

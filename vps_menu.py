@@ -23,12 +23,13 @@ Google IP 地区检查
  18  检查更新（联网）                     19  一键更新并继续运行
  20  手动恢复上次任务（保留原截止时间）
  21  一键脱敏诊断（离线，可复制分享）    22  单独核验 Google 首页跳转（联网）
+ 23  上游兼容模式（查看、开启、关闭并清理 Cookie）
   0  退出菜单（后台继续运行）
 
 选项 10 和 13 会查询 ipify 和 ipwho.is。仅检查本机可用 gip identity --offline。
 选项 13 在浏览器出口一致时自动适配临时会话的语言和时区，不改系统设置。
 选项 3、10、12 不启动浏览器。按 8 安装 Chromium 后，可在 2 或 13 手动使用。
-后台运行时可直接选 10、11、15、16、17、18、19、21。选项 2、8、13、14、22 仅在后台停止时可用。
+后台运行时可直接选 10、11、15、16、17、18、19、21、23。选项 2、8、13、14、22 仅在后台停止时可用。
 按国家或地区查看词库状态，可在终端输入 gip keywords US（以美国为例）。"""
 
 _COMMANDS = {
@@ -280,6 +281,13 @@ def menu(base: Path) -> None:
                 if version not in ("1", "2"):
                     continue
                 args = ["check-google", "--ipv4" if version == "1" else "--ipv6"]
+            elif choice == "23":
+                if subprocess.run([*command, "compat"], check=False).returncode:
+                    continue
+                choice_compat = input("1 开启并同意上述请求和本地保存   2 关闭并清理 Cookie   其他键返回 > ").strip()
+                if choice_compat not in ("1", "2"):
+                    continue
+                args = ["compat", "on" if choice_compat == "1" else "off"]
             elif choice in _COMMANDS:
                 args = _COMMANDS[choice]
             else:

@@ -34,7 +34,7 @@ class VpsLinuxTest(unittest.TestCase):
         self.project.mkdir()
         for filename in ("vps.sh", "vps.py", "vps_children.py", "vps_source.py", "vps_menu.py",
                          "vps_launcher.py", "vps_libs.py", "identity_state.py", "gip_history.py", "gip_http.py",
-                         "gip_windows.py", "gip_logs.py", "gip_diagnostics.py", "vps_memory.py",
+                         "gip_windows.py", "gip_logs.py", "gip_diagnostics.py", "gip_compat.py", "gip_cookies.py", "vps_memory.py",
                          "vps_resume.py"):
             shutil.copyfile(ROOT / filename, self.project / filename)
         (self.project / "regions.json").write_text('{"regions":[{"code":"JP-Tokyo"}]}')

@@ -281,6 +281,10 @@ def main(argv=()) -> int:
         print("任务定位国家  " if task["mode"] == "ip" else "任务配置国家  ", task["country"])
         expected = task.get("expected_country")
         print("任务期望国家  ", expected or ("未指定" if "expected_country" in task else "旧版摘要未记录"))
+        profile = identity_state.profile_label(task.get("profile"))
+        print("任务传输预设  ", profile or "摘要未记录有效预设")
+        if profile and task["profile"] != "standard":
+            print("预设仅表示最近一轮常规请求的配置，未实测后台 UA 或 TLS 指纹。")
         language = task["language"]
         source = task["source"]
         if not args.offline:
@@ -312,11 +316,13 @@ def main(argv=()) -> int:
         checks.compare("内容语言标签地区与配置国家", tag_country == target)
     try:
         actual = _http_identity(language)
+        print("标准 HTTP 客户端回环自检")
         print("配置 UA       ", reanchor.HTTP_USER_AGENT)
         print("配置语言      ", language or "未指定")
-        print("本机实测 UA   ", actual["ua"])
+        match = actual["ua"] == reanchor.HTTP_USER_AGENT
+        print("本机实测 UA   ", reanchor.HTTP_USER_AGENT if match else "与标准配置不同，已隐藏")
         print("本机实测语言  ", actual["language"] or "未发送")
-        checks.compare("HTTP UA 与配置", actual["ua"] == reanchor.HTTP_USER_AGENT)
+        checks.compare("HTTP UA 与配置", match)
         observed_tag = preferred_language(actual["language"])
         checks.compare("HTTP 语言与配置", actual["language"] == language if content_tag and observed_tag else None)
     except Exception:

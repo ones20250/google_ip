@@ -5,6 +5,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 REDIRECTS = (301, 302, 303, 307, 308)
 CONSENT_HOSTS = ("consent.google.com", "consent.youtube.com")
 MAX_EVENTS = 32
+MAX_FOLLOWUPS = 2
 KINDS = {"search": "搜索", "maps": "地图", "news": "新闻", "eco": "其他", "netprobe": "连通检查"}
 _HOSTS = frozenset((*CONSENT_HOSTS, "accounts.google.com", "google.com", "www.google.com",
                     "news.google.com", "music.youtube.com", "www.youtube.com", "about.google",
@@ -141,7 +142,7 @@ def news_target(url, headers):
 
 
 def _ordinary_redirect(kind, url, headers, info):
-    """Narrow classification for continuing independent probes. Never follow a search."""
+    """This classification only decides whether independent probes can continue."""
     if kind == "news" and info["reason"] == "same_path":
         return _news_edition(url, headers, observe_only=True) is not None
     if kind != "search" or not is_hk(info):
@@ -195,12 +196,41 @@ def describe(event):
     return label
 
 
+def _chain(item):
+    """Bound historical data as well as live observations."""
+    path = [item]
+    for _ in range(MAX_FOLLOWUPS):
+        if path[-1].get("result") == "blocked" or path[-1].get("landing_only") is True:
+            break
+        nxt = path[-1].get("followup")
+        if not isinstance(nxt, dict):
+            break
+        path.append(nxt)
+    return path
+
+
+def last_event(item):
+    return _chain(item)[-1]
+
+
+def _cross_followed(item):
+    info = item.get("redirect")
+    return (item.get("cross_followed") is True
+            or isinstance(info, dict) and info.get("reason") in ("regional", "other_google"))
+
+
 def describe_action(item):
+    path = _chain(item)
     label = describe(item)
-    checked = item.get("followup")
-    if isinstance(checked, dict):
-        label += "，同站校验 " + describe(checked)
-    elif item.get("result") == "redirect":
+    for current, nxt in zip(path, path[1:]):
+        if nxt.get("landing_only") is True:
+            step = "独立核验首页（不计搜索成功）"
+        elif item.get("kind") == "news":
+            step = "同站校验"
+        else:
+            step = "跨站跟随" if _cross_followed(current) else "同站跟随"
+        label += f"，{step} " + describe(nxt)
+    if path[-1].get("result") == "redirect":
         label += "，未跟随"
     if item.get("edition_reused") is True:
         label += "（本轮复用已核验的新闻地址）"
@@ -222,10 +252,11 @@ def known_response(item):
 
 _TOTALS = ("final_succeeded", "unresolved", "hk", "ceid", "checked", "verified", "known_target")
 _SEARCH_ERRORS = ("cross_origin", "error", "http_error", "blocked")
+SEARCH_FOLLOWUPS = ("cross_followed", "landing_only", "landing_ok")
 
 
 def _search_result(item):
-    """Search never follows redirects. A refusal always takes precedence."""
+    """Classify the terminal response, giving a refusal precedence over status."""
     result = item.get("result")
     status = item.get("http")
     if type(status) is not int:
@@ -252,8 +283,9 @@ def search_breakdown(summary, counts, outcome):
     n, ok = counts["attempted"], counts["succeeded"]
     if outcome is not None and all(type(outcome.get(k)) is int and outcome[k] >= 0 for k in _SEARCH_ERRORS):
         failed = sum(outcome[k] for k in ("error", "http_error", "blocked"))
-        if (outcome["cross_origin"] <= min(outcome["unresolved"], outcome["known_target"])
-                and failed + outcome["unresolved"] == n - ok):
+        if (outcome["cross_origin"] <= min(outcome["unresolved"] - outcome.get("landing_ok", 0),
+                                           outcome["known_target"])
+                and failed + outcome["unresolved"] == n - outcome["final_succeeded"]):
             return {k: outcome[k] for k in (*_SEARCH_ERRORS, "unresolved")}
     events = summary.get("events")
     if not isinstance(events, list):
@@ -275,8 +307,14 @@ def count_action(summary, item):
     """Count one logical action regardless of how many responses were observed."""
     kind = item["kind"]
     first_ok = item["result"] == "ok"
-    last = item.get("followup", item)
-    done = last["result"] == "ok"
+    path = _chain(item)
+    last = path[-1]
+    landing = kind == "search" and len(path) > 1 and last.get("landing_only") is True
+    # An actual search follow-up may itself redirect to a homepage. Track
+    # that request in both buckets, but never credit homepage 2xx as a search.
+    followed = path[:-2] if landing else path[:-1]
+    checked = bool(followed)
+    done = last["result"] == "ok" and not landing
     counts = summary["kinds"].setdefault(kind, dict(attempted=0, succeeded=0, redirected=0, http_302=0))
     counts["attempted"] += 1
     counts["succeeded"] += int(first_ok)
@@ -285,21 +323,35 @@ def count_action(summary, item):
     summary["attempted"] += 1
     summary["succeeded"] += int(first_ok)
     summary["final_succeeded"] += int(done)
-    # The diagnostic event list is truncated. Check every response, including
-    # the optional same-origin verification, before counting this action.
-    if item.get("ordinary_302") and last.get("ordinary_302"):
+    # An independent homepage can never complete a search. Only an unblocked
+    # 2xx there leaves an otherwise ordinary redirect chain eligible for probes.
+    if landing:
+        ordinary = last["result"] == "ok" and all(
+            hop["result"] == "redirect" and hop["http"] == 302
+            and (hop.get("ordinary_302") is True
+                 or hop.get("redirect", {}).get("reason") in ("same_path", "same_origin"))
+            for hop in path[:-1])
+    else:
+        ordinary = all(hop.get("ordinary_302") is True for hop in path)
+    if ordinary:
         summary["ordinary_302"] = summary.get("ordinary_302", 0) + 1
     totals = summary["outcomes"].setdefault(kind, dict.fromkeys(_TOTALS, 0))
     totals["known_target"] += int(known_response(item))
     totals["final_succeeded"] += int(done)
-    totals["unresolved"] += int(item["result"] == "redirect" and last["result"] in ("redirect", "error"))
+    pending = (last["result"] == "redirect" or landing and last["result"] == "ok"
+               or kind != "search" and last["result"] == "error")
+    totals["unresolved"] += int(item["result"] == "redirect" and pending)
     info = item.get("redirect", {})
     totals["hk"] += int(kind == "search" and is_hk(info))
     totals["ceid"] += int(kind == "news" and info.get("ceid_added") is True)
-    totals["checked"] += int("followup" in item)
-    totals["verified"] += int("followup" in item and done)
+    totals["checked"] += int(checked)
+    totals["verified"] += int(checked and done)
     if kind == "search":
-        result = _search_result(item)
+        crossed = any(_cross_followed(hop) for hop in followed)
+        totals["cross_followed"] = totals.get("cross_followed", 0) + int(crossed)
+        totals["landing_only"] = totals.get("landing_only", 0) + int(landing)
+        totals["landing_ok"] = totals.get("landing_ok", 0) + int(landing and last["result"] == "ok")
+        result = _search_result(last)
         for key in _SEARCH_ERRORS:
             totals[key] = totals.get(key, 0) + int(result == key)
     if len(summary["events"]) < MAX_EVENTS:
@@ -317,9 +369,16 @@ def outcome(summary, kind, counts):
     if (type(redirects) is not int or not 0 <= redirects <= n - ok
             or not max(ok, data["hk"], data["ceid"]) <= data["known_target"] <= n
             or data["final_succeeded"] != ok + data["verified"]
-            or data["verified"] > data["checked"] or data["checked"] > min(1, data["ceid"])
+            or data["verified"] > data["checked"] or data["checked"] > min(redirects, data["known_target"])
+            or kind == "news" and data["checked"] > min(1, data["ceid"])
             or data["unresolved"] + data["verified"] > redirects
             or data["hk"] > (redirects if kind == "search" else 0)
             or data["ceid"] > (redirects if kind == "news" else 0)):
         return None
+    if kind == "search" and (data["checked"] or any(key in data for key in SEARCH_FOLLOWUPS)):
+        if (not all(type(data.get(k)) is int and data[k] >= 0 for k in SEARCH_FOLLOWUPS)
+                or data["cross_followed"] > data["checked"]
+                or data["landing_only"] + data["verified"] > min(redirects, data["known_target"])
+                or data["landing_ok"] > min(data["landing_only"], data["unresolved"])):
+            return None
     return data

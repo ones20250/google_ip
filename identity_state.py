@@ -10,6 +10,21 @@ import tempfile
 
 NAME = "active-identity.json"
 FAMILIES = {"4": "active-identity-4.json", "6": "active-identity-6.json"}
+# Only the local identifier is saved. Never serialize a UA, a device pool or
+# untrusted display text from an optional transport.
+_PROFILES = {
+    "standard": "标准 HTTP",
+    "win-chrome": "上游内置 Chrome（Windows）",
+    "mac-chrome": "上游内置 Chrome（macOS）",
+    "android-chrome": "上游内置 Chrome（Android）",
+    "iphone-safari": "上游内置 Safari（iOS）",
+    "win-firefox": "上游内置 Firefox（Windows）",
+    "mac-safari": "上游内置 Safari（macOS）",
+}
+
+
+def profile_label(profile):
+    return _PROFILES.get(profile) if isinstance(profile, str) else None
 
 
 def clear_family(directory, family):
@@ -28,11 +43,13 @@ def _valid_expected(value):
     return value is None or (isinstance(value, str) and re.fullmatch(r"[A-Z]{2}", value) is not None)
 
 
-def publish(directory: Path, region, exit_id, family):
+def publish(directory: Path, region, exit_id, family, *, profile="standard"):
     import reanchor
     expected = region.get("expected_country")
     if not _valid_expected(expected):
         raise ValueError("期望国家代码无效")
+    if not profile_label(profile):
+        raise ValueError("未知的任务传输预设")
     record = {
         "observed": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "country": reanchor.geo_code(region),
@@ -42,6 +59,7 @@ def publish(directory: Path, region, exit_id, family):
         "source": region["language_source"],
         "exit_id": exit_id,
         "family": family,
+        "profile": profile,
     }
     # Never serialize coordinates, IP, interface, cookies or the full command line.
     if directory.is_symlink():
@@ -87,6 +105,7 @@ def _read(directory, name):
                 return None
             data = json.loads(stream.read(1025))
         if (not isinstance(data, dict) or data["family"] not in ("4", "6")
+                or ("profile" in data and not profile_label(data["profile"]))
                 or data["mode"] not in ("manual", "preset", "ip")
                 or data["source"] not in ("manual", "country", "preset", "fallback")
                 or not re.fullmatch(r"[A-Z]{2}", data["country"])

@@ -16,6 +16,82 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
 
 
 class RedirectTest(unittest.TestCase):
+    def test_search_followups_count_only_terminal_outcome_and_keep_first_hop(self):
+        src = "https://www.google.com/search?q=private"
+        hk = "https://www.google.com.hk/search?q=private"
+        def redirected():
+            return gip_http.event("search", src, 302, {"location": hk}, False)
+
+        summary = dict(attempted=0, succeeded=0, final_succeeded=0, kinds={}, outcomes={}, events=[])
+        item = redirected()
+        next_hop = gip_http.event("search", hk, 302, {"location": "?q=private&hl=en"}, False)
+        item["followup"] = next_hop
+        next_hop["followup"] = gip_http.event("search", hk, 200, {"Set-Cookie": "private"}, False)
+        self.assertIs(gip_http.last_event(item), next_hop["followup"])
+        self.assertIn("跨站跟随 HTTP 302", gip_http.describe_action(item))
+        self.assertIn("同站跟随 HTTP 200", gip_http.describe_action(item))
+        self.assertNotIn("未跟随", gip_http.describe_action(item))
+        gip_http.count_action(summary, item)
+        for event in (dict(http=0, result="error"), gip_http.event("search", hk, 503, {}, False),
+                      gip_http.event("search", hk, 429, {}, True), gip_http.event("search", hk, 200, {}, True),
+                      gip_http.event("search", hk, 302, {"location": "//consent.google.com/"}, True),
+                      gip_http.event("search", hk, 302, {"location": src}, False),
+                      gip_http.event("search", hk, 302, {}, False)):
+            gip_http.count_action(summary, dict(redirected(), followup=event))
+        gip_http.count_action(summary, redirected())
+        gip_http.count_action(summary, gip_http.event("search", src, 200, {}, False))
+        counts = summary["kinds"]["search"]
+        outcome = gip_http.outcome(summary, "search", counts)
+        self.assertEqual(counts, dict(attempted=10, succeeded=1, redirected=9, http_302=9))
+        self.assertEqual((outcome["checked"], outcome["cross_followed"], outcome["verified"]), (8, 8, 1))
+        self.assertEqual((outcome["hk"], summary["ordinary_302"], summary["final_succeeded"]), (9, 1, 2))
+        self.assertEqual(gip_http.search_breakdown(summary, counts, outcome),
+                         dict(cross_origin=2, error=1, http_error=1, blocked=3, unresolved=3))
+        self.assertNotIn("private", json.dumps(summary))
+        for invalid in (dict(checked=0), dict(cross_followed=9), dict(verified=True), dict(landing_ok=1)):
+            bad = dict(summary, outcomes={"search": dict(outcome, **invalid)})
+            self.assertIsNone(gip_http.outcome(bad, "search", counts))
+
+    def test_homepage_verification_is_never_a_search_or_country(self):
+        src = "https://www.google.com/search?q=private"
+        hk = "https://www.google.com.hk/"
+        for second in (False, True):
+            for status, result in ((200, "ok"), (200, "blocked"), (429, "blocked"), (0, "error")):
+                with self.subTest(second=second, result=result):
+                    summary = dict(attempted=0, succeeded=0, final_succeeded=0, kinds={}, outcomes={}, events=[])
+                    location = hk + "search?q=private" if second else hk
+                    item = gip_http.event("search", src, 302, {"Location": location}, False)
+                    if second:
+                        item["followup"] = gip_http.event("search", location, 302, {"Location": "/"}, False)
+                    final = dict(http=status, result=result, landing_only=True)
+                    gip_http.last_event(item)["followup"] = final
+                    gip_http.count_action(summary, item)
+                    counts = summary["kinds"]["search"]
+                    data = gip_http.outcome(summary, "search", counts)
+                    self.assertEqual((summary["attempted"], summary["final_succeeded"]), (1, 0))
+                    self.assertEqual((data["checked"], data["verified"], data["landing_only"]), (int(second), 0, 1))
+                    self.assertEqual(data["landing_ok"], int(result == "ok"))
+                    self.assertEqual(summary.get("ordinary_302", 0), int(result == "ok"))
+                    detail = gip_http.search_breakdown(summary, counts, data)
+                    self.assertEqual(detail["unresolved" if result == "ok" else result], 1)
+                    self.assertIn("独立核验首页（不计搜索成功）", gip_http.describe_action(item))
+
+    def test_non_search_followup_can_complete_multiple_actions(self):
+        summary = dict(attempted=0, succeeded=0, final_succeeded=0, kinds={}, outcomes={}, events=[])
+        for _ in range(2):
+            item = gip_http.event("maps", "https://www.google.com/maps", 302, {"Location": "/maps/"}, False)
+            item["followup"] = dict(http=200, result="ok")
+            gip_http.count_action(summary, item)
+        data = gip_http.outcome(summary, "maps", summary["kinds"]["maps"])
+        self.assertEqual((data["checked"], data["verified"], data["final_succeeded"]), (2, 2, 2))
+
+    def test_malformed_history_cannot_override_a_refusal_or_landing(self):
+        for stop in (dict(http=429, result="blocked"), dict(http=200, result="ok", landing_only=True)):
+            stop["followup"] = dict(http=204, result="ok")
+            first = dict(kind="search", http=302, result="redirect", followup=stop)
+            self.assertIs(gip_http.last_event(first), stop)
+            self.assertNotIn("HTTP 204", gip_http.describe_action(first))
+
     def test_search_errors_are_separate_from_cross_domain_and_unknown_after_truncation(self):
         summary = dict(attempted=0, succeeded=0, final_succeeded=0, kinds={}, outcomes={}, events=[])
         for _ in range(gip_http.MAX_EVENTS+1):

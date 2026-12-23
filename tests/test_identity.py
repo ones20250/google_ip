@@ -142,10 +142,27 @@ class IdentityTest(unittest.TestCase):
     def test_http_only_keeps_differences_and_incomplete_results(self):
         self.assertEqual(self.report(http=HEADERS), 3)
         self.assertIn("HTTP UA 与配置    有差异", self.output)
+        self.assertNotIn(HEADERS["ua"], self.output)
         self.assertEqual(self.report(active=True, argv=["--ipv6"]), 4)
         self.assertIn("IPv6", self.output)
         self.assertEqual(self.report(point=identity.ip_location.ExitMismatch("出口不符")), 3)
         self.assertEqual(self.report(point=identity.ip_location.LocationError("限流")), 4)
+
+    def test_task_transport_profile_is_not_the_standard_loopback_ua(self):
+        task = {"mode": "ip", "family": "6", "observed": "2026-12-20T08:00:00+00:00",
+                "country": "US", "language": "en-US", "source": "preset",
+                "exit_id": identity.hashlib.sha256(b"2001:db8::8").hexdigest()[:16]}
+        for profile, label in (({}, "摘要未记录有效预设"),
+                               ({"profile": "standard"}, "标准 HTTP"),
+                               ({"profile": "iphone-safari"}, "上游内置 Safari（iOS）"),
+                               ({"profile": "private"}, "摘要未记录有效预设")):
+            with self.subTest(label=label):
+                self.assertEqual(self.report(task={**task, **profile}, argv=["--ipv6"]), 0)
+                self.assertIn("任务传输预设   " + label, self.output)
+                self.assertIn("标准 HTTP 客户端回环自检", self.output)
+                self.assertIn("HTTP UA 与配置    一致", self.output)
+                self.assertNotIn("private", self.output)
+                self.assertEqual("未实测后台 UA 或 TLS 指纹" in self.output, profile.get("profile") == "iphone-safari")
 
     def test_missing_or_ambiguous_http_language_does_not_certify_agreement(self):
         for language in ("", "*", "en-US,fr", "en-US;q=0", "en;q=1.5"):

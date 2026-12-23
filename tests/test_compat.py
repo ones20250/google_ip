@@ -1,0 +1,181 @@
+"""Consent, routing and failure behavior of opt-in HTTP sessions. No live traffic."""
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    import gip_compat as compat
+    import gip_cookies
+    import reanchor as worker
+    import reanchor_upstream as upstream
+
+
+SEARCH = "https://www.google.com/search?q=sample+word&hl=en&gl=US"
+HK = "https://www.google.com.hk"
+IP = "8.8.8.8"
+
+
+def reply(status=200, target=None, text="ok", cookie=False):
+    fields = [("Location", target)] if target else []
+    if cookie:
+        fields.append(("Set-Cookie", "NID=value-in-fixture; Secure; Path=/; Max-Age=3600"))
+    return SimpleNamespace(status_code=status, text=text, headers=SimpleNamespace(multi_items=lambda: fields))
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+        self.region = worker.load_regions()["US-Los_Angeles"]
+        self.args = SimpleNamespace(exit_id="exit", ip_version="4", route="dual", share_coordinates=False)
+        self.output = StringIO()
+        stdout = redirect_stdout(self.output)
+        stdout.__enter__()
+        self.addCleanup(stdout.__exit__, None, None, None)
+        self.assertIsNone(compat.generation(self.state))
+        compat.configure(self.state, "on")
+        self.token = compat.generation(self.state)
+        self.assertTrue(self.token)
+        self.client = Mock()
+        curl = patch.multiple(worker, create=True, STATE_DIR=self.state, HAVE_CFFI=True, cffi_requests=self.client,
+                              CurlOpt=SimpleNamespace(PROXY="proxy", IPRESOLVE="family"),
+                              CurlIpResolve=SimpleNamespace(V4=4, V6=6))
+        curl.start()
+        self.addCleanup(curl.stop)
+
+    def session(self):
+        return compat.Session(self.state, self.token, IP, self.region, self.args)
+
+    def test_opt_out_revokes_inflight_saves_and_can_be_repeated(self):
+        compat.configure(self.state, "on")
+        self.assertEqual(compat.generation(self.state), self.token)
+        previous = self.session()
+        transport = worker.Transport(ip_version="4")
+        transport.session, transport._jars = previous, previous.jars
+        self.client.get.return_value = reply(cookie=True)
+        transport.get(SEARCH, cookies=True)
+        self.assertTrue(previous.save())
+        cache = self.state / gip_cookies.FILE
+        self.assertTrue(cache.is_file())
+        for _ in range(2):
+            compat.configure(self.state, "off")
+            self.assertIsNone(compat.generation(self.state))
+            self.assertTrue(previous.save())
+            self.assertFalse(cache.exists())
+        compat.configure(self.state, "on")
+        self.assertNotEqual(compat.generation(self.state), self.token)
+        self.assertTrue(previous.save())
+        self.assertFalse(cache.exists())
+
+    def test_upstream_pool_is_scoped_and_location_requires_consent(self):
+        pool = upstream.persona_pool_for_ip(IP)
+        self.assertEqual(len(pool), 3)
+        with patch.object(upstream, "pick_persona", return_value=pool[0]) as select:
+            normal = self.session()
+            select.assert_called_once_with(pool)
+            self.assertEqual((normal.name, normal.preset, normal.ua, normal.platform), pool[0][1:])
+            self.assertIsNone(normal.point)
+            self.assertIs(normal.map_region(self.region), self.region)
+            self.args.share_coordinates = True
+            changed = self.session()
+            self.assertNotEqual(changed.key, normal.key)
+            self.assertEqual(changed.point, upstream.home_for_ip(IP, self.region))
+            actual = changed.map_region(self.region)
+            for k, value in zip(("lat", "lon"), changed.point):
+                self.assertLessEqual(abs(actual[k] - value), 0.000101)
+            self.args.share_coordinates = False
+            for field, value in (("route", "fixed"), ("ip_version", "6"), ("exit_id", "other")):
+                with patch.object(self.args, field, value):
+                    self.assertNotEqual(normal.key, self.session().key)
+            with patch.dict(self.region, {"code": "CUSTOM-somewhere"}):
+                self.assertNotEqual(normal.key, self.session().key)
+        with patch.object(upstream, "pick_persona", return_value=pool[1]):
+            self.assertNotEqual(normal.key, self.session().key)
+
+    def test_redirect_targets_rebuilt_or_rejected(self):
+        def target(value):
+            return compat.follow_target("search", SEARCH, SEARCH, {"Location": value})
+
+        path = "/search?q=sample%20word"
+        self.assertEqual(target(HK + path + "&gws_rd=cr&ei=private&ved=id"),
+                         (HK + "/search?q=sample+word&gws_rd=cr", False))
+        self.assertEqual(target(HK + "/?q=private"), (HK + "/", True))
+        for value in ("http://www.google.com.hk" + path, "https://www.google.com.hk.example" + path,
+                      "https://other@www.google.com.hk" + path, HK + ":8443" + path, HK + "/sorry",
+                      HK + "/search?q=changed", HK + path + "&q=sample+word", HK + path + "&gl=HK",
+                      HK + path + "&next=https://example.org", HK + path + "#fragment",
+                      HK + path + "&%FF", HK + path + "&url=a", HK + path + "\n"):
+            with self.subTest(value=value):
+                self.assertIsNone(target(value))
+        maps = "https://www.google.com/maps/search/test/@34,-118,17z?hl=en&gl=US"
+        self.assertIsNone(compat.follow_target("maps", maps, maps, {"location": maps.replace(".com", ".com.hk")}))
+        self.assertIsNone(compat.follow_target("maps", maps, maps, {"location": maps.replace("34", "50")}))
+
+    def test_redirect_loop_and_depth_limit(self):
+        t = worker.Transport(ip_version="4")
+        t.session = self.session()
+        for second, expected in ((SEARCH, 2), (HK + "/search?q=sample+word&hl=en", 3)):
+            self.client.get.reset_mock()
+            self.client.get.side_effect = [reply(302, HK + "/search?q=sample+word"), reply(302, second),
+                                           reply(302, SEARCH + "&gws_rd=cr")]
+            event, fields = worker._action_response(t, "search", SEARCH, {})
+            worker._follow_action(t, "search", SEARCH, {}, event, fields)
+            self.assertEqual(self.client.get.call_count, expected)
+            self.assertEqual(worker.gip_http.last_event(event)["result"], "redirect")
+
+    def run_worker(self, responses, ips):
+        self.client.get.reset_mock()
+        self.client.get.side_effect = responses
+        with patch.object(worker, "public_ip", side_effect=ips), \
+                patch.object(worker, "load_keywords", return_value=(["sample word"], "seed")), \
+                patch.object(compat.Session, "kind", return_value="search"), \
+                patch.object(worker, "pick_kind", return_value="search"), patch.object(worker.time, "sleep"), \
+                patch.object(sys, "argv", ["worker", "run", "--ipv4", "--actions", "1", "--region", "US-Los_Angeles"]):
+            worker.main()
+
+    def test_protect_on_followed_refusal_and_exit_change(self):
+        for last in (reply(429), reply(302, "https://consent.google.com/"), reply(403),
+                     reply(text="unusual traffic from your computer network")):
+            with self.assertRaises(SystemExit) as stopped:
+                self.run_worker([reply(302, HK + "/search?q=sample+word", cookie=True), last], [IP])
+            self.assertEqual(stopped.exception.code, 3)
+            self.assertEqual(self.client.get.call_count, 2)
+            self.assertFalse((self.state / gip_cookies.FILE).exists())
+        with self.assertRaises(SystemExit) as stopped:
+            self.run_worker([reply(cookie=True)], [IP, "1.1.1.1"])
+        self.assertEqual(stopped.exception.code, 3)
+        self.assertFalse((self.state / gip_cookies.FILE).exists())
+
+    def test_compat_success_does_not_replace_independent_probe(self):
+        probes = [reply(302, HK + "/"), reply(text='{"INNERTUBE_CONTEXT_GL":"US"}'),
+                  reply(text="Not available in your country")]
+        self.run_worker([reply(302, HK + "/search?q=sample+word", cookie=True), reply(), *probes], [IP] * 3)
+        calls = self.client.get.call_args_list
+        self.assertEqual(len(calls), 5)
+        self.assertIn("impersonate", calls[0].kwargs)
+        self.assertNotIn("Cookie", calls[1].kwargs["headers"])
+        self.assertNotIn("Referer", calls[1].kwargs["headers"])
+        for call in calls[2:]:
+            self.assertNotIn("impersonate", call.kwargs)
+            self.assertEqual(call.kwargs["headers"], {"User-Agent": worker.HTTP_USER_AGENT})
+        raw = (self.state / worker.history.HISTORY).read_text(encoding="utf-8")
+        record = json.loads(raw)
+        self.assertEqual(record["requests"]["final_succeeded"], 1)
+        self.assertEqual(record["requests"]["succeeded"], 0)
+        self.assertEqual(record["verdict"], "PARTIAL")
+        self.assertFalse(record["jump"])
+        self.assertTrue((self.state / gip_cookies.FILE).is_file())
+        for text in (raw, self.output.getvalue(), (self.state / "reanchor.log").read_text(encoding="utf-8")):
+            for secret in ("sample", "value-in-fixture", self.token):
+                self.assertNotIn(secret, text)
+        compat.configure(self.state, "off")
+        self.run_worker([reply(cookie=True), *probes], [IP] * 3)
+        self.assertNotIn("impersonate", self.client.get.call_args_list[0].kwargs)
+        self.assertFalse((self.state / gip_cookies.FILE).exists())

@@ -3,7 +3,7 @@
 """
 Google IP 地区核对工具，基于 IP-Sentinel 的 Google 模块。
 
-常规 HTTP 请求使用工具自己的标识。浏览器核验在独立 Chromium 中运行。
+默认 HTTP 请求使用工具自己的标识。上游兼容模式只改变常规动作，独立探针仍用标准客户端。
 fingerprint 是第三方预设测试，结果仅描述测试请求。
 
 用法：
@@ -51,6 +51,7 @@ import ip_location
 import gip_history as history
 import gip_http
 import gip_keywords
+import gip_compat
 STATE_DIR = Path(os.environ.get("REANCHOR_HOME", Path.home() / ".ip-reanchor"))
 TIMEOUT = 15
 PAGE_BYTES = 8 * 1024 * 1024
@@ -95,7 +96,7 @@ class ResponseTooLarge(Exception):
 
 
 class Transport:
-    """常规 HTTP 客户端。仅显式启用 Cookie 的请求共享本实例内同源的临时状态。"""
+    """每个来源单独管理 Cookie。只有兼容会话可加载和保存受限的跨轮偏好。"""
 
     def __init__(self, interface: str | None = None, ip_version: str | None = None,
                  *, trust_env: bool = True, body_limit=None, timeout=None):
@@ -105,6 +106,8 @@ class Transport:
         self.body_limit = body_limit
         self.timeout = TIMEOUT if timeout is None else timeout
         self._jars = {}
+        self.session = None
+        self.previous_origin = None
         self.final_url = ""
 
     def get(self, url, headers=None, cookies=False, allow_redirects=True):
@@ -114,6 +117,10 @@ class Transport:
         if any(not isinstance(v, str) or not v.isprintable() for v in headers.values()):
             raise ValueError("请求头含无效字符")
         headers["User-Agent"] = HTTP_USER_AGENT
+        if self.session is not None:
+            headers["User-Agent"] = self.session.ua
+            if origin[0] == "https" and origin == self.previous_origin and origin[2] is None:
+                headers["Referer"] = "https://" + origin[1] + "/"
         jar = None
         if cookies is True and origin[0] == "https":
             jar = self._jars.setdefault(origin, CookieJar())
@@ -142,6 +149,10 @@ class Transport:
             if req.has_header("Cookie"):
                 request_headers["Cookie"] = req.get_header("Cookie")
             kw = dict(headers=request_headers, allow_redirects=False, timeout=self.timeout)
+            if self.session is not None:
+                # One of the six bundled profiles. Do not add another set of
+                # default client hints that may describe a different platform.
+                kw.update(impersonate=self.session.preset, default_headers=False)
             if self.interface:
                 kw["interface"] = self.interface
             opts = _ipresolve(self.ip_version) or {}
@@ -939,11 +950,40 @@ def _action_response(transport, kind, url, headers):
         return {"kind": kind, "http": 0, "result": "error", "error": type(error).__name__}, {}
 
 
+def _follow_action(t, kind, url, headers, event, received):
+    """Never hand a remote Location to curl or carry the first host's headers across."""
+    visited = {url}
+    current = url
+    for _ in range(gip_compat.MAX_FOLLOWS):
+        if event["result"] != "redirect" or event["http"] != 302:
+            break
+        next_step = gip_compat.follow_target(kind, url, current, received)
+        if not next_step:
+            break
+        target, landing = next_step
+        if target in visited:
+            break
+        visited.add(target)
+        previous = _origin(current)
+        if previous != _origin(target):
+            event["cross_followed"] = True
+        t.previous_origin = previous
+        follow, received = _action_response(t, kind, target, headers)
+        event["followup"] = follow
+        current, event = target, follow
+        if landing:
+            follow["landing_only"] = True
+            break
+    return current
+
+
 def run_session(region, args, log, ip):
     ipv = args.ip_version
     fam = f"IPv{ipv}" if ipv else "系统默认"
     client = "curl_cffi" if HAVE_CFFI else "urllib"
-    log("INFO", f"出口标识 {args.exit_id} | 协议族 {fam} | HTTP 客户端 {client} | UA {HTTP_USER_AGENT}")
+    session = getattr(args, "_compat", None)
+    profile = f"上游兼容预设 {session.name}" if session else f"UA {HTTP_USER_AGENT}"
+    log("INFO", f"出口标识 {args.exit_id} | 协议族 {fam} | HTTP 客户端 {client} | {profile}")
 
     if args.dry_run:
         seed = BASE_DIR / "seed_keywords" / f"kw_{region['country']}.txt"
@@ -963,38 +1003,52 @@ def run_session(region, args, log, ip):
     summary["planned"] = total
     headers = {"Accept-Language": accept_language(region)}
     t = Transport(args.bind, ipv, body_limit=PAGE_BYTES)
+    if session:
+        t.session = session
+        t._jars = session.jars
+        summary["compat"] = True
     news_checked = False
     edition = None
 
     for i in range(1, total + 1):
-        kind = pick_kind()
+        kind = session.kind() if session else pick_kind()
         if kind == "maps" and random.random() < 0.75:
             kw = map_local_term(region)
         else:
             kw = random.choice(keywords)
-        url = build_action(kind, region, kw, lang_qs,
+        action_region = session.map_region(region) if session and kind == "maps" else region
+        url = build_action(kind, action_region, kw, lang_qs,
                            share_coordinates=getattr(args, "share_coordinates", False))
         if args.dry_run:
             log("DRY", f"动作[{i}/{total}] {kind:<8} 主机 {urllib.parse.urlsplit(url).hostname}")
             continue
         reused = kind == "news" and edition is not None
-        event, received = _action_response(t, kind, edition if reused else url, headers)
+        current = edition if reused else url
+        if session:
+            t.previous_origin = session.origins.get(kind)
+        event, received = _action_response(t, kind, current, headers)
         if reused:
             event["edition_reused"] = True
             if event["result"] != "ok":
                 edition = None
-        # One optional same-origin verification per round. Never transfer a
-        # search term, coordinates, or a cookie to another host.
+        # News retains its single edition check. Search terms may go to the
+        # approved Google HK search host only with explicit compatibility consent.
         if kind == "news" and not news_checked and event["http"] == 302 and event["result"] == "redirect":
             target = gip_http.news_target(url, received)
             if target:
                 news_checked = True
+                if session:
+                    t.previous_origin = _origin(current)
                 followup, _ = _action_response(t, kind, target, headers)
                 event["followup"] = followup
                 if followup["result"] == "ok":
                     edition = target
+        elif session and kind != "news":
+            current = _follow_action(t, kind, current, headers, event, received)
         gip_http.count_action(summary, event)
-        last = event.get("followup", event)
+        last = gip_http.last_event(event)
+        if session and last["result"] == "ok":
+            session.origins[kind] = _origin(current)
         detail = f"动作[{i}/{total}] {kind:<8} {gip_http.describe_action(event)}"
         if last["result"] == "blocked":
             args.session_status = "blocked"
@@ -1192,9 +1246,15 @@ def execute(args, ap, regions):
         ip = confirm_exit(args, initial_dual=dual)
     mode = None
     if args.cmd == "run":
+        token = gip_compat.generation(STATE_DIR)
+        if token and HAVE_CFFI:
+            args._compat = gip_compat.Session(STATE_DIR, token, ip, region, args)
+        elif token:
+            log("WARN", "缺少 curl_cffi，本轮仅使用标准 HTTP，不加载兼容 Cookie。")
         if os.environ.get("REANCHOR_MANAGED") == "1":
             from identity_state import publish
-            publish(STATE_DIR, region, args.exit_id, args.ip_version)
+            options = {"profile": args._compat.name} if getattr(args, "_compat", None) else {}
+            publish(STATE_DIR, region, args.exit_id, args.ip_version, **options)
         mode = decide_maintain(region, args, log)
         if mode == "skip":
             history.health(STATE_DIR, "降频跳过", reason="尚未到下一次检查时间")
@@ -1247,6 +1307,10 @@ def execute(args, ap, regions):
             log("WARN", "本轮出口发生变化，不将结果写入原出口历史")
             sys.exit(3)
     rec = run_probe(region, args, ip, log)
+    # A protected exit raises before this point. A probe never uses the jar,
+    # and only a round with the same verified exit may commit preferences.
+    if getattr(args, "_compat", None) and not args._compat.save():
+        log("WARN", "兼容偏好未能安全保存，下一轮将重新检查。")
     count = sum(bool(rec[key]) for key in ("jump", "yt_premium", "yt_music"))
     session = rec["session"]
     if session in ("done", "partial", "redirect_only") and rec["verdict"] in ("OK", "ALIGNED"):

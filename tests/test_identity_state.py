@@ -10,9 +10,41 @@ from unittest.mock import patch
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
     import identity_state
     import reanchor
+    import reanchor_upstream
 
 
 class SummaryTests(unittest.TestCase):
+    def test_transport_profile_is_allowlisted_and_private_per_family(self):
+        region = reanchor.load_regions()["US-Los_Angeles"]
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, REANCHOR_MANAGED="1"):
+            folder = Path(work)
+            os.environ["GIP_DUAL_FAMILY"] = "4"
+            identity_state.publish(folder, region, "a" * 16, "4")
+            os.environ["GIP_DUAL_FAMILY"] = "6"
+            for _, name, _, ua, _ in reanchor_upstream.PERSONAS:
+                with self.subTest(name=name):
+                    identity_state.publish(folder, region, "b" * 16, "6", profile=name)
+                    self.assertEqual(identity_state.read(folder, "4")["profile"], "standard")
+                    self.assertEqual(identity_state.read(folder, "6")["profile"], name)
+                    self.assertNotIn(ua, (folder / identity_state.NAME).read_text(encoding="utf-8"))
+                    self.assertIn("上游内置", identity_state.profile_label(name))
+
+    def test_legacy_summary_and_invalid_profile(self):
+        region = reanchor.load_regions()["US-Los_Angeles"]
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            identity_state.publish(folder, region, "a" * 16, "4")
+            legacy = identity_state.read(folder)
+            del legacy["profile"]
+            path = folder / identity_state.NAME
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            self.assertEqual(identity_state.read(folder), legacy)
+            for invalid in (None, 1, "win-chrome\nprivate", "custom-UA", ["win-chrome"]):
+                with self.assertRaises(ValueError):
+                    identity_state.publish(folder, region, "a" * 16, "4", profile=invalid)
+                path.write_text(json.dumps(dict(legacy, profile=invalid)), encoding="utf-8")
+                self.assertIsNone(identity_state.read(folder))
+
     def test_expected_country_is_optional_and_independently_validated(self):
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)

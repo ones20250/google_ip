@@ -179,7 +179,7 @@ old_pid=$(worker cat "$state/old-supervisor")
 test -s "/root/expected-until"
 test -s "/root/expected-resume.json"
 }
-check_waiting_job_and_remove() {
+check_waiting_job() {
 hash -r
 test "$(id -u "$account")" = "$service_uid"
 test "$(worker git --no-optional-locks -C "$src" rev-parse HEAD)" = "$REV"
@@ -194,6 +194,9 @@ for file in "${files[@]}"; do
     worker cmp "$runtime/$file" - < "/root/expected-${file##*/}"
 done
 test "$(worker cat "$state/offline-calls")" = 4
+}
+check_waiting_job_and_remove() {
+check_waiting_job
 gip report > /root/report-after-update
 for family in 4 6; do
     grep -F "双栈轮换 IPv$family" /root/report-after-update
@@ -277,7 +280,7 @@ update_to_candidate
 check_waiting_job_and_remove
 echo "Verified gip update from af93fb9 with live dual schedule, original deadline, next IPv6 slot, history, repeat update and clean uninstall."
 
-# Upgrade an active job from the immediately preceding production release.
+# Upgrade an active job from the release with chronological logs.
 install_cli_release ef1398a93009090a3d58ffe82c9d001aa8d88c0b
 start_waiting_job
 update_to_candidate
@@ -288,6 +291,53 @@ printf '21\n0\n' | gip menu | grep -F '脱敏诊断结束'
 worker bash -c 'umask 077; touch "$1"/dual_turns.jsonl{,.1}' _ "$state"
 check_waiting_job_and_remove
 echo "Verified ef1398a live upgrade, offline diagnosis, unchanged schedule, data and cleanup."
+
+# Switch compatibility between scheduled turns. Use an offline preference of
+# the service user so that disable and uninstall both have real data to clear.
+install_cli_release 28df371ca727e86640a51db2632dc98267f6ce74
+start_waiting_job
+update_to_candidate
+check_compat_off() {
+    gip compat | grep -F '上游兼容模式未开启'
+    worker test ! -e "$state/compat.json"
+    worker test ! -e "$state/anonymous-preferences.json"
+    check_waiting_job
+}
+seed_compat_preference() {
+    gip status | grep -F '上游兼容模式已开启'
+    worker python3 -I -B - "$src" "$state" <<'PY'
+import os, sys, time
+from http.cookiejar import Cookie, CookieJar
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import gip_compat, gip_cookies
+state = Path(sys.argv[2])
+assert gip_compat.generation(state)
+jar = CookieJar()
+jar.set_cookie(Cookie(0, "PREF", "gip-fixture-only", None, False, "www.google.com", False, False,
+                      "/", True, True, int(time.time()) + 300, False, None, None, {}))
+origin = ("https", "www.google.com", None)
+assert gip_cookies.save(state, "a" * 64, {origin: jar})
+assert origin in gip_cookies.load(state, "a" * 64)
+for name in (gip_compat.SETTING, gip_cookies.FILE):
+    st = (state / name).stat()
+    assert st.st_uid == os.getuid() and st.st_mode & 0o777 == 0o600
+PY
+    gip diagnose > /root/compat-diagnostic
+    if grep -qF 'gip-fixture-only' /root/compat-diagnostic; then echo 'Preference leaked'; exit 1; fi
+    check_waiting_job
+}
+check_compat_off
+printf '23\n1\n0\n' | gip menu > /root/compat-on
+grep -F '上游兼容模式未开启' /root/compat-on
+seed_compat_preference
+printf '23\n2\n0\n' | gip menu > /root/compat-off
+grep -F '兼容 Cookie 已清理' /root/compat-off
+check_compat_off
+gip compat on
+seed_compat_preference
+check_waiting_job_and_remove
+echo "Verified 28df371 live upgrade with compatibility initially off, menu 23, private preferences, clearing, plan preservation and clean uninstall."
 
 # The old logs command printed worker.log last, so a previous stop appeared
 # after the actions of a running job. Upgrade between IPv4 and IPv6 slots.

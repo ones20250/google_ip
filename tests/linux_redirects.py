@@ -13,8 +13,11 @@ from unittest.mock import patch
 from urllib.parse import parse_qsl, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import gip_compat
+import gip_cookies
 import gip_history as history
 import reanchor as worker
+import reanchor_upstream as upstream
 
 
 NEWS = "news.google.com"
@@ -26,15 +29,19 @@ CONSENT = "https://consent.google.com/m?continue=secret-next"
 MAP = ("www.google.com", "/maps/search/", 200, "ok")
 HK = "https://www.google.com.hk/search?q=secret-query"
 SEARCH_HK = ("www.google.com", "/search", 302, HK)
+COMPAT_HK = "https://www.google.com.hk/search?q=secret-keyword&ei=secret-id"
 
 
 class Reply(BaseHTTPRequestHandler):
     def do_GET(self):
+        self.server.received = self.headers
         status, value = self.server.reply
         self.send_response(status)
         if status == 302:
             self.send_header("Location", value)
             self.send_header("Set-Cookie", "fixture=secret-cookie; Secure; Path=/")
+            if value == COMPAT_HK:
+                self.send_header("Set-Cookie", "NID=secret-pref; Domain=.google.com; Path=/; Max-Age=600; Secure; HttpOnly")
         self.end_headers()
         if status != 302:
             self.wfile.write(value.encode("ascii"))
@@ -54,7 +61,7 @@ def exercise(server, state, family):
               ("www.youtube.com", "/premium", 200, '<script>{"INNERTUBE_CONTEXT_GL":"US"}</script>'),
               ("music.youtube.com", "/", 200, "Not available in your country"), exit_reply]
 
-    def run(kinds, actions, *, blocked=False, probe_block=False):
+    def run(kinds, actions, *, blocked=False, probe_block=False, profile=None, reuse=False):
         replies = [exit_reply, location, *actions]
         if probe_block:
             replies.extend([exit_reply, ("www.google.com", "/", 429, "secret-refusal")])
@@ -80,13 +87,30 @@ def exercise(server, state, family):
             assert opts[worker.CurlOpt.IPRESOLVE] == expected_family
             opts[worker.CurlOpt.PROXY] = b""
             server.reply = status, value
+            server.received = None
             result = real_get(f"http://{literal}:{server.server_port}/{index}", **kwargs)
+            if profile:
+                # Inspect what curl actually sent, including any automatic headers.
+                wire = server.received
+                same_origin = (host == "www.google.com" and parts.path == "/search" and index > 2
+                               and replies[index - 1][:3] == (host, "/search", 200))
+                assert wire.get_all("Referer", []) == (["https://www.google.com/"] if same_origin else [])
+                if parts.path == "/search":
+                    assert kwargs["impersonate"] == profile[2] and wire.get_all("User-Agent") == [profile[3]]
+                    if host == "www.google.com.hk":
+                        assert parse_qsl(parts.query) == [("q", "secret-keyword")]
+                else:
+                    assert "impersonate" not in kwargs and wire["User-Agent"] == worker.HTTP_USER_AGENT
+                expect_cookie = reuse and host == "www.google.com" and parts.path == "/search"
+                assert wire.get_all("Cookie", []) == (["NID=secret-pref"] if expect_cookie else [])
             seen[index] = True
             return result
 
         argv = ["worker", "run", "--ipv" + family, "--expect-country", "US", "--actions", str(len(kinds))]
         before = len(list(history.records(state)))
         with (patch.object(sys, "argv", argv), patch.object(worker, "pick_kind", side_effect=kinds),
+              patch.object(upstream, "pick_kind", side_effect=kinds),
+              patch.object(upstream, "pick_persona", return_value=profile),
               patch.object(worker.cffi_requests, "get", local_get)):
             try:
                 worker.main()
@@ -193,6 +217,27 @@ def exercise(server, state, family):
             assert event["result"] == "redirect" and event["followup"]["result"] == "blocked"
             assert event["followup"]["http"] == code
             assert row["requests"]["final_succeeded"] == 0
+        # Every preset must work over the real local socket. Reuse only the
+        # first profile, then verify a refusal during a redirect ends the run.
+        gip_compat.configure(state, "on")
+        search = ("www.google.com", "/search", 302, COMPAT_HK)
+        hk = ("www.google.com.hk", "/search")
+        first = upstream.PERSONAS[0]
+        for i, profile in enumerate([*upstream.PERSONAS, first]):
+            row = run(["search"], [search, (*hk, 200, "ok")], profile=profile, reuse=i == len(upstream.PERSONAS))
+            assert (row["jump"], row["yt_premium"], row["yt_music"]) == ("", "US", "")
+            summary = row["requests"]
+            assert (summary["attempted"], summary["succeeded"], summary["final_succeeded"]) == (1, 0, 1)
+            event, = summary["events"]
+            assert event["http"] == 302 and event["followup"]["http"] == 200
+        same_site = ("www.google.com", "/search", 200, "ok")
+        row = run(["search"] * 2, [same_site, same_site], profile=first, reuse=True)
+        assert row["requests"]["final_succeeded"] == 2
+        row = run(["search", "maps"], [search, (*hk, 429, "secret-refusal")], profile=first, reuse=True, blocked=True)
+        assert row["requests"]["events"][0]["followup"]["result"] == "blocked"
+        assert row["requests"]["final_succeeded"] == 0
+        gip_compat.configure(state, "off")
+        assert not (state / gip_cookies.FILE).exists()
         history.quality(state)
         history.report(state)
     stored = b"\n".join(p.read_bytes() for p in state.iterdir() if p.is_file())
@@ -240,6 +285,7 @@ def loopback(family, state):
             thread.join()
     print(f"Verified local IPv{family} regional redirect, one ceid check, reuse, 429 and consent stop.")
     print(f"Verified IPv{family} six HK redirects plus two news redirects, 0/8 followed by probes and 429 stop.")
+    print(f"Verified IPv{family} six profiles, isolated cookies, HK search follow-up, PARTIAL probes and 429 stop.")
 
 
 if __name__ == "__main__":

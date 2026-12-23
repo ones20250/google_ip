@@ -87,6 +87,24 @@ class MenuTest(unittest.TestCase):
                          [command("autostart"), command("status")])
         self.assertIn("退出码 1", self.output)
 
+    def test_compat_menu_discloses_settings_before_changing_a_running_job(self):
+        for managed in ("0", "1"):
+            with self.subTest(managed=managed), patch.dict("os.environ", GIP_ROOT_MENU=managed):
+                self.assertEqual(self.interact("23", "1", "23", "2", "4", "0"), [
+                    command("compat"), command("compat", "on"),
+                    command("compat"), command("compat", "off"), command("status"),
+                ])
+                self.assertIn("23  上游兼容模式", self.output)
+                self.assertIn("同意上述请求和本地保存", self.prompts[1])
+                self.assertIn("关闭并清理 Cookie", self.prompts[1])
+
+    def test_compat_never_changes_on_cancel_or_failed_query(self):
+        for reply in ("0", "", "3", "１", EOFError, KeyboardInterrupt):
+            with self.subTest(reply=reply):
+                self.assertEqual(self.interact("23", reply, "0"), [command("compat")])
+        self.assertEqual(self.interact("23", "4", "0", status=1),
+                         [command("compat"), command("status")])
+
     def test_manual_resume_and_clear_require_confirmation(self):
         self.assertEqual(self.interact("20", "", "0"), [command("status")])
         self.assertEqual(self.interact("20", "1", "0"), [command("status"), command("resume")])

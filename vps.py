@@ -29,6 +29,7 @@ import vps_resume as resume
 import gip_history as history
 import gip_logs
 import gip_diagnostics
+import gip_compat
 
 
 def _paths(base):
@@ -62,6 +63,7 @@ gip identity --offline                  仅在本机检查，不查询出口
 gip identity --ipv4 或 --ipv6           指定 HTTP 协议族，浏览器沿用系统路由
 gip report                              查看地区变化与双栈 24 / 72 小时、7 天统计（离线）
 gip diagnose                            一键脱敏诊断，仅输出本地汇总（离线）
+gip compat [on|off]                     查看或切换上游兼容功能，关闭时清理兼容 Cookie
 gip check-google --ipv4 或 --ipv6        单独核验 Google 首页和香港站落地（联网，后台停止时）
 gip keywords [US]                       查看最近或指定国家的词库状态（离线）
 gip quality                             分线路查看请求完成率和地区核对结果（离线）
@@ -1031,6 +1033,8 @@ def dispatch(action, args, control, original=False):
             raise SystemExit("拒绝访问链接文件 " + path.name)
     if action == "history":
         return tail(state / "probe_history.jsonl")
+    if action == "compat":
+        return gip_compat.configure(state, args[0] if args else None)
     if action in ("report", "quality", "diagnose"):
         try:
             with active_file(create=False) as current:
@@ -1122,6 +1126,7 @@ def dispatch(action, args, control, original=False):
                 if not STOP.exists() and PLAN.is_file():
                     print(PLAN.read_text(encoding="utf-8"))
             print("浏览器已安装。" if BROWSER_READY.is_file() else "浏览器未安装。")
+            gip_compat.describe(STATE)
             resume.describe(HOME)
             history.show_health(STATE, idle=idle)
             if os.path.lexists(HOME / ".uninstalling"):
@@ -1212,6 +1217,9 @@ def main(argv):
     elif action == "logs":
         if args not in ([], ["--current"], ["--history"]):
             raise SystemExit("用法：gip logs [--current | --history]")
+    elif action == "compat":
+        if args not in ([], ["on"], ["off"]):
+            raise SystemExit("用法：gip compat [on|off]")
     elif action == "autostart":
         if args not in ([], ["on"], ["off"]):
             raise SystemExit("用法：gip autostart [on|off]")

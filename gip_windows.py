@@ -67,19 +67,34 @@ def add_requests(summary, kind, counts, totals):
         totals["final_succeeded"] += ok
         _legacy_details(summary, kind, tried, totals)
     if kind == "search":
+        if outcome is not None:
+            if summary.get("compat") is True:
+                totals["compat_tried"] += tried
+                totals["compat_ok"] += outcome["final_succeeded"]
+            for key in gip_http.SEARCH_FOLLOWUPS:
+                totals[key] += outcome.get(key, 0)
         details = gip_http.search_breakdown(summary, counts, outcome)
         if details is None:
-            totals["unclassified"] += tried - ok
+            totals["unclassified"] += tried - (outcome["final_succeeded"] if outcome else ok)
         else:
             totals.update(details)
 
 
 def search_detail(counts):
-    labels = (("cross_origin", "跨域未跟随"), ("error", "请求异常"), ("http_error", "HTTP 错误"),
+    parts = []
+    if counts["compat_tried"]:
+        parts.append("仅兼容模式搜索最终 2xx " + _ratio(counts["compat_ok"], counts["compat_tried"]))
+    if counts["checked"]:
+        parts.append(f"跟随 {counts['checked']} 次，其中跨域跟随 {counts['cross_followed']} 次")
+        parts.append("跟随后 2xx " + _ratio(counts["verified"], counts["checked"]))
+    if counts["landing_only"]:
+        parts.append("独立首页 2xx " + _ratio(counts["landing_ok"], counts["landing_only"])
+                     + "，不计搜索成功")
+    labels = (("cross_origin", "末跳跨域未跟随"), ("error", "请求异常"), ("http_error", "HTTP 错误"),
               ("blocked", "访问受限"), ("unclassified", "旧记录或明细不足"))
-    parts = [f"{label} {counts[key]}" for key, label in labels if counts[key]]
-    other = counts["unresolved"] - counts["cross_origin"]
-    if other:
+    parts.extend(f"{label} {counts[key]}" for key, label in labels if counts[key])
+    other = counts["unresolved"] - counts["cross_origin"] - counts["landing_ok"]
+    if other > 0:
         parts.append(f"其他未确认跳转 {other}")
     return "  ".join(parts)
 
@@ -181,10 +196,14 @@ class _Window:
             print(title, f"{r['all']} 轮{suffix}", criterion, _ratio(r["matched"], r["samples"]),
                   f"  未探测 {r['failed']}  受限 {r['BLOCKED']}")
             print("  Google", result, " 首页跳香港", homepage, " 同轮搜索与首页均跳香港", paired)
-            print("  搜索首跳 302", _ratio(search["302"], search["known_302"]),
+            print("  搜索首跳 2xx", _ratio(search["succeeded"], search["attempted"]),
+                  " 搜索首跳 302", _ratio(search["302"], search["known_302"]),
                   " 搜索跳香港", _ratio(search["hk"], search["known_target"]),
                   " 搜索最终 2xx", _ratio(search["final_succeeded"], search["attempted"]),
-                  " 新闻最终 2xx", _ratio(news["final_succeeded"], news["attempted"]), search_detail(search))
+                  " 新闻最终 2xx", _ratio(news["final_succeeded"], news["attempted"]))
+            details = search_detail(search)
+            if details:
+                print("  搜索明细", details)
             return
         print(title, f"{r['all']} 轮  首末跨度 {_span(self.first, self.last)}{suffix}")
         label = f"三路符合 {target}" if target else "未设期望，三路一致"
@@ -221,9 +240,9 @@ class _Window:
                 if self.hk_first and self.hk_first != self.hk_last:
                     detail += f"  首末相隔 {_span(self.hk_first, self.hk_last)}"
                 detail += "  同轮搜索与首页均跳香港 " + paired
-                failures = search_detail(counts)
-                if failures:
-                    detail += "\n       " + failures
+                extra = search_detail(counts)
+                if extra:
+                    detail += "\n       " + extra
             else:
                 detail += "\n       新增 ceid " + _ratio(counts["ceid"], counts["known_target"])
                 if counts["checked"]:
@@ -260,7 +279,7 @@ def show(state, *, now=None, redacted=False):
         print("Google 独立判断只计明确的 IP 页脚和页面国家字段，香港域名、手动坐标和期望国家不作为地区证据。")
         print("页面国家字段未注明 IP 来源。旧记录缺少来源时仍保留三路历史结果，Google 独立判断列为未知。")
         print("同轮比对只计首页与全部搜索都有明细的轮次，任一搜索跳香港且首页也跳香港时计入分子。")
-    print("2xx 按实际尝试统计，未确认不等于不可用。302 和跳转比例只统计有对应明细的请求，— 表示缺少读数。")
+    print("2xx 按动作计数，跟随不增加分母，成功不能证明地区。302 和跳香港比例只统计有首跳明细的请求，— 表示缺少读数。")
     for (family, hours), window in windows.items():
         target = latest[family][1][-1] if family in latest else None
         window.display(family, hours, target, earliest.get(family, now) > cutoffs[hours], redacted)

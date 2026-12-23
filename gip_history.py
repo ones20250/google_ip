@@ -471,6 +471,8 @@ def _show_requests(row):
         return
     if isinstance(session, str) and session in labels:
         print("常规请求状态", labels[session])
+    if summary.get("compat") is True:
+        print("本轮使用上游兼容模式，独立地区探针不使用兼容会话。")
     if not plan:
         print("常规请求未执行")
         return
@@ -492,14 +494,18 @@ def _show_requests(row):
             if key not in kinds:
                 continue
             c, n = results[key], kinds[key]["attempted"]
-            text = f"跳香港域名 {c['hk']} 次" if key == "search" else (
+            text = f"首跳转至香港域名 {c['hk']} 次" if key == "search" else (
                 f"新增 ceid {c['ceid']} 次，同站校验 " +
                 (_rate(c["verified"], c["checked"]) if c["checked"] else "未执行"))
             print(f"  {gip_http.KINDS[key]}最终确认 2xx {_rate(c['final_succeeded'], n)}  {text}")
-            if key == "search" and n > c["final_succeeded"]:
+            if key == "search" and (c["checked"] or n > c["final_succeeded"]):
                 totals = Counter()
                 gip_windows.add_requests(summary, key, kinds[key], totals)
                 print("    " + gip_windows.search_detail(totals))
+        for key in ("maps", "eco", "netprobe"):
+            c = results.get(key)
+            if c and c["checked"]:
+                print(f"  {gip_http.KINDS[key]}跟随后 2xx", _rate(c["verified"], c["checked"]))
     elif "outcomes" in summary:
         print("最终统计不完整，仅显示首跳数据。")
     events = summary.get("events")
@@ -653,6 +659,8 @@ def report(state, *, idle=False):
                 final = _rate(totals["final_succeeded"], totals["attempted"])
                 print(f"本组{gip_http.KINDS[kind]}成功 {ratio}，HTTP 302 / 有统计的请求 {redirects}（首跳），"
                       f"最终确认 2xx {final}")
+                if kind == "search" and (totals["checked"] or totals["landing_only"]):
+                    print("  " + gip_windows.search_detail(totals))
         if not legacy:
             print("最近样本的固定期望", _target_result(row))
         if consistent(row, target):
