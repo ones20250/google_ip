@@ -1306,7 +1306,9 @@ def main(argv):
             if action == "_resume":
                 import fcntl
                 fcntl.flock(control, fcntl.LOCK_EX)
-            elif action in ("check-search", "stop", "update", "uninstall"):
+            # A minimal checkout can lack the standalone root launcher. Keep
+            # its original exclusive lock, including during uninstall retries.
+            elif action in ("check-search", "stop", "update", "uninstall") and (BASE / "gip_root.py").is_file():
                 from gip_root import manager_lock
                 try:
                     manager_lock(control, action, __file__, stack)
