@@ -22,6 +22,8 @@ def fixture_worker():
 
     if sys.argv[1:] == ["check-search", "US"]:
         def search_reply(transport, url, headers, jar):
+            import resource
+            assert 0 < resource.getrlimit(resource.RLIMIT_AS)[0] <= 384 * 1024 * 1024
             assert not transport.trust_env and jar is None
             path = "/search?q=weather&hl=en&gl=US"
             if url == "https://www.google.com" + path:

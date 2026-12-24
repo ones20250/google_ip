@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 from collections import deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
@@ -1205,6 +1205,11 @@ def dispatch(action, args, control, original=False):
                 return
         if not (HOME / ".ready").is_file():
             raise SystemExit("安装未完成，请重新执行 bash vps.sh install")
+        if action == "check-search":
+            from vps_memory import search_room
+            _check_search_window(active, idle)
+            if not search_room():
+                raise SystemExit(4)
         check_env()
         if action == "start":
             return launch(args, active, control, original)
@@ -1293,17 +1298,26 @@ def main(argv):
             raise SystemExit(HELP)
     # A menu action spawns its own manager. Never keep this lock or its private HOME in the menu.
     previous = dict(os.environ)
-    control = os.open(BASE, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        # A status/menu call during the one-shot boot window must not lose the job.
-        if action == "_resume":
-            import fcntl
-            fcntl.flock(control, fcntl.LOCK_EX)
-        elif not lock(control):
-            raise SystemExit("有其他管理命令正在执行，请稍后重试。")
-        dispatch(action, args, control, original)
+        with ExitStack() as stack:
+            control = os.open(BASE, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, control)
+            # A status/menu call during the one-shot boot window must not lose the job.
+            if action == "_resume":
+                import fcntl
+                fcntl.flock(control, fcntl.LOCK_EX)
+            elif action in ("check-search", "stop", "update", "uninstall"):
+                from gip_root import manager_lock
+                try:
+                    manager_lock(control, action, __file__, stack)
+                except BlockingIOError:
+                    raise SystemExit("有其他管理命令正在执行，请稍后重试。") from None
+                if not os.path.samestat(os.fstat(control), BASE.stat()):
+                    raise SystemExit("安装目录已变化，请重新运行命令。")
+            elif not lock(control):
+                raise SystemExit("有其他管理命令正在执行，请稍后重试。")
+            dispatch(action, args, control, original)
     finally:
-        os.close(control)
         os.environ.clear()
         os.environ.update(previous)
     if action == "setup" and "--gip" not in args and os.environ.get("GIP_ROOT_MENU") != "1":

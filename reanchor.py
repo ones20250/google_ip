@@ -536,7 +536,8 @@ def is_blocked(status, url, text, headers=None):
             parts = urllib.parse.urlsplit(target)
         except ValueError:
             return False
-        return parts.path.startswith("/sorry") or (parts.hostname or "").rstrip(".") in _CONSENT_HOSTS
+        return (parts.path.startswith("/sorry") or (parts.hostname or "").rstrip(".") in _CONSENT_HOSTS
+                or (gip_http.is_hk_wrapper(parts) and gip_http.restricted_wrapper(parts.query)))
 
     if status in _REFUSALS or restricted(url):
         return True
@@ -977,6 +978,10 @@ def _search_step(initial, current, received, event):
         event["result"] = "blocked"
     else:
         event["stop_reason"] = reason
+        if (reason == "locale" and current != initial
+                and gip_compat.ordinary_language_variant(initial, current, received)):
+            event["ordinary_302"] = True
+            event["language_variant"] = True
     return step, reason
 
 
@@ -1023,6 +1028,7 @@ def _follow_action(t, kind, url, headers, event, received, *, cookies=True):
 
 def check_search(country):
     """One independent, bounded check per family, without a managed session or history."""
+    from vps_memory import search_room
     from vps_resume import proxy_settings
 
     if not re.fullmatch("[a-zA-Z]{2}", country):
@@ -1044,10 +1050,14 @@ def check_search(country):
     params = urllib.parse.urlencode({"hl": region["hl"], "gl": code})
     url = build_action("search", region, "weather", params)
     headers = {"Accept-Language": accept_language(region)}
+    if os.environ.get("GIP_ROOT_MENU") == "1":
+        print("root 专属账号直连，不继承登录终端代理。若其他终端提示忙，可按 Ctrl+C 取消核验并退出菜单。")
     print("独立双栈检查，标准 HTTP，每条线路搜索一次 weather，可能跟随至香港站。"
           "不读取后台身份、Cookie 或坐标，不计入后台统计。", flush=True)
     complete = True
     for family in ("4", "6"):
+        if not search_room():
+            return 4
         client = Transport(ip_version=family, trust_env=False, timeout=5, body_limit=PAGE_BYTES)
         event, received = _action_response(client, "search", url, headers, cookies=False)
         _follow_action(client, "search", url, headers, event, received, cookies=False)
@@ -1232,6 +1242,14 @@ def main():
     if args.cmd == "check-google":
         sys.exit(check_google(args.ip_version))
     if args.cmd == "check-search":
+        # Limit the short-lived CLI worker only, never the manager or a caller
+        # that imports the checking function into another running process.
+        from vps_memory import limit_worker
+        try:
+            limit_worker()
+        except (OSError, ValueError):
+            print("无法设置独立检查的内存上限，未搜索。")
+            sys.exit(4)
         sys.exit(check_search(args.country))
     if args.cmd == "exits":
         show_exits(args.bind)

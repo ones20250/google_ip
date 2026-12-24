@@ -61,3 +61,13 @@ def limit_worker():
     if soft == resource.RLIM_INFINITY or soft > MAX_WORKER_BYTES:
         target = MAX_WORKER_BYTES if hard == resource.RLIM_INFINITY else min(hard, MAX_WORKER_BYTES)
         resource.setrlimit(resource.RLIMIT_AS, (target, hard))
+
+
+def search_room():
+    """Use the dual worker's threshold without writing a background health record."""
+    room = available_mib()
+    if room is None or room < RESERVE_MIB:
+        detail = "无法确认可用内存" if room is None else f"可用内存低于 {RESERVE_MIB} MiB"
+        print(f"{detail}，已取消剩余的独立检查，后台计划不变。", flush=True)
+        return False
+    return True

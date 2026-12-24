@@ -35,7 +35,7 @@ class VpsLinuxTest(unittest.TestCase):
         for filename in ("vps.sh", "vps.py", "vps_children.py", "vps_source.py", "vps_menu.py",
                          "vps_launcher.py", "vps_libs.py", "identity_state.py", "identity_wire.py", "gip_history.py", "gip_http.py",
                          "gip_windows.py", "gip_logs.py", "gip_diagnostics.py", "gip_compat.py", "gip_cookies.py", "vps_memory.py",
-                         "vps_resume.py"):
+                         "vps_resume.py", "gip_root.py"):
             shutil.copyfile(ROOT / filename, self.project / filename)
         (self.project / "regions.json").write_text('{"regions":[{"code":"JP-Tokyo"}]}')
         (self.project / "reanchor.py").write_text(WORKER)
@@ -102,6 +102,39 @@ class VpsLinuxTest(unittest.TestCase):
                 self.assertIn("未搜索" if delay == 5 else "fixture search", self.cli(*args, success=delay > 5))
                 self.assertEqual(plan.read_text(), text)
         self.assertIn("待恢复", self.cli(*args, success=False))
+
+    def test_direct_search_check_serializes_stop_without_leaving_a_marker_file(self):
+        import select
+        (self.project / "reanchor.py").write_text(
+            "import time\nfrom pathlib import Path\n"
+            "print('worker ready', flush=True)\n"
+            "for _ in range(120):\n"
+            "    if Path(__file__).with_name('done').exists(): break\n"
+            "    time.sleep(0.1)\n"
+            "else: raise SystemExit(5)\n")
+        cmd = ["bash", str(self.project / "vps.sh")]
+        kwargs = dict(cwd=self.home, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        history = self.data / "state" / "history.jsonl"
+        history.write_text("record")
+        with subprocess.Popen([*cmd, "check-search", "US"], **kwargs) as check:
+            try:
+                self.assertTrue(select.select([check.stdout], [], [], 8)[0])
+                self.assertIn("worker ready", check.stdout.readline())
+                self.assertIn("其他管理命令", self.cli("status", success=False))
+                with subprocess.Popen([*cmd, "stop"], **kwargs) as stop:
+                    try:
+                        self.assertTrue(select.select([stop.stdout], [], [], 8)[0])
+                        self.assertIn("等待独立搜索检查结束", stop.stdout.readline())
+                        self.assertIsNone(stop.poll())
+                    finally:
+                        (self.project / "done").touch()
+                    self.assertIn("已停止", stop.communicate(timeout=8)[0])
+                    self.assertEqual(stop.returncode, 0)
+            finally:
+                (self.project / "done").touch()
+            self.assertEqual(check.wait(timeout=8), 0)
+        self.assertEqual(history.read_text(), "record")
+        self.assertIn("后台未运行", self.cli("status"))
 
     def test_dual_keeps_running_during_http_identity_and_rejects_browser_commands(self):
         import fcntl

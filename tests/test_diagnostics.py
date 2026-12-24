@@ -14,6 +14,7 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
     import gip_diagnostics as diag
     import reanchor
     import vps
+    import vps_memory
 
 
 class Diagnosis(unittest.TestCase):
@@ -97,6 +98,7 @@ class SearchCheck(unittest.TestCase):
         self.state = Path(temp.name)
         for context in (patch.object(reanchor, "STATE_DIR", self.state),
                         patch.object(reanchor, "HAVE_CFFI", True),
+                        patch.object(vps_memory, "available_mib", return_value=300),
                         patch.dict("os.environ", {"GIP_COMPAT_DEFAULT": "1"}, clear=True)):
             context.start()
             self.addCleanup(context.stop)
@@ -138,6 +140,35 @@ class SearchCheck(unittest.TestCase):
             rc, calls, out = self.check([reply])
             self.assertEqual((rc, len(calls)), (3, 1))
             self.assertNotIn("/url 已跟随", out)
+
+    def test_low_or_unknown_memory_skips_the_remaining_requests(self):
+        for room in (1, vps_memory.RESERVE_MIB - 1, None):
+            with patch.object(vps_memory, "available_mib", return_value=room):
+                rc, calls, out = self.check([])
+                self.assertEqual((rc, calls), (4, []))
+                self.assertIn("内存", out)
+            with patch.object(vps_memory, "available_mib", side_effect=[vps_memory.RESERVE_MIB, room]):
+                rc, calls, out = self.check([(200, {}, "ok")])
+                self.assertEqual((rc, [call[0] for call in calls]), (4, ["4"]))
+                self.assertIn("内存", out)
+        self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_manual_worker_sets_its_limit_before_the_first_connection(self):
+        with (patch.object(sys, "argv", ["worker", "check-search", "US"]),
+              patch.object(vps_memory, "limit_worker") as limit,
+              patch.object(reanchor, "check_search", return_value=0) as command,
+              redirect_stdout(StringIO())):
+            with self.assertRaises(SystemExit) as result:
+                reanchor.main()
+            self.assertEqual(result.exception.code, 0)
+            limit.assert_called_once_with()
+            command.assert_called_once_with("US")
+            command.reset_mock()
+            limit.side_effect = OSError("failed")
+            with self.assertRaises(SystemExit) as result:
+                reanchor.main()
+            self.assertEqual(result.exception.code, 4)
+            command.assert_not_called()
 
     def test_opt_out_proxy_and_unverified_settings_make_no_requests(self):
         with patch.dict("os.environ", {"HTTPS_PROXY": "private"}):

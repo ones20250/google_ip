@@ -61,7 +61,8 @@ class Reply(BaseHTTPRequestHandler):
         self.send_response(status)
         if status == 302:
             self.send_header("Location", value)
-            self.send_header("Set-Cookie", "fixture=secret-cookie; Secure; Path=/")
+            marker = getattr(self.server, "reply_id", 0)
+            self.send_header("Set-Cookie", f"fixture=secret-cookie-{marker}; Secure; Path=/")
             if value == COMPAT_HK:
                 self.send_header("Set-Cookie", "NID=secret-pref; Domain=.google.com; Path=/; Max-Age=600; Secure; HttpOnly")
         self.end_headers()
@@ -91,6 +92,7 @@ def exercise(server, state, family):
             replies.extend(probes)
         must_stop = blocked or probe_block
         seen = []
+        fixture_cookies = {}
 
         def local_get(url, **kwargs):
             # Keep the original origin for classification, only replace the socket
@@ -110,6 +112,7 @@ def exercise(server, state, family):
             assert opts[worker.CurlOpt.IPRESOLVE] == expected_family
             opts[worker.CurlOpt.PROXY] = b""
             server.reply = status, value
+            server.reply_id = index
             server.received = server.received_target = None
             # Send the synthetic search path through curl so the assertions
             # below cover the request received on the other side of the socket.
@@ -132,8 +135,19 @@ def exercise(server, state, family):
                         assert sorted(parse_qsl(received.query, keep_blank_values=True)) == sorted(clean)
                 else:
                     assert "impersonate" not in kwargs and wire["User-Agent"] == worker.HTTP_USER_AGENT
-                expect_cookie = reuse and host == "www.google.com" and parts.path == "/search"
-                assert wire.get_all("Cookie", []) == (["NID=secret-pref"] if expect_cookie else [])
+                # Repeated 302s may set a temporary cookie on each origin.
+                # Distinct markers detect a replay of the other site's cookie.
+                expected_cookies = []
+                if reuse and host == "www.google.com" and parts.path == "/search":
+                    expected_cookies.append("NID=secret-pref")
+                if parts.path == "/search" and host in fixture_cookies:
+                    expected_cookies.append(fixture_cookies[host])
+                actual = wire.get_all("Cookie", [])
+                assert len(actual) == int(bool(expected_cookies))
+                if actual:
+                    assert sorted(actual[0].split("; ")) == sorted(expected_cookies)
+                if status == 302 and parts.path == "/search":
+                    fixture_cookies[host] = f"fixture=secret-cookie-{index}"
             seen[index] = True
             return result
 
@@ -316,15 +330,45 @@ def exercise(server, state, family):
         wrapper_counts(row, followed=True, completed=True)
         # The wrapper cannot supply a missing language/country. If the inner
         # search supplies them, the destination must receive our original values.
-        for echoed, expected, reason in (("", "", "outer_both"),
-                                        ("&hl=en-US&gl=HK", "?hl=en&gl=US", "both_layers")):
+        for echoed, outer, expected, reason in (
+                ("&hl=en&gl=US", "&hl=zh-CN", "?hl=en&gl=US", "outer_hl"),
+                ("", "&hl=zh-CN&gl=HK", "", "outer_both"),
+                ("&hl=en-US&gl=HK", "&hl=zh-CN&gl=HK", "?hl=en&gl=US", "both_layers")):
             item = wrapped(inner + echoed + "&ei=secret-inner")
-            tagged = (*item[:3], item[3] + "&hl=zh-CN&gl=HK&usg=secret-outer")
+            tagged = (*item[:3], item[3] + outer + "&usg=secret-outer")
             dest = (hk[0], hk[1] + expected, 200, "ok")
             row = run(["search"], [tagged, dest], profile=first, reuse=True)
             event = wrapper_counts(row, followed=True, completed=True)
             assert event["adjustment"] == reason
             assert (row["jump"], row["yt_premium"], row["yt_music"]) == ("", "US", "")
+        # A second same-site 302 changes only the language tag. No third
+        # request is allowed, but all five actions must still reach the probes.
+        local = inner + "&hl=en&gl=US"
+        direct = ("www.google.com", "/search", 302, local + "&sourceid=chrome")
+        dialect = (hk[0], "/search?hl=en&gl=US", 302, local.replace("hl=en", "hl=en-US"))
+        row = run(["search"] * 5, [direct, dialect] * 3 + [wrapped(local), dialect] * 2,
+                  profile=first, reuse=True)
+        assert row["session"] == "redirect_only"
+        assert (row["jump"], row["yt_premium"], row["yt_music"]) == ("", "US", "")
+        summary = row["requests"]
+        assert (summary["attempted"], summary["ordinary_302"], summary["final_succeeded"]) == (5, 5, 0)
+        counts = summary["outcomes"]["search"]
+        assert (counts["checked"], counts["verified"], counts["unresolved"]) == (5, 0, 5)
+        assert gip_http.stop_counts(counts) == {"locale": 5}
+        assert (counts["wrapper_seen"], counts["wrapper_followed"], counts["wrapper_ok"]) == (2, 2, 0)
+        for item in summary["events"]:
+            follow = item["followup"]
+            assert follow["ordinary_302"] is True and follow["stop_reason"] == "locale"
+            assert "followup" not in follow
+        # Outer navigation metadata cannot mask a refusal in the nested
+        # destination. The blocked fixture allows no second action or probe.
+        for refusal in (CONSENT, "https://www.google.com.hk/sorry/index?continue=secret-path"):
+            item = wrapped(refusal)
+            masked = (*item[:3], item[3] + "&continue=secret-next")
+            row = run(["search", "maps"], [masked], profile=first, reuse=True, blocked=True)
+            event = wrapper_counts(row, followed=False, completed=False)
+            assert event["result"] == "blocked"
+            assert row["requests"]["outcomes"]["search"]["blocked"] == 1
         # A completed direct action keeps this mixed round observable while
         # the other action rejects a different host or a replacement term.
         for destination, reason in ((inner.replace("www.google.com.hk", "secret-host.invalid"), "wrapper_host"),
@@ -380,12 +424,12 @@ def exercise(server, state, family):
         history.report(state)
         with redirect_stdout(StringIO()) as diagnostic:
             gip_diagnostics.diagnose(state, idle=False, halted=False, stopping=False)
-        for reason in ("extra", "outer_both", "both_layers"):
+        for reason in ("extra", "outer_hl", "outer_both", "both_layers"):
             assert gip_http.ADJUST_LABELS[reason] in diagnostic.getvalue()
         assert "香港站 /url" in diagnostic.getvalue()
-        assert "命中 9 次  实际跟随 6 次" in diagnostic.getvalue()
-        assert "最终 2xx 占命中 4/9" in diagnostic.getvalue()
-        for reason in ("navigation", "wrapper_host", "query_changed", "duplicate", "limit", "loop", "standard"):
+        assert "命中 14 次  实际跟随 9 次" in diagnostic.getvalue()
+        assert "最终 2xx 占命中 5/14" in diagnostic.getvalue()
+        for reason in ("navigation", "wrapper_host", "query_changed", "duplicate", "limit", "loop", "locale", "standard"):
             assert gip_http.STOP_LABELS[reason] in diagnostic.getvalue(), reason
     stored = b"\n".join(p.read_bytes() for p in state.iterdir() if p.is_file())
     for private in ("secret-", "opaque", "/url?q=", "https%3A%2F%2F", ip,
@@ -446,7 +490,9 @@ def quick_search(state):
     with (listening("4") as v4, listening("6") as v6, patch.object(worker, "STATE_DIR", state),
           patch.dict(os.environ, {"GIP_COMPAT_DEFAULT": "1"}, clear=True)):
         routes = [(v4, "127.0.0.1", worker.CurlIpResolve.V4), (v6, "[::1]", worker.CurlIpResolve.V6)]
-        for fail_at in (None, 0, 1):
+        refusal = (429, "secret-refusal")
+        masked = (302, wrapped(CONSENT)[3] + "&continue=secret-extra")
+        for fail_at, failure in ((None, None), (0, refusal), (1, refusal), (0, masked), (2, masked)):
             seen = []
 
             def local_get(url, **kwargs):
@@ -460,7 +506,7 @@ def quick_search(state):
                 opts[worker.CurlOpt.PROXY] = b""
                 server.reply = (200, "ok") if index % 2 else (302, redirect)
                 if index == fail_at:
-                    server.reply = (429, "secret-refusal")
+                    server.reply = failure
                 server.received = server.received_target = None
                 parts = urlsplit(url)
                 result = real_get(f"http://{host}:{server.server_port}{parts.path}?{parts.query}", **kwargs)
@@ -477,7 +523,7 @@ def quick_search(state):
             assert result == (0 if fail_at is None else 3), out.getvalue()
             assert "secret-" not in out.getvalue() and "https://" not in out.getvalue()
             assert not list(state.iterdir())
-    print("Verified dual-stack check-search, local language and country, no persisted data and early 429 stop.")
+    print("Verified dual-stack check-search, local language and country, no persisted data, early 429 and consent stop.")
 
 
 def loopback(family, state):
@@ -488,6 +534,7 @@ def loopback(family, state):
     print(f"Verified IPv{family} six profiles, isolated cookies, HK search follow-up, PARTIAL probes and 429 stop.")
     print(f"Verified IPv{family} sanitized HK search requests, redirect stop reasons and offline redaction.")
     print(f"Verified IPv{family} HK /url search, wrapper counters, isolation, rejection and 429/consent stop.")
+    print(f"Verified IPv{family} five second-hop locale redirects with probes and immediate masked refusal stop.")
 
 
 if __name__ == "__main__":

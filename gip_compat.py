@@ -235,7 +235,7 @@ def _wrapped_search(before, query):
     """Unwrap only HK /url?q=<absolute HTTPS HK /search>. Never request the wrapper."""
     outer, reason = _search_fields(before, query, layer="outer")
     if outer is None:
-        return None, reason
+        return None, "wrapper_blocked" if gip_http.restricted_wrapper(query) else reason
     value = outer["q"]
     # urlsplit can silently strip some control characters. Check before parsing.
     if (not value.isprintable() or value != value.strip()
@@ -303,6 +303,37 @@ def search_redirect(initial, current, headers):
     if outer_adjustment:
         code = "both_layers" if code and code.startswith("inner_") else outer_adjustment
     return ("https://" + dst.hostname + "/search?" + urlencode(fields), False), code
+
+
+def ordinary_language_variant(initial, current, headers):
+    """Classify a refused follow-up only. Never issue an extra request.
+
+    A regional site can expand a language tag (en to en-US) or shorten
+    it. Require the same HTTPS host, search path, term and local country.
+    Revalidate all fields since the strict pass stopped at the first mismatch.
+    """
+    target = gip_http.resolve(current, gip_http.location(headers))
+    if not target:
+        return False
+    previous, dst = urlsplit(current), urlsplit(target)
+    if (previous.hostname not in gip_http.HK_HOSTS or previous.scheme != "https"
+            or dst.scheme != "https" or dst.hostname != previous.hostname
+            or dst.netloc.lower() not in (dst.hostname, dst.hostname + ":443")
+            or previous.path != "/search" or dst.path != "/search" or dst.fragment):
+        return False
+    before = _params(urlsplit(initial).query)
+    if not before or not before.get("q"):
+        return False
+    country = before.get("gl", "")
+    language = before.get("hl", "")
+    if not re.fullmatch("[A-Za-z]{2}", country):
+        return False
+    base, sep, suffix = language.partition("-")
+    if not re.fullmatch("[A-Za-z]{2,3}", base) or (sep and suffix.lower() != country.lower()):
+        return False
+    alternate = base if sep else base + "-" + country
+    fields, _ = _search_fields(dict(before, hl=alternate), dst.query)
+    return fields is not None and fields.get("hl") == alternate
 
 
 def follow_target(kind, initial, current, headers):

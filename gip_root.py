@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 ACCOUNT = "gip-runner"
 BASE = Path("/var/lib/google-ip")
@@ -630,6 +631,44 @@ def finalize(record):
     print("卸载完成。已清除专属账号、组、目录和 gip 命令，系统共用软件保留。")
 
 
+def manager_lock(control, action, entry, stack):
+    """Wait only for a one-shot check. Never run a writer without the main lock.
+
+    Mark the check by locking the existing entry file. No lock files, user
+    supplied PIDs or writable source imports are needed by the root launcher.
+    """
+    exclusive = fcntl.LOCK_EX | fcntl.LOCK_NB
+    try:
+        fcntl.flock(control, exclusive)
+    except BlockingIOError:
+        if action not in ("stop", "update", "uninstall"):
+            raise
+        with open(entry, "rb") as marker:
+            deadline = time.monotonic() + 38
+            announced = False
+            while True:
+                checking = False
+                try:
+                    fcntl.flock(marker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    checking = True
+                    if not announced:
+                        print("等待独立搜索检查结束，按 Ctrl+C 可取消等待。", file=sys.stderr, flush=True)
+                        announced = True
+                    time.sleep(0.1)
+                try:
+                    fcntl.flock(control, exclusive)
+                    break
+                except BlockingIOError:
+                    if not checking or time.monotonic() >= deadline:
+                        raise
+            if not os.path.samestat(os.fstat(marker.fileno()), os.stat(entry)):
+                raise SystemExit("入口已更新，请重新运行命令。")
+    if action == "check-search":
+        marker = stack.enter_context(open(entry, "rb"))
+        fcntl.flock(marker, exclusive)
+
+
 def manage(args):
     global COMMAND
     require(os.geteuid() == os.getuid() == 0, "请用安装时的 root 账号管理此副本。")
@@ -645,7 +684,7 @@ def manage(args):
     with ExitStack() as stack:
         lock = os.open(BASE.parent, os.O_RDONLY | os.O_DIRECTORY)
         stack.callback(os.close, lock)
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        manager_lock(lock, args[0] if args else "menu", __file__, stack)
         if installing:
             revision = args[2] if len(args) == 4 else None
             pinned = args[-1] == "yes"

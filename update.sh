@@ -44,7 +44,8 @@ try:
     code = Path(launcher).read_bytes()
     if hashlib.sha256(code).hexdigest() not in (
             "70d38a0ea28b5d6aaef6568cd051e02e5a5f012d2f824c43359e59eff4fb9525",
-            "b46b28dbbdeae9482a6f415c822a055957ea414d35f16e609480159cc000c3c8"):
+            "b46b28dbbdeae9482a6f415c822a055957ea414d35f16e609480159cc000c3c8",
+            "69a52c3a2a404a706ebe034f47dedd6f50f2d9f030fbcbf9a327567bf27b092b"):
         sys.exit("不支持此管理入口。请核对安装版本。")
     manager = {"__name__": "installed", "__file__": launcher}
     exec(compile(code, launcher, "exec"), manager)

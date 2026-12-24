@@ -163,6 +163,28 @@ def is_hk_wrapper(parts):
             and parts.netloc.lower() in (parts.hostname, parts.hostname + ":443"))
 
 
+def restricted_wrapper(query):
+    """Detect a refusal even when unrelated wrapper fields fail validation.
+
+    This parse can only stop requests. Never use these values as destinations.
+    """
+    if len(query) > 4608:
+        return False
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        if key.lower() != "q":
+            continue
+        try:
+            target = urlsplit(value)
+            host = (target.hostname or "").rstrip(".")
+        except ValueError:
+            continue
+        if target.scheme in ("", "https", "http") and (
+                host in CONSENT_HOSTS or
+                (host in ("www.google.com", "google.com", *HK_HOSTS) and target.path.startswith("/sorry"))):
+            return True
+    return False
+
+
 def _news_edition(url, headers, *, observe_only):
     """Check edition identity. Only a complete new edition can be requested."""
     raw = location(headers)
@@ -256,11 +278,15 @@ def event(kind, url, status, headers, blocked):
     result = {"kind": kind, "http": status, "result": code}
     if status in REDIRECTS:
         result["redirect"] = redirect_info(url, headers)
-        if kind == "search" and status == 302 and result["redirect"].get("host") in HK_HOSTS:
+        if kind == "search" and result["redirect"].get("host") in HK_HOSTS:
             target = resolve(url, location(headers))
-            if target and is_hk_wrapper(urlsplit(target)):
-                result["hk_wrapper"] = True
-        if status == 302 and not blocked and _ordinary_redirect(kind, url, headers, result["redirect"]):
+            parts = urlsplit(target) if target else None
+            if parts and is_hk_wrapper(parts):
+                if status == 302:
+                    result["hk_wrapper"] = True
+                if not blocked and restricted_wrapper(parts.query):
+                    result["result"] = "blocked"
+        if status == 302 and result["result"] == "redirect" and _ordinary_redirect(kind, url, headers, result["redirect"]):
             result["ordinary_302"] = True
     return result
 
@@ -325,6 +351,8 @@ def describe_action(item):
         if item.get("kind") == "search":
             reason = _category(path[-1], "stop_reason", STOP_LABELS)
             label += "（" + STOP_LABELS[reason or "unknown"] + "）"
+            if path[-1].get("language_variant") is True:
+                label += "，同一语言的地区标签变化，按普通 302 记录"
     if item.get("edition_reused") is True:
         label += "（本轮复用已核验的新闻地址）"
     return label

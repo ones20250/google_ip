@@ -370,6 +370,53 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(self.client.get.call_count, 1)
             self.assertIn("受限停止", self.output.getvalue())
 
+    def test_same_host_language_variant_keeps_probes_without_follow_or_success(self):
+        for initial, query, ordinary in (
+            (SEARCH, "hl=en-US&gl=US", True),
+            (SEARCH.replace("hl=en", "hl=en-US"), "hl=en&gl=US", True),
+            (SEARCH, "hl=en-GB&gl=US", False),
+            (SEARCH, "hl=en-US&gl=HK", False),
+            (SEARCH, "hl=en-US&gl=US&next=private", False),
+            (SEARCH, "hl=en-US&gl=US&authuser=1", False),
+            (SEARCH, "hl=en-US&hl=en", False),
+            (SEARCH, "hl=en-US&gl=US&bad=%", False),
+        ):
+            first = initial.replace("https://www.google.com", HK)
+            target = HK + "/search?q=sample+word&" + query
+            with self.subTest(query=query):
+                self.client.get.reset_mock()
+                self.client.get.side_effect = [reply(302, first), reply(302, target)]
+                t = worker.Transport(ip_version="4")
+                t.session = self.session()
+                item, headers = worker._action_response(t, "search", initial, {})
+                worker._follow_action(t, "search", initial, {}, item, headers)
+                self.assertEqual(self.client.get.call_count, 2)
+                summary = dict(attempted=0, succeeded=0, final_succeeded=0, kinds={}, outcomes={}, events=[])
+                worker.gip_http.count_action(summary, item)
+                self.assertEqual(summary.get("ordinary_302", 0), int(ordinary))
+                self.assertEqual(summary["final_succeeded"], 0)
+                self.assertEqual("按普通 302 记录" in worker.gip_http.describe_action(item), ordinary)
+        for target in (HK + "/search?q=changed&hl=en-US", "https://google.com.hk/search?q=sample+word&hl=en-US"):
+            self.assertFalse(compat.ordinary_language_variant(SEARCH, first, {"location": target}))
+
+    def test_wrapped_refusal_precedes_bad_metadata_and_ambiguous_locations(self):
+        good = wrap(HK + "/search?q=sample+word")
+        for inner in ("https://consent.google.com/m", HK + "/sorry/index"):
+            blocked = wrap(inner) + "&continue=private"
+            for values in ([blocked], [good, blocked], [blocked, good], [blocked + "&q=duplicate"]):
+                with self.subTest(values=values):
+                    response = reply(302)
+                    response.headers.multi_items = lambda: [("Location", value) for value in values]
+                    self.client.get.reset_mock()
+                    self.client.get.side_effect = [response]
+                    t = worker.Transport(ip_version="6")
+                    item, headers = worker._action_response(t, "search", SEARCH, {})
+                    worker._follow_action(t, "search", SEARCH, {}, item, headers)
+                    self.assertEqual(item["result"], "blocked")
+                    self.assertNotIn("ordinary_302", item)
+                    self.assertNotIn("private", json.dumps(item))
+                    self.assertEqual(self.client.get.call_count, 1)
+
     def test_hk_wrapped_search_with_compat_off_never_sends_the_second_request(self):
         compat.configure(self.state, "off")
         with patch.object(worker, "run_session", wraps=worker.run_session) as run:

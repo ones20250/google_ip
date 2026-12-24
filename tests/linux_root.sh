@@ -461,12 +461,13 @@ gip uninstall
 check_clean
 echo "Verified 8c71273 live dual identity handoff, offline family selection, stop, fresh start and uninstall."
 
-# Compare the installed and candidate redirect decisions on synthetic data
-# without contacting either search host or following the Location.
+# Replay the same synthetic responses before and after the installed CLI update.
+# The in-memory transport never contacts either search host.
 redirect_fixture() {
     worker python3 -I -B - "$src" "$state" "$1" "$installed" <<'PY'
 import hashlib, os, sys
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlencode
 sys.path.insert(0, sys.argv[1])
 import gip_compat, identity_state, reanchor, reanchor_upstream
@@ -485,9 +486,37 @@ locale_cases = (
     (wrap(localized), original),
     (wrap(localized, hl="zh-CN", gl="HK"), original),
 )
+
+def check_boundaries(fixed):
+    def replay(first, second=None):
+        calls = []
+        def get(url, **kwargs):
+            calls.append(url)
+            transport.final_url = url
+            return 302, first if len(calls) == 1 else second, "", {}
+        transport = SimpleNamespace(get=get)
+        event, received = reanchor._action_response(transport, "search", src, {})
+        reanchor._follow_action(transport, "search", src, {}, event, received)
+        assert calls == ([src, original] if second else [src])
+        return event
+
+    direct = {"Location": original + "&sourceid=chrome"}
+    dialect = {"Location": hk + "&hl=en-US&gl=US"}
+    event = replay(direct, dialect)
+    assert event["followup"]["stop_reason"] == "locale"
+    summary = dict(attempted=0, succeeded=0, final_succeeded=0, kinds={}, outcomes={}, events=[])
+    reanchor.gip_http.count_action(summary, event)
+    assert summary["final_succeeded"] == 0 and summary.get("ordinary_302", 0) == int(fixed)
+    for blocked in ("https://consent.google.com/m", "https://www.google.com.hk/sorry/index"):
+        event = replay(wrap(blocked, **{"continue": "fixture"}))
+        assert event["result"] == ("blocked" if fixed else "redirect")
+    assert gip_compat.search_redirect(src, src, wrap(original, hl="zh-CN"))[0] == (original, False)
+
 step = gip_compat.follow_target("search", src, src, headers)
 if sys.argv[3] == "before":
-    if sys.argv[4].startswith("22b3082"):
+    if sys.argv[4].startswith("4aa2798"):
+        check_boundaries(False)
+    elif sys.argv[4].startswith("22b3082"):
         assert step == (hk, False)
         assert gip_compat.search_redirect(src, src, wrapped)[0] == (hk, False)
         for response, _ in locale_cases:
@@ -504,6 +533,7 @@ if sys.argv[3] == "before":
         store = identity_state.publish(state, region, family * 16, family, profile=name)
         store(dict(ua=hashlib.sha256(ua.encode()).hexdigest(), ja3=family * 32, preset=preset))
 else:
+    check_boundaries(True)
     assert step == (hk, False)
     assert gip_compat.search_redirect(src, src, headers) == (step, "extra")
     assert gip_compat.search_redirect(src, src, wrapped)[0] == (hk, False)
@@ -514,7 +544,8 @@ PY
 preserved=("${identity_files[@]}" compat.json anonymous-preferences.json)
 for release in bb2f986c00b926b43e4bad86736c531729d90e78 \
                4d2eb9e9c7de50dac154ab08984cb4e39d54e352 \
-               22b30825e70368e36ca484274faa5ba3fdf089db; do
+               22b30825e70368e36ca484274faa5ba3fdf089db \
+               4aa2798067c6fc9861bc447300ba7121055e8a67; do
     install_cli_release "$release"
     start_waiting_job
     gip compat on
@@ -532,7 +563,7 @@ for release in bb2f986c00b926b43e4bad86736c531729d90e78 \
     check_waiting_job
     gip uninstall
     check_clean
-    echo "Verified ${release:0:7} live upgrade, HK search metadata and wrapper locales, unchanged dual identities, preferences, deadline, next slot, history and clean uninstall."
+    echo "Verified ${release:0:7} live upgrade, HK search metadata and wrapper locales, ordinary second hop and protected stop, unchanged dual identities, preferences, deadline, next slot, history and clean uninstall."
 done
 
 # The old logs command printed worker.log last, so a previous stop appeared

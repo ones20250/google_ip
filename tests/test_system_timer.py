@@ -24,6 +24,39 @@ class IsolatedProgramTest(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "requires Linux filesystem semantics")
 class SystemTimerTest(unittest.TestCase):
+    def test_lock_waits_only_for_a_direct_check_with_a_deadline(self):
+        import fcntl
+        from contextlib import ExitStack
+        entry = self.base / "gip"
+        entry.touch()
+        with ExitStack() as stack:
+            def directory():
+                fd = os.open(self.base, os.O_RDONLY | os.O_DIRECTORY)
+                stack.callback(os.close, fd)
+                return fd
+            owner, waiter = directory(), directory()
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            with patch.object(self.manager.time, "sleep") as sleep:
+                with self.assertRaises(BlockingIOError):
+                    self.manager.manager_lock(waiter, "update", entry, stack)
+                sleep.assert_not_called()
+            for action in ("stop", "update", "uninstall"):
+                with ExitStack() as running:
+                    self.manager.manager_lock(owner, "check-search", entry, running)
+                    with patch.object(self.manager.time, "monotonic", side_effect=[0, 39]), \
+                         patch.object(self.manager.time, "sleep") as sleep:
+                        with self.assertRaises(BlockingIOError):
+                            self.manager.manager_lock(waiter, action, entry, stack)
+                        sleep.assert_called_once()
+                    def finish(_):
+                        running.close()
+                        fcntl.flock(owner, fcntl.LOCK_UN)
+                    with patch.object(self.manager.time, "sleep", side_effect=finish):
+                        self.manager.manager_lock(waiter, action, entry, stack)
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(waiter, fcntl.LOCK_UN)
+
     def setUp(self):
         with patch.object(sys, "path", [str(ROOT), *sys.path]):
             import gip_root
