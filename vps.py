@@ -1052,6 +1052,16 @@ def _check_search_window(active, idle):
             raise SystemExit("后台没有足够的空闲时间，未搜索。请在一轮结束后核验，无需停止后台。")
 
 
+def _live_dual(active):
+    # Only use the public schedule label from this active marker. Do not
+    # inspect private resume arguments or infer a running job from old data.
+    try:
+        plan = _read_schedule(PLAN, since_ns=os.fstat(active).st_mtime_ns)
+    except (OSError, ValueError, SystemExit):
+        return False
+    return DUAL_DESCRIPTION in plan.partition("。")[0]
+
+
 def dispatch(action, args, control, original=False):
     if action not in ("uninstall", "stop", "status") and os.path.lexists(HOME / ".uninstalling"):
         raise SystemExit("上次卸载未完成，请继续执行 gip uninstall。")
@@ -1086,13 +1096,17 @@ def dispatch(action, args, control, original=False):
     if action == "compat":
         return gip_compat.configure(state, args[0] if args else None)
     if action in ("report", "quality", "diagnose"):
+        dual = False
         try:
             with active_file(create=False) as current:
                 idle = lock(current)
+                if action == "diagnose" and not idle and not original:
+                    dual = _live_dual(current.fileno())
         except FileNotFoundError:
             idle = True
         if action == "diagnose":
-            return gip_diagnostics.diagnose(state, idle=idle, halted=HALTED.exists(), stopping=STOP.exists())
+            return gip_diagnostics.diagnose(state, idle=idle, halted=HALTED.exists(), stopping=STOP.exists(),
+                                            dual=dual)
         if action == "report" and (state / gip_diagnostics.TURNS).is_file():
             gip_diagnostics.turns(state, datetime.now(timezone.utc))
         show = history.report if action == "report" else history.quality
@@ -1178,7 +1192,10 @@ def dispatch(action, args, control, original=False):
             print("浏览器已安装。" if BROWSER_READY.is_file() else "浏览器未安装。")
             gip_compat.describe(STATE)
             resume.describe(HOME)
-            history.show_health(STATE, idle=idle)
+            info = history.read_health(STATE)
+            history.show_health(STATE, idle=idle, info=info)
+            if not (idle or original or STOP.exists() or HALTED.exists()) and _live_dual(active):
+                gip_diagnostics.show_progress(STATE, info.get("dual", {}), datetime.now(timezone.utc))
             if os.path.lexists(HOME / ".uninstalling"):
                 print("上次卸载未完成，请继续执行 gip uninstall。")
             return

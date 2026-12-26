@@ -5,6 +5,7 @@ from datetime import datetime, timezone, timedelta
 import gip_history as history
 import gip_compat
 import gip_windows
+import identity_state
 
 
 TURNS = "dual_turns.jsonl"
@@ -176,7 +177,131 @@ def _latest(label, item, idle):
     print("  ".join(parts))
 
 
-def diagnose(state, *, idle, halted, stopping):
+def _series_for(state, family, health, row, stamp):
+    """Select only the most recent observed dual route, never a previous plan's first sample."""
+    mode, target = row.get("location_source"), row.get("expected_country")
+    region, exit_id = row.get("region"), row.get("exit_id")
+    if (mode not in ("ip", "city", "manual") or "expected_country" not in row
+            or target != row.get("target") or (target is not None and history._country(target) == "-")
+            or not all(isinstance(field, str) and field for field in (region, exit_id))):
+        return None
+    # Health times have second precision. An unfinished turn can still show
+    # the last completed observation, unless the active exit has changed.
+    start = _attempt(health)
+    if health.get("phase") in ("完成", "部分完成") and start and stamp < start:
+        return None
+    identity = identity_state.read(state, family)
+    if identity and (identity["exit_id"] != exit_id or identity.get("expected_country") != target
+                     or identity["mode"] != ("preset" if mode == "city" else mode)):
+        return None
+    return history.MaintenanceStreak(region, target, family, exit_id, "dual", automatic=mode == "ip")
+
+
+def _unmet(row):
+    """Describe only fixed labels. Never interpolate a saved country, source or error."""
+    verdict = row.get("verdict")
+    if verdict == "BLOCKED":
+        return "访问受限"
+    if verdict == "CONFLICT":
+        return "地区证据冲突"
+    signals = row.get("signals")
+    target = row.get("expected_country")
+    problems = []
+    for key, field, label in (("google", "jump", "Google"), ("yt_premium", "yt_premium", "YouTube Premium"),
+                              ("yt_music", "yt_music", "YouTube Music")):
+        signal = signals.get(key) if isinstance(signals, dict) else None
+        source = signal.get("source") if isinstance(signal, dict) else None
+        if source == "blocked":
+            problems.append(label + " 访问受限")
+        elif source == "unsupported":
+            problems.append(label + " 地区不可用")
+        elif source == "redirect":
+            problems.append(label + " 跳转未取得国家")
+        elif history._country(row.get(field)) == "-":
+            problems.append(label + " 地区未知")
+        elif target and row[field] != target:
+            problems.append(label + " 与期望不符")
+    return "、".join(problems) or "三路读数不一致或证据无效"
+
+
+def _progress_line(family, streak, row, now, missing):
+    if streak is None:
+        print(f"IPv{family}  连续达标 —  剩余 —  进度 —")
+        print("  说明  " + missing)
+        return
+    span = history.MAINTAIN_SPAN
+    elapsed = timedelta(0)
+    ready = False
+    count, first, last = streak.result(now)
+    if streak.broken:
+        reason = "历史记录不完整，等待新样本"
+    elif streak.last is None:
+        reason = "暂无可核对的样本"
+    elif streak.last > now:
+        reason = "样本时间晚于当前时间，请核对系统时钟"
+    elif now - streak.last > history.MAX_GAP:
+        reason = "最新样本已超过 12 小时"
+    elif not count:
+        reason = _unmet(row)
+    else:
+        elapsed = last - first
+        ready = history.maintenance_ready(count, first, last)
+        if ready:
+            reason = "已满足保养条件，下次调度按最新记录判断"
+        elif count < history.MAINTAIN_MIN_OK_RECORDS:
+            reason = f"有效样本 {count}/{history.MAINTAIN_MIN_OK_RECORDS} 条，需继续观测"
+        else:
+            reason = "连续达标时长不足 72 小时"
+    # The clock between observations never earns credit. Round remaining time
+    # up so a streak one second short cannot appear complete.
+    minutes = elapsed // timedelta(minutes=1)
+    remaining = max(0, span // timedelta(minutes=1) - minutes)
+    percent = min(100 if ready else 99, elapsed * 100 // span)
+    print(f"IPv{family}  连续达标 {minutes // 60} 小时 {minutes % 60:02d} 分"
+          f"  剩余 {remaining // 60} 小时 {remaining % 60:02d} 分  进度 {percent}%")
+    print("  " + ("" if ready else "未达标原因  ") + reason)
+
+
+def _observations(state, selected):
+    latest = {}
+    for row, stamp in history.records(state):
+        for streak in selected.values():
+            streak.observe(row, stamp)
+        family = row.get("ip_version")
+        if stamp and row.get("route") == "dual" and family in ("4", "6") and row.get("session") != "probe":
+            latest[family] = row, stamp
+    return latest
+
+
+def show_progress(state, routes, now):
+    """Two streaming passes keep just two selectors, even across log rotation."""
+    print("双栈保养模式进度（72 小时，按最近样本计算，剩余为所需达标时长）")
+    observed = {f for f, item in routes.items() if item.get("evidence") or item.get("verdict")}
+    selected = {}
+    latest = _observations(state, selected) if observed else {}
+    for family, (row, stamp) in latest.items():
+        if family in observed:
+            streak = _series_for(state, family, routes[family], row, stamp)
+            if streak:
+                selected[family] = streak
+    checked = _observations(state, selected) if selected else {}
+    for family in ("4", "6"):
+        health = routes.get(family, {})
+        missing = "本次计划尚无地区样本"
+        if family in selected and checked.get(family, (None, None))[1] != latest[family][1]:
+            # The worker appended a sample or rotated history between passes.
+            del selected[family]
+            missing = "地区记录正在更新，请稍后查看"
+        elif health.get("phase") == "线路未通":
+            missing = "线路未通，等待有效样本"
+        elif health.get("phase") == "降频跳过":
+            missing = "本轮已降频，暂无可核对的样本"
+        elif family in observed:
+            missing = "暂无与当前出口和定位匹配的样本"
+        _progress_line(family, selected.get(family), latest.get(family, ({}, None))[0], now, missing)
+
+
+def diagnose(state, *, idle, halted, stopping, dual=False):
     now = datetime.now(timezone.utc)
     status = ("已保护停止" if halted else "未运行") if idle else ("正在停止" if stopping else "运行中")
     print("=== gip 脱敏诊断（本地离线）===")
@@ -188,6 +313,8 @@ def diagnose(state, *, idle, halted, stopping):
             _latest("IPv" + v, info["dual"].get(v), idle)
     else:
         _latest("增强版最近状态", info, idle)
+    if dual and not (idle or halted or stopping):
+        show_progress(state, info.get("dual", {}), now)
     turns(state, now, redacted=True)
     print("地区与请求按各线路最近的出口和配置分组，与调度统计的范围不同。")
     gip_windows.show(state, now=now, redacted=True)

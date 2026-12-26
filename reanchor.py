@@ -35,7 +35,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from email.message import Message
 from html.parser import HTMLParser
 from http.cookiejar import CookieJar
@@ -770,8 +770,8 @@ def run_probe(region, args, ip, log, *, blocked=False):
 # 唤醒间隔由外层调度器决定。降频决策在脚本内。手动跑（终端）和
 # 显式 --actions 的运行不降频；--no-maintain 可整体关掉。
 # --------------------------------------------------------------------------
-MAINTAIN_SPAN = timedelta(hours=72)
-MAINTAIN_MIN_OK_RECORDS = 6   # 且至少几条 OK 记录，防止两三条记录误判
+MAINTAIN_SPAN = history.MAINTAIN_SPAN
+MAINTAIN_MIN_OK_RECORDS = history.MAINTAIN_MIN_OK_RECORDS
 MAINTAIN_LIGHT_HOURS = 6      # 保养期轻动作间隔
 MAINTAIN_FULL_HOURS = 24      # 保养期全量压舱间隔
 MAINTAIN_LIGHT_ACTIONS = 2
@@ -785,34 +785,12 @@ def _maintain_key(region, args):
 
 def _ok_streak(region, args):
     """Return count and measured UTC endpoints, never extrapolating to the current time."""
-    last = start = reading = None
-    route = getattr(args, "route", "unknown")
-    target = expected_country(region)
-    count = 0
+    streak = history.MaintenanceStreak(
+        region["code"], expected_country(region), args.ip_version or "any", args.exit_id,
+        getattr(args, "route", "unknown"), automatic=region.get("location_source") == "ip")
     for rec, stamp in history.records(STATE_DIR):
-        if stamp is None:
-            last = start = None
-            count = 0
-            continue
-        if (rec.get("region"), rec.get("target"), rec.get("ip_version"), rec.get("exit_id"),
-                rec.get("route", "unknown")) != (
-                region["code"], target, args.ip_version or "any", args.exit_id, route):
-            continue
-        if region.get("location_source") == "ip" and "expected_country" not in rec:
-            continue
-        sample = history.reading(rec)
-        if sample != reading or (last is not None and not timedelta(0) <= stamp - last <= history.MAX_GAP):
-            start, count = None, 0
-        reading = sample
-        last = stamp
-        if history.consistent(rec, target):
-            start = start or stamp
-            count += 1
-        else:
-            start, count = None, 0
-    if start and last and timedelta(0) <= datetime.now(timezone.utc) - last <= history.MAX_GAP:
-        return count, start, last
-    return 0, None, None
+        streak.observe(rec, stamp)
+    return streak.result(datetime.now(timezone.utc))
 
 
 def decide_maintain(region, args, log):
@@ -821,7 +799,7 @@ def decide_maintain(region, args, log):
             or sys.stdout.isatty()):
         return None
     count, start, last = _ok_streak(region, args)
-    if count < MAINTAIN_MIN_OK_RECORDS or not start or not last or last - start < MAINTAIN_SPAN:
+    if not history.maintenance_ready(count, start, last):
         return None
     state = history.read_json(STATE_DIR / "maintain_state.json")
     mine = state.get(_maintain_key(region, args), {})

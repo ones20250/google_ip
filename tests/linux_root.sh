@@ -255,10 +255,14 @@ echo "Verified one-command root update from 3e1c217 with active dual job, identi
 # The dedicated account has a fixed PATH. In this disposable container only,
 # substitute the one main lookup. All Git fetches and revision checks stay real.
 dual_health_release=5c339a46b5b4e4f8337039b33057fa19ba4dc00f
+dual_recovery_release=d81be021973732b97c7d85cc764648ac43d61fd3
+has_health_fixture() {
+    [[ $1 == "$dual_health_release" || $1 == "$dual_recovery_release" ]]
+}
 install_cli_release() {
     installed=$1
     local digest=c4b99b0309e9deeb4152c2c1e908dc16e4742c674ab2862874e7310565a7fead
-    if [[ $installed == "$dual_health_release" ]]; then
+    if has_health_fixture "$installed"; then
         digest=ec5110693cd7d460572e8db5363b685267972c77b1f0d102920bd51194a20383
     fi
     curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$installed/install.sh" > /tmp/cli-install
@@ -519,14 +523,30 @@ def check_boundaries(fixed):
 
 step = gip_compat.follow_target("search", src, src, headers)
 if sys.argv[3] == "before":
-    if sys.argv[4].startswith("5c339a4"):
+    if sys.argv[4].startswith(("5c339a4", "d81be02")):
         import gip_diagnostics, gip_history
         check_boundaries(True)
         # Keep the pre-update schema and both segments from the installed
         # release. Seed distinct partial streaks while waiting for IPv6.
         for family in ("6", "4"):
             gip_history.health(state, "开始", family=family)
-            gip_history.health(state, "部分完成", family=family, verdict="PARTIAL", evidence=True)
+            verdict = "PARTIAL"
+            if sys.argv[4].startswith("d81be02"):
+                # Partial action completion can still produce a valid region sample.
+                from datetime import datetime, timezone, timedelta
+                now = datetime.now(timezone.utc)
+                if family == "4":
+                    verdict = "OK"
+                for age in ((36, 24, 12, 0) if family == "4" else (0,)):
+                    country = "US" if family == "4" else ""
+                    source = "footer_ip" if country else "redirect"
+                    gip_history.append_record(state, dict(
+                        ts=(now - timedelta(hours=age)).isoformat(), region="AUTO-US", ip_version=family,
+                        target="US", expected_country="US", route="dual", location_source="ip",
+                        exit_id=family * 16, session="partial", verdict=verdict,
+                        jump=country, yt_premium="US", yt_music=country,
+                        signals={"google": {"source": source}}))
+            gip_history.health(state, "部分完成", family=family, verdict=verdict, evidence=True)
             gip_diagnostics.record(state, family)
             if family == "6":
                 gip_history.rotate(state / gip_diagnostics.TURNS, 1)
@@ -547,6 +567,8 @@ if sys.argv[3] == "before":
     else:
         assert step is None
     region = reanchor.load_regions()["US-Los_Angeles"]
+    if sys.argv[4].startswith("d81be02"):
+        region.update(code="AUTO-US", location_source="ip", expected_country="US")
     for family, profile in (("6", 3), ("4", 0)):
         os.environ.update(REANCHOR_MANAGED="1", GIP_DUAL_FAMILY=family)
         _, name, preset, ua, _ = reanchor_upstream.PERSONAS[profile]
@@ -565,14 +587,17 @@ for release in bb2f986c00b926b43e4bad86736c531729d90e78 \
                4d2eb9e9c7de50dac154ab08984cb4e39d54e352 \
                22b30825e70368e36ca484274faa5ba3fdf089db \
                4aa2798067c6fc9861bc447300ba7121055e8a67 \
-               "$dual_health_release"; do
+               "$dual_health_release" "$dual_recovery_release"; do
     install_cli_release "$release"
     start_waiting_job
     gip compat on
     seed_compat_preference
     redirect_fixture before
+    if [[ $release == "$dual_recovery_release" ]]; then
+        worker cat "$state/probe_history.jsonl" > /root/expected-probe_history.jsonl
+    fi
     preserved=("${identity_files[@]}" compat.json anonymous-preferences.json)
-    if [[ $release == "$dual_health_release" ]]; then
+    if has_health_fixture "$release"; then
         preserved+=(health.json dual_turns.jsonl.1 dual_turns.jsonl)
     fi
     for file in "${preserved[@]}"; do worker cat "$state/$file" > "/root/before-$file"; done
@@ -585,10 +610,25 @@ for release in bb2f986c00b926b43e4bad86736c531729d90e78 \
     grep -qF iphone-safari /root/identity-check
     gip diagnose > /root/gip-diagnostic
     grep -F '脱敏诊断结束' /root/gip-diagnostic
-    if [[ $release == "$dual_health_release" ]]; then
+    if has_health_fixture "$release"; then
         grep -E '^IPv4 .*连续部分完成 18( |$)' /root/gip-diagnostic
         grep -E '^IPv6 .*连续部分完成 176( |$)' /root/gip-diagnostic
-        echo "Verified 5c339a4 retained both partial streaks and both dual turn history segments."
+        echo "Verified ${release:0:7} retained both partial streaks and both dual turn history segments."
+    fi
+    if [[ $release == "$dual_recovery_release" ]]; then
+        gip status > /root/gip-progress-status
+        grep -F '下次启动 IPv6' /root/gip-progress-status
+        grep -F '连续部分完成 18' /root/gip-progress-status
+        grep -F '连续部分完成 176' /root/gip-progress-status
+        for view in /root/gip-progress-status /root/gip-diagnostic; do
+            grep -F '双栈保养模式进度' "$view"
+            grep -F 'IPv4  连续达标 36 小时 00 分  剩余 36 小时 00 分  进度 50%' "$view"
+            grep -F 'IPv6  连续达标 0 小时 00 分  剩余 72 小时 00 分  进度 0%' "$view"
+            grep -F 'Google 跳转未取得国家' "$view"
+        done
+        # Reading the new progress view must not modify the restored state.
+        for file in "${preserved[@]}"; do worker cmp "$state/$file" - < "/root/before-$file"; done
+        echo "Verified d81be02 live upgrade, maintenance progress in status and diagnose, unchanged state."
     fi
     check_waiting_job
     gip uninstall

@@ -112,6 +112,35 @@ def exercise(home, original):
             time.sleep(0.25)
         raise AssertionError("missing completed IPv" + current + " cycle")
 
+    def snapshot():
+        paths = [runtime / name for name in ("schedule.txt", "until", "resume.json", "last-plan.json",
+                                             "active.lock", "stop", "halted")]
+        return {p: p.read_bytes() for p in [*paths, *(runtime / "state").iterdir()] if p.is_file()}
+
+    def check_progress(rows):
+        before = snapshot()
+        status, diagnostics = gip("status"), gip("diagnose")
+        assert snapshot() == before, "reading progress changed the plan or state"
+        assert "后台运行中" in status and "浏览器未安装" in status and "后台 运行中" in diagnostics
+        assert not (runtime / "browsers").exists()
+        for output in (status, diagnostics):
+            _, heading, progress = output.partition("双栈保养模式进度")
+            assert heading and "IPv4" in progress and "IPv6" in progress
+            # The first check precedes the first IPv6 observation. After the
+            # second, both routes have just one sample and no elapsed span.
+            assert progress.count("有效样本 1/6 条") == len(rows), progress
+            for row in rows:
+                expected = f"IPv{row['ip_version']}  连续达标 0 小时 00 分  剩余 72 小时 00 分  进度 0%"
+                assert expected in progress, progress
+            if len(rows) == 1:
+                assert "IPv6  连续达标 —" in progress and "本次计划尚无地区样本" in progress
+            for value in ("8.8.8.8", "2001:4860:4860::8888", "cycle fixture"):
+                assert value not in output
+            for row in rows:
+                assert row["exit_id"] not in output and row["region"] not in output
+                assert row["ts"] not in diagnostics
+        return diagnostics
+
     # Adopt the detached supervisor so the test can reap it even under a shell as PID 1.
     assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
     started = time.monotonic()
@@ -120,20 +149,20 @@ def exercise(home, original):
         assert not (runtime / "state/compat.json").exists()
         gip("start", "--dual-stack", "--interval-minutes", "1", "--jitter-seconds", "0", "--expect-country", "US")
         first, supervisor, t4 = await_slot("4", "6", 20)
-        def snapshot():
-            return {p: p.read_bytes() for p in [runtime / "schedule.txt", runtime / "until",
-                    *(runtime / "state").iterdir()] if p.is_file()}
         before = snapshot()
         checked = gip("check-search", "US")
         assert checked.count("香港站 /url 已跟随") == 2 and snapshot() == before
         print("Verified installed check-search between dual slots, unchanged schedule, history and runtime state.")
-        assert "后台 运行中" in gip("diagnose")
+        history = runtime / "state/probe_history.jsonl"
+        first_rows = [json.loads(line) for line in history.read_text().splitlines()]
+        assert [r["ip_version"] for r in first_rows] == ["4"]
+        check_progress(first_rows)
         assert "已有后台任务" in gip("check-google", "--ipv6", reject=True)
         assert "已有后台任务" in gip("start", "--dual-stack", reject=True)
         second, parent, t6 = await_slot("6", "4", 85)
         elapsed = time.monotonic() - started
         assert first != second and parent == supervisor and elapsed >= 60 and t6 - t4 >= 55
-        rows = [json.loads(line) for line in (runtime / "state/probe_history.jsonl").read_text().splitlines()]
+        rows = [json.loads(line) for line in history.read_text().splitlines()]
         assert [(r["route"], r["ip_version"]) for r in rows] == [("dual", "4"), ("dual", "6")]
         assert all(r["verdict"] == "OK" and r["session"] == "done" for r in rows)
         assert all(r["requests"].get("compat") is True for r in rows)
@@ -141,9 +170,9 @@ def exercise(home, original):
         print("Verified default compatibility active on both scheduled workers without a separate enable command.")
         assert [r["requests"]["source"] for r in rows] == ["trends+seed", "cache"]
         quality = gip("quality")
-        diagnostics = gip("diagnose")
+        diagnostics = check_progress(rows)
+        print("Verified read-only dual 72h progress in installed status and diagnose before and after IPv6.")
         assert all(f"IPv{v} 24 小时 共 1 轮" in diagnostics for v in ("4", "6")), diagnostics
-        assert all(row["exit_id"] not in diagnostics and row["region"] not in diagnostics for row in rows)
         assert "脱敏诊断结束" in diagnostics
         assert quality.count("常规请求成功 1/1") == 2 and quality.count("US 达标") == 2
         assert "IPv4" in quality and "IPv6" in quality and "cycle fixture" not in quality

@@ -263,8 +263,9 @@ def _text(value):
     return "".join(c for c in value[:90] if c.isprintable()) if isinstance(value, str) and value else "-"
 
 
-def show_health(state, *, idle=False):
-    info = read_health(state)
+def show_health(state, *, idle=False, info=None):
+    if info is None:
+        info = read_health(state)
     if not info:
         return
     routes = info.get("dual")
@@ -297,6 +298,52 @@ def _show_one(label, info, idle):
 
 
 MAX_GAP = timedelta(hours=12)
+MAINTAIN_SPAN = timedelta(hours=72)
+MAINTAIN_MIN_OK_RECORDS = 6
+
+
+def maintenance_ready(count, start, last):
+    return (count >= MAINTAIN_MIN_OK_RECORDS and start is not None and last is not None
+            and last - start >= MAINTAIN_SPAN)
+
+
+class MaintenanceStreak:
+    """One route's measured samples. Shared by the scheduler and offline display."""
+
+    def __init__(self, region, target, family, exit_id, route, *, automatic):
+        self.key = region, target, family, exit_id, route
+        self.target = target
+        self.automatic = automatic
+        self.start = self.last = self.sample = None
+        self.count = 0
+        self.broken = False
+
+    def observe(self, row, stamp):
+        if stamp is None:
+            self.last = self.start = None
+            self.count = 0
+            self.broken = True
+            return
+        if (row.get("region"), row.get("target"), row.get("ip_version"), row.get("exit_id"),
+                row.get("route", "unknown")) != self.key:
+            return
+        if self.automatic and "expected_country" not in row:
+            return
+        value = reading(row)
+        if value != self.sample or (self.last is not None and not timedelta(0) <= stamp - self.last <= MAX_GAP):
+            self.start, self.count = None, 0
+        self.broken = False
+        self.sample, self.last = value, stamp
+        if consistent(row, self.target):
+            self.start = self.start or stamp
+            self.count += 1
+        else:
+            self.start, self.count = None, 0
+
+    def result(self, now):
+        if self.start and self.last and timedelta(0) <= now - self.last <= MAX_GAP:
+            return self.count, self.start, self.last
+        return 0, None, None
 
 
 def reading(row):
