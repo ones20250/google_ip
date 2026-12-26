@@ -126,6 +126,45 @@ class HistoryTest(unittest.TestCase):
             self.assertIsNone(decide())
         print("Verified 62h, 71:59:59 and 72h observations, independent routes and families.")
 
+    def test_dual_maintenance_uses_observations_after_an_interrupted_turn(self):
+        self.args.route, self.args.dry_run, self.args.actions = "dual", False, 0
+        self.region.update(code="CUSTOM-test", location_source="manual")
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        history.save_json(self.root / history.HEALTH, {"dual": {
+            "4": {"phase": "部分完成", "partials": 119},
+            "6": {"phase": "部分完成", "partials": 142},
+        }})
+        history.health(self.root, "开始", family="4")
+        history.health(self.root, "未取得结果", family="4", reason="上次开机期间本轮中断")
+        routes = history.read_health(self.root)["dual"]
+        self.assertEqual(routes["4"].get("partials", 0), 0)
+        self.assertEqual(routes["6"]["partials"], 142)
+
+        # Keep identical health counters while replaying different probe histories.
+        with (patch.object(reanchor, "datetime", wraps=datetime) as clock,
+              patch.object(sys.stdout, "isatty", return_value=False)):
+            clock.now.return_value = start + timedelta(hours=73)
+            for partial, missed, expected in (
+                (True, range(36, 37), (None, None)),       # Only Premium reports US.
+                (False, range(36, 37), ("full", "full")),  # Two hours between IPv4 samples.
+                (False, range(36, 48), (None, "full")),    # Thirteen hours, IPv6 unaffected.
+            ):
+                with self.subTest(partial=partial, missed=missed):
+                    self.path.unlink(missing_ok=True)
+                    fields = dict(source="redirect", jump="", yt_music="", verdict="PARTIAL") if partial else {}
+                    for hour in range(73):
+                        for family, minute in (("4", 0), ("6", 20)):
+                            if family == "4" and hour in missed:
+                                continue
+                            stamp = start + timedelta(hours=hour, minutes=minute)
+                            self.write(route="dual", region=self.region["code"], location_source="manual",
+                                       ip_version=family, ts=stamp.isoformat(), **fields)
+                    for family, mode in zip("46", expected):
+                        self.args.ip_version = family
+                        self.assertEqual(reanchor.decide_maintain(self.region, self.args, lambda *_: None), mode)
+                        if partial:
+                            self.assertEqual(reanchor._ok_streak(self.region, self.args), (0, None, None))
+
     def test_history_must_be_complete_current_and_from_the_selected_route(self):
         self.args.route, self.args.dry_run, self.args.actions = "dual", False, 0
         now = datetime.now(timezone.utc)

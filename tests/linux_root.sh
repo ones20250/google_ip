@@ -254,10 +254,15 @@ echo "Verified one-command root update from 3e1c217 with active dual job, identi
 # Exercise the installed CLI on released versions before publishing the candidate.
 # The dedicated account has a fixed PATH. In this disposable container only,
 # substitute the one main lookup. All Git fetches and revision checks stay real.
+dual_health_release=5c339a46b5b4e4f8337039b33057fa19ba4dc00f
 install_cli_release() {
     installed=$1
+    local digest=c4b99b0309e9deeb4152c2c1e908dc16e4742c674ab2862874e7310565a7fead
+    if [[ $installed == "$dual_health_release" ]]; then
+        digest=ec5110693cd7d460572e8db5363b685267972c77b1f0d102920bd51194a20383
+    fi
     curl -fsSL --retry 3 "https://raw.githubusercontent.com/ones20250/google_ip/$installed/install.sh" > /tmp/cli-install
-    echo "c4b99b0309e9deeb4152c2c1e908dc16e4742c674ab2862874e7310565a7fead  /tmp/cli-install" | sha256sum -c -
+    echo "$digest  /tmp/cli-install" | sha256sum -c -
     bash /tmp/cli-install --no-menu --revision "$installed"
     test "$(worker git --no-optional-locks -C "$src" rev-parse HEAD)" = "$installed"
 }
@@ -514,7 +519,22 @@ def check_boundaries(fixed):
 
 step = gip_compat.follow_target("search", src, src, headers)
 if sys.argv[3] == "before":
-    if sys.argv[4].startswith("4aa2798"):
+    if sys.argv[4].startswith("5c339a4"):
+        import gip_diagnostics, gip_history
+        check_boundaries(True)
+        # Keep the pre-update schema and both segments from the installed
+        # release. Seed distinct partial streaks while waiting for IPv6.
+        for family in ("6", "4"):
+            gip_history.health(state, "开始", family=family)
+            gip_history.health(state, "部分完成", family=family, verdict="PARTIAL", evidence=True)
+            gip_diagnostics.record(state, family)
+            if family == "6":
+                gip_history.rotate(state / gip_diagnostics.TURNS, 1)
+        snapshot = gip_history.read_health(state)
+        snapshot["dual"]["4"]["partials"] = 18
+        snapshot["dual"]["6"]["partials"] = 176
+        gip_history.save_json(state / gip_history.HEALTH, snapshot)
+    elif sys.argv[4].startswith("4aa2798"):
         check_boundaries(False)
     elif sys.argv[4].startswith("22b3082"):
         assert step == (hk, False)
@@ -541,16 +561,20 @@ else:
         assert gip_compat.search_redirect(src, src, response)[0] == (expected, False)
 PY
 }
-preserved=("${identity_files[@]}" compat.json anonymous-preferences.json)
 for release in bb2f986c00b926b43e4bad86736c531729d90e78 \
                4d2eb9e9c7de50dac154ab08984cb4e39d54e352 \
                22b30825e70368e36ca484274faa5ba3fdf089db \
-               4aa2798067c6fc9861bc447300ba7121055e8a67; do
+               4aa2798067c6fc9861bc447300ba7121055e8a67 \
+               "$dual_health_release"; do
     install_cli_release "$release"
     start_waiting_job
     gip compat on
     seed_compat_preference
     redirect_fixture before
+    preserved=("${identity_files[@]}" compat.json anonymous-preferences.json)
+    if [[ $release == "$dual_health_release" ]]; then
+        preserved+=(health.json dual_turns.jsonl.1 dual_turns.jsonl)
+    fi
     for file in "${preserved[@]}"; do worker cat "$state/$file" > "/root/before-$file"; done
     update_to_candidate
     check_waiting_job
@@ -559,7 +583,13 @@ for release in bb2f986c00b926b43e4bad86736c531729d90e78 \
     gip identity --offline > /root/identity-check
     grep -qF win-chrome /root/identity-check
     grep -qF iphone-safari /root/identity-check
-    gip diagnose | grep -F '脱敏诊断结束'
+    gip diagnose > /root/gip-diagnostic
+    grep -F '脱敏诊断结束' /root/gip-diagnostic
+    if [[ $release == "$dual_health_release" ]]; then
+        grep -E '^IPv4 .*连续部分完成 18( |$)' /root/gip-diagnostic
+        grep -E '^IPv6 .*连续部分完成 176( |$)' /root/gip-diagnostic
+        echo "Verified 5c339a4 retained both partial streaks and both dual turn history segments."
+    fi
     check_waiting_job
     gip uninstall
     check_clean

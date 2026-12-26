@@ -515,6 +515,7 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
         from vps_memory import available_mib, RESERVE_MIB
         args = [arg for arg in args if arg != "--dual-stack"]
     unavailable = set()
+    first_turn = not handoff
     if handoff:
         text, family, when = handoff
         if dual:
@@ -531,7 +532,8 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
             publish(label + "本轮执行中")
         started = time.monotonic()
         room = available_mib() if dual else None
-        if dual and history.cooldown_due(history.read_health(STATE).get("dual", {}).get(family, {})):
+        prior = history.read_health(STATE).get("dual", {}).get(family, {}) if dual else {}
+        if dual and history.cooldown_due(prior):
             history.health(STATE, "跳转暂缓", reason="连续多轮仅普通跳转，本次暂缓，下次轮到该线路再检查",
                            family=family)
             gip_diagnostics.record(STATE, family)
@@ -554,7 +556,7 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
             rc = run_child(options, deadline, active, original, env.copy(), on_start)
             if dual:
                 history.end_turn(STATE, family, rc)
-                gip_diagnostics.record(STATE, family)
+                gip_diagnostics.record(STATE, family, previous=prior.get("partials"), first=first_turn)
             if rc is None:
                 return
             if dual and rc == 75:
@@ -570,6 +572,7 @@ def supervise(args, deadline, active, original=False, *, interval_minutes=DEFAUL
             if dual:
                 family = "6" if family == "4" else "4"
         on_start = None
+        first_turn = False
         finished = time.monotonic()
         next_run, extra = next_slot(started, finished, interval_minutes, jitter_seconds)
         if publish:
@@ -653,7 +656,9 @@ def launch(args, active, control, original=False, *, resume_until=None, handoff=
         routes = history.read_health(STATE).get("dual")
         handoff = resume.boot_slot(text, end, interval, jitter, routes, time.time())
         for family, row in routes.items():
-            if row["phase"] == "开始":
+            if text == f"IPv{family} 本轮执行中":
+                gip_diagnostics.recover_turn(STATE, family, row)
+            elif row["phase"] == "开始":
                 history.health(STATE, "未取得结果", reason="上次开机期间本轮中断", family=family)
     if handoff and not manual and resume.interrupted(HOME):
         return False

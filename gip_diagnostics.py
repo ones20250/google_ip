@@ -14,14 +14,36 @@ CHECKS = {"primary": "首查正常", "retry": "原站重试恢复", "backup": "�
 ERRORS = {"dns": "解析失败", "connect": "连接失败", "timeout": "超时"}
 
 
-def record(state, family):
-    # Called only by the single supervisor after the worker exits or a scheduled skip.
-    # Even when the worker never reached the region probes the turn still matters.
+def _attempt(item):
+    try:
+        stamp = datetime.fromisoformat(item.get("attempt", ""))
+        if stamp.tzinfo is not None:
+            return stamp.astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def _count(value):
+    return value if type(value) is int and 0 < value <= 1_000_000 else 0
+
+
+def record(state, family, *, previous=0, recovered=False, first=False):
+    # Only the supervisor or the serialized boot recovery can close a turn.
     try:
         item = history.read_health(state).get("dual", {}).get(family, {})
         phase = item.get("phase")
         row = {"ts": history.now(), "family": family,
                "phase": phase if phase in PHASES else "未取得结果"}
+        if first:
+            row["first"] = True
+        if recovered:
+            row["boot_interruption"] = True
+            start = _attempt(item)
+            if start:
+                row["attempt"] = start.isoformat(timespec="seconds")
+        if _count(previous) and phase in ("完成", "降频跳过", "线路未通", "失败", "已停止", "未取得结果"):
+            row["reset_from"] = previous
         for key, allowed in (("exit_check", CHECKS), ("exit_error", ERRORS)):
             if item.get(key) in allowed:
                 row[key] = item[key]
@@ -31,9 +53,34 @@ def record(state, family):
         return
 
 
+def recover_turn(state, family, prior):
+    """Close one interrupted turn without replaying it or creating region evidence."""
+    phase = prior.get("phase")
+    if phase == "开始":
+        history.health(state, "未取得结果", reason="上次开机期间本轮中断", family=family)
+    elif phase not in ("已停止", "未取得结果"):
+        return
+    # SIGTERM can leave a terminal health state before the supervisor appends
+    # its row. A repeated recovery must not count a previously recorded stop.
+    start = _attempt(prior)
+    if start:
+        try:
+            for row, stamp in history._records(state, TURNS):
+                if (row.get("family") == family and row.get("phase") in ("已停止", "未取得结果")
+                        and stamp and (_attempt(row) == start or ("attempt" not in row and stamp >= start))):
+                    return
+        except OSError:
+            return  # Diagnostics must never prevent the other family resuming.
+    elif phase != "开始":
+        return  # Legacy state without an attempt cannot identify an unrecorded stop.
+    record(state, family, previous=prior.get("partials"), recovered=True)
+
+
 def turns(state, now, *, redacted=False):
     windows = {h: {v: Counter() for v in ("4", "6")} for h in (24, 72, 168)}
     recent = deque(maxlen=12)
+    resets, gaps = {}, {}
+    previous = None
     invalid = 0
     for row, stamp in history._records(state, TURNS):
         family, phase = row.get("family"), row.get("phase")
@@ -41,15 +88,31 @@ def turns(state, now, *, redacted=False):
         if (stamp is None or family not in ("4", "6") or phase not in PHASES
                 or method not in (None, *CHECKS) or error not in (None, *ERRORS)):
             invalid += 1
+            previous = None
             continue
         if stamp > now or stamp < now - timedelta(days=7):
+            previous = None
             continue
+        interrupted = phase in ("已停止", "未取得结果") and row.get("boot_interruption") is True
+        reset = _count(row.get("reset_from"))
+        if interrupted or (reset and phase not in ("部分完成", "资源等待", "跳转暂缓")):
+            resets[family] = (stamp, phase, reset, interrupted, _attempt(row))
+        # Older versions could lose the in-flight turn at reboot. An adjacent
+        # pair is a clue only. Never add a synthetic turn or assume a failure.
+        if phase in ("完成", "部分完成"):
+            if previous and previous[0] == family and previous[1] < stamp and row.get("first") is not True:
+                gaps[family] = (previous[1], stamp)
+            previous = (family, stamp)
+        else:
+            previous = None
         for hours, by_family in windows.items():
             if stamp < now - timedelta(hours=hours):
                 continue
             counts = by_family[family]
             counts["total"] += 1
             counts[phase] += 1
+            if interrupted:
+                counts["boot_interruption"] += 1
             if method:
                 counts[method] += 1
             if error:
@@ -62,17 +125,30 @@ def turns(state, now, *, redacted=False):
     if not any(windows[168].values()):
         print("近 7 天暂无新版调度记录。旧版未记录的跳过原因无法追溯。")
         return
-    print("仅统计升级后已写入的轮次。运行中和断电前未写入的轮次不计，窗口不可相加。")
+    print("只统计已写入的轮次。开机发现的中断按恢复时间计，未写入的旧记录不补算，窗口不可相加。")
     for h, routes in windows.items():
         label = "7 天" if h == 168 else f"{h} 小时"
         for v, c in routes.items():
             normal = c["完成"] + c["部分完成"]
             other = c["失败"] + c["未取得结果"] + c["已停止"]
             print(f"IPv{v} {label} 共 {c['total']} 轮  完成或部分完成 {normal}  首查未通 {c['线路未通']}"
-                  f"  跳转暂缓 {c['跳转暂缓']}  资源等待 {c['资源等待']}  降频跳过 {c['降频跳过']}  失败或中断 {other}")
+                  f"  跳转暂缓 {c['跳转暂缓']}  资源等待 {c['资源等待']}  降频跳过 {c['降频跳过']}  失败或中断 {other}"
+                  + (f"（其中开机发现中断 {c['boot_interruption']}）" if c["boot_interruption"] else ""))
             if any(c[k] for k in (*ERRORS, "retry", "backup", "rejected", "unreachable")):
                 print(f"  首次异常 解析 {c['dns']}  连接 {c['connect']}  超时 {c['timeout']}"
                       f"  原站重试恢复 {c['retry']}  备用恢复 {c['backup']}  未通过核验 {c['rejected']}")
+    for family, (stamp, phase, reset, interrupted, attempt) in sorted(resets.items()):
+        when = "" if redacted else f" {stamp:%m-%d %H:%M:%S} UTC"
+        label = "开机恢复发现上轮中断" if interrupted else phase
+        detail = f"连续部分完成计数重置{when}，{label}，此前连续部分完成 {reset} 轮" if reset else label + when
+        if interrupted and attempt and not redacted:
+            detail += f"，原轮开始 {attempt:%m-%d %H:%M:%S} UTC"
+        print(f"IPv{family} 近 7 天最近一次{detail}。")
+    for family, (start, end) in sorted(gaps.items()):
+        other = "6" if family == "4" else "4"
+        when = "" if redacted else f"（{start:%m-%d %H:%M:%S} 至 {end:%m-%d %H:%M:%S} UTC）"
+        print(f"近 7 天有相邻两条 IPv{family} 完成或部分完成记录{when}，中间没有 IPv{other} 调度记录。"
+              "可能跨任务或有旧版记录缺口，未计作失败。")
     if recent:
         print("最近跳过、异常和重试（UTC）")
         for stamp, family, phase, method, error in recent:

@@ -71,6 +71,90 @@ class Diagnosis(unittest.TestCase):
             self.assertIn(word, text)
         self.assertNotIn("SECRET", text)
 
+    def test_one_interrupted_ipv4_turn_explains_both_counters_and_counts_once(self):
+        history.save_json(self.state / history.HEALTH, {"dual": {
+            "4": {"phase": "部分完成", "partials": 119},
+            "6": {"phase": "部分完成", "partials": 142},
+        }})
+
+        def finish(families):
+            for family in families:
+                history.health(self.state, "开始", family=family)
+                history.health(self.state, "部分完成", verdict="PARTIAL", family=family)
+                diag.record(self.state, family)
+
+        finish("6" + "46" * 14)
+        history.health(self.state, "开始", family="4")
+        pending = history.read_health(self.state)["dual"]["4"]
+        self.assertEqual(pending["partials"], 133)
+        diag.recover_turn(self.state, "4", pending)
+        history.rotate(self.state / diag.TURNS, 1)
+        diag.recover_turn(self.state, "4", history.read_health(self.state)["dual"]["4"])
+        finish("6" + "46" * 18)
+        health = history.read_health(self.state)["dual"]
+        self.assertEqual([health[f]["partials"] for f in "46"], [18, 176])
+        self.assertEqual(list(history.records(self.state)), [])
+        result = self.output()
+        self.assertIn("IPv4 24 小时 共 33 轮  完成或部分完成 32", result)
+        self.assertIn("IPv6 24 小时 共 34 轮  完成或部分完成 34", result)
+        self.assertIn("失败或中断 1（其中开机发现中断 1）", result)
+        self.assertIn("开机恢复发现上轮中断，此前连续部分完成 133 轮", result)
+        self.assertNotIn("原轮开始", result)
+        self.assertNotIn("相邻两条", result)
+        self.assertNotIn(history.now()[:10], result)
+        with redirect_stdout(StringIO()) as local:
+            diag.turns(self.state, datetime.now(timezone.utc))
+        self.assertIn("原轮开始", local.getvalue())
+
+    def test_already_stopped_child_is_recorded_only_if_supervisor_missed_it(self):
+        for family, recorded in (("6", True), ("4", False)):
+            history.health(self.state, "开始", family=family)
+            history.health(self.state, "已停止", family=family, reason="private")
+            if recorded:
+                diag.record(self.state, family)
+            item = history.read_health(self.state)["dual"][family]
+            for _ in range(2):
+                diag.recover_turn(self.state, family, item)
+        rows = [r for r, _ in history._records(self.state, diag.TURNS)]
+        self.assertEqual([r["family"] for r in rows], ["6", "4"])
+        self.assertNotIn("boot_interruption", rows[0])
+        self.assertTrue(rows[1]["boot_interruption"])
+        self.assertNotIn("private", str(rows))
+        self.assertNotIn("private", self.output())
+        self.assertNotIn("计数重置", self.output())
+
+    def test_legacy_adjacent_turns_are_a_hint_not_a_failure(self):
+        now = datetime.now(timezone.utc)
+        for i, (family, phase, extra) in enumerate((
+                ("6", "部分完成", {}), ("6", "部分完成", {}),
+                ("4", "完成", {}), ("4", "完成", {"first": True}),
+                ("4", "资源等待", {}), ("4", "部分完成", {}),
+                ("4", "完成", {"reset_from": "SECRET", "first": True}),
+        )):
+            row = dict(ts=(now - timedelta(hours=8-i)).isoformat(), family=family, phase=phase, **extra)
+            history._append(self.state / diag.TURNS, row, 1024)
+        before = (self.state / diag.TURNS).read_bytes()
+        result = self.output()
+        self.assertIn("相邻两条 IPv6", result)
+        self.assertNotIn("相邻两条 IPv4", result)
+        self.assertNotIn("失败或中断 1", result)
+        self.assertNotIn("SECRET", result)
+        self.assertNotIn(" UTC", result)
+        self.assertNotIn("开机发现中断", result)
+        self.assertEqual((self.state / diag.TURNS).read_bytes(), before)
+
+    def test_interrupt_diagnostics_never_block_recovery_or_copy_untrusted_values(self):
+        history.health(self.state, "开始", family="6")
+        with patch.object(history, "_append", side_effect=OSError):
+            diag.recover_turn(self.state, "6", history.read_health(self.state)["dual"]["6"])
+        self.assertEqual(history.read_health(self.state)["dual"]["6"]["phase"], "未取得结果")
+        self.assertFalse((self.state / diag.TURNS).exists())
+        history.health(self.state, "完成", family="6")
+        diag.recover_turn(self.state, "6", history.read_health(self.state)["dual"]["6"])
+        self.assertFalse((self.state / diag.TURNS).exists())
+        diag.record(self.state, "6", previous=14)
+        self.assertIn("完成，此前连续部分完成 14 轮", self.output())
+
     def test_failure_does_not_affect_worker_or_reuse_old_diagnostics(self):
         history.health(self.state, "开始", family="6")
         history.exit_check(self.state, "6", "retry", "timeout")

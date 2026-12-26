@@ -574,6 +574,15 @@ def proxy_settings(): return {}
             self.assertEqual(json.loads(calls.read_text())[1], ["run", "--expect-country", "US", "--ipv6"])
             self.assertEqual((self.data / "until").read_text(), end)
             self.assertIn("上次开机期间本轮中断", self.cli("status"))
+            self.assertNotIn("已启动", self.cli("_resume"))
+            self.assertEqual(len(calls.read_text().splitlines()), 1)
+            diagnosis = self.cli("diagnose")
+            self.assertIn("IPv4 24 小时 共 1 轮  完成或部分完成 0", diagnosis)
+            self.assertIn("失败或中断 1（其中开机发现中断 1）", diagnosis)
+            self.assertIn("此前连续部分完成 4 轮", diagnosis)
+            self.assertNotIn("开机发现中断 2", self.cli("report"))
+            self.assertFalse((self.data / "state/probe_history.jsonl").exists())
+            self.assertEqual(len((self.data / "state/dual_turns.jsonl").read_text().splitlines()), 1)
         finally:
             self.cli("stop")
 
