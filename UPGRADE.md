@@ -6,6 +6,10 @@
 gip update
 ```
 
+从 `aa0b3d0` 更新后，原有 `gip check-search US` 仍按标准 HTTP 工作。两轮之间可用 `gip check-search US --compat`（菜单 25）独立检查 IPv4、IPv6 的兼容搜索终页。已安装浏览器时可用 `gip check-search US --browser`（菜单 26）核验系统默认出口。两者分开执行，后台不自动启动 Chromium，也不为 enablejs 重试。原有偏好、历史、开机自启、轮换顺序和截止时间按原计划保留。
+
+用 `gip diagnose | grep -E '^IPv[46] 最近 7 天|本机版本'` 只看当前版本的后台结果。HTTP 200 可能只有 JavaScript 提示。请对照「搜索结果结构获取率」和「明确 enablejs」。旧记录无法还原提示细类，独立检查也不会补写历史。详见 [搜索终页与地区变化](README.md#更新后怎么看搜索终页和地区变化)。
+
 从 `f91cc38` 更新后，直接用 `gip status` 核对续跑和两种判据，用 `gip diagnose` 查看双栈分版本统计。新出现搜索最终 2xx 时，`gip quality` 才会显示相应的终页分类；每轮不一定包含搜索。旧记录没有保存页面、提示范围或版本号，不能补算。上游回放和搜索页脚不改变原有保养判据，后台不会为了统计额外搜索。详见 [搜索终页和地区变化](README.md#更新后怎么看搜索终页和地区变化)。
 
 从 `d81be02` 更新后，在双栈后台运行时执行 `gip status` 或 `gip diagnose`，可分别查看 IPv4、IPv6 的 72 小时保养进度和未达标原因。沿用已有地区样本和原降频规则，无需重开计划。剩余时长按实际连续达标的观测跨度计算。只看这部分可执行 `gip diagnose | grep -A4 '双栈保养模式进度'`。

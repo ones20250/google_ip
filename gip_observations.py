@@ -108,9 +108,45 @@ def pages(summary, attempted, confirmed):
     items = [item for item in events if isinstance(item, dict) and item.get("kind") == "search"]
     if len(items) != attempted:
         return []
-    data = [_page(gip_http.last_event(item)) for item in items]
-    data = [page for page in data if page]
-    return data if len(data) <= confirmed else []
+    ends = [gip_http.last_event(item) for item in items]
+    ok = [end for end in ends if end.get("result") == "ok" and not end.get("landing_only")]
+    if len(ok) != confirmed:
+        return []
+    return [page for end in ok if (page := _page(end))]
+
+
+def search_counts(attempted, confirmed, page_list, *, complete_http):
+    """Keep unknown pages and pre-outcome records out of the decidable denominator."""
+    counts = Counter(search=attempted, ok=confirmed, pages=len(page_list))
+    if complete_http:
+        # A blocked request, unresolved redirect or independent homepage never
+        # yielded a usable search response. Older first-hop totals can't tell.
+        counts["miss"] = attempted - confirmed
+    for page in page_list:
+        counts["page", page["kind"]] += 1
+    return counts
+
+
+def _search_rates(c):
+    def rate(n, total):
+        return f"{n}/{total}（{n / total:.1%}）" if total else "—"
+
+    n, results = c["search"], c["page", "results"]
+    known_pages = c["pages"] - c["page", "unknown"]
+    known = c["miss"] + known_pages
+    text = "搜索结果结构获取率 " + (rate(results, n) if known == n else "—")
+    if known < n:
+        text += f"  可判动作 {known}/{n}  其中有结果 {rate(results, known)}  未判明 {n - known}"
+    # Generic interstitial records predate the explicit enablejs subtype.
+    hits = c["page", "enablejs"] if known_pages > c["page", "interstitial"] else "—"
+    return text + f"  明确 enablejs {hits}"
+
+
+def print_search_rates(summary, attempted, confirmed):
+    """Single-round view, called with validated final HTTP counts."""
+    if attempted:
+        data = pages(summary, attempted, confirmed)
+        print("  " + _search_rates(search_counts(attempted, confirmed, data, complete_http=True)))
 
 
 def music_scope(row):
@@ -149,11 +185,10 @@ class Trends:
             self.counts[channel, "match"] += 1
             self.first_match[channel] = min(self.first_match.get(channel, stamp), stamp)
 
-    def add(self, row, stamp, target, observation, page_list):
+    def add(self, row, stamp, target, observation, page_list, counts):
         c = self.counts
+        c.update(counts)
         for page in page_list:
-            c["pages"] += 1
-            c["page", page["kind"]] += 1
             c["source", page["source"]] += 1
             self._observe("footer", page["country"], stamp, target)
         if row.get("verdict") == "NO_PROBE" or row.get("session") == "failed":
@@ -187,7 +222,7 @@ class Trends:
             text += "（" + "、".join(f"{code} {number}" for code, number in sorted(values)[:8]) + "）"
         return text
 
-    def display(self, rounds, search_ok, target, redacted, week):
+    def display(self, rounds, target, redacted, week):
         c, total = self.counts, rounds["samples"]
         if total:
             if c["replayed"]:
@@ -206,9 +241,11 @@ class Trends:
                 scopes.append(f"旧版不可用提示（未核实范围） {rounds['music_unsupported']}")
             if scopes:
                 print("  Music 提示分类", "  ".join(scopes))
-        if search_ok:
+        if c["search"]:
+            print("  " + _search_rates(c))
+        if c["ok"]:
             labels = [f"{label} {c['page', k]}" for k, label in search.KIND_LABELS.items() if c["page", k]]
-            print(f"  搜索终页 已分类 {c['pages']}/{search_ok}", "  ".join(labels) or "缺少页面明细")
+            print(f"  搜索终页 已分类 {c['pages']}/{c['ok']}", "  ".join(labels) or "缺少页面明细")
             if c["pages"]:
                 print("    搜索 IP 页脚", self._country_text("footer", c["pages"], target, redacted),
                       f"  来源冲突 {c['source', 'conflict']}  设备或活动来源 {c['source', 'other']}")
@@ -230,7 +267,7 @@ class Versions:
         self.numbers = numbers
         self.groups = {}
 
-    def add(self, row, attempts, successes, page_list, matched):
+    def add(self, row, counts, page_list, matched):
         key = _revision(row.get("revision"))
         if key and key != self.current and key not in self.numbers:
             if len(self.numbers) >= 8:
@@ -239,10 +276,7 @@ class Versions:
                 self.numbers[key] = len(self.numbers) + 1
         c = self.groups.setdefault(key, Counter())
         c["rounds"] += 1
-        c["search"] += attempts
-        c["ok"] += successes
-        c["pages"] += len(page_list)
-        c["results"] += sum(p["kind"] == "results" for p in page_list)
+        c.update(counts)
         for page in page_list:
             if page["country"]:
                 c["footer"] += 1
@@ -269,6 +303,7 @@ class Versions:
                 label += " " + key[:12]
             ip = "搜索 IP 页脚符合 " + ratio(c["match"], c["footer"]) if target else f"搜索 IP 页脚有效 {c['footer']}"
             strict = "严格达标" if target else "三路一致"
+            rates = "  " + _search_rates(c) if c["search"] else ""
             print(f"    {label}  共 {c['rounds']} 轮  搜索 2xx {ratio(c['ok'], c['search'])}"
-                  f"  有结果结构/已分类 {ratio(c['results'], c['pages'])}"
+                  f"  有结果结构/已分类 {ratio(c['page', 'results'], c['pages'])}{rates}"
                   f"  {ip}  {strict} {ratio(c['matched'], c['probes'])}")

@@ -25,11 +25,14 @@ Google IP 地区检查
  21  一键脱敏诊断（离线，可复制分享）    22  单独核验 Google 首页跳转（联网）
  23  上游兼容模式（默认开启，查看、切换、清理 Cookie）
  24  快速检查双栈搜索跳转（联网，空闲或轮次之间）
+ 25  双栈兼容模式搜索终页核验（联网，无后台 Cookie）
+ 26  Chromium 核验搜索渲染结果（联网，仅系统默认出口）
   0  退出菜单（后台继续运行）
 
 选项 10 和 13 会查询 ipify 和 ipwho.is。仅检查本机可用 gip identity --offline。
 选项 13 在浏览器出口一致时自动适配临时会话的语言和时区，不改系统设置。
-选项 3、10、12 不启动浏览器。按 8 安装 Chromium 后，可在 2 或 13 手动使用。
+选项 3、10、12 不启动浏览器。按 8 安装 Chromium 后，可在 2、13 或 26 手动使用。
+选项 24、25、26 可在轮次之间运行，时间或内存不足时自动取消，不改变后台计划。
 后台运行时可直接选 10、11、15、16、17、18、19、21、23。选项 2、8、13、14、22 仅在后台停止时可用。
 按国家或地区查看词库状态，可在终端输入 gip keywords US（以美国为例）。"""
 
@@ -291,12 +294,19 @@ def menu(base: Path) -> None:
                 if choice_compat not in ("1", "2"):
                     continue
                 args = ["compat", "on" if choice_compat == "1" else "off"]
-            elif choice == "24":
-                print("使用标准 HTTP，IPv4、IPv6 各搜索一次 weather，可能跟随至香港站。不写入后台历史。")
+            elif choice in ("24", "25", "26"):
+                if choice == "26":
+                    if not _browser_ready(base):
+                        print("独立 Chromium 未安装。请在后台停止后通过菜单 8 安装。")
+                        continue
+                    print("临时 Chromium 用默认出口搜索一次 weather，可能跳转香港站。不授权定位，不写入后台历史。")
+                else:
+                    mode = "兼容 HTTP，ipify 查询出口，独立选择预设" if choice == "25" else "标准 HTTP"
+                    print(f"使用{mode}，IPv4、IPv6 各搜索一次 weather，可能跟随至香港站。不写入后台历史。")
                 country = _country("搜索国家或地区")
                 if not country:
                     continue
-                args = ["check-search", country]
+                args = ["check-search", country] + {"24": [], "25": ["--compat"], "26": ["--browser"]}[choice]
             elif choice in _COMMANDS:
                 args = _COMMANDS[choice]
             else:
@@ -307,7 +317,7 @@ def menu(base: Path) -> None:
                 result = subprocess.run([*command, "--private"], input=json.dumps(args), text=True, check=False)
             else:
                 result = subprocess.run([*command, *args], check=False)
-            if choice in ("10", "13", "24") and result.returncode in (3, 4):
+            if choice in ("10", "13", "24", "25", "26") and result.returncode in (3, 4):
                 print("请参考上方核对结果，检查不会更改系统或后台任务。")
             elif result.returncode:
                 print(f"命令退出码 {result.returncode}，请查看上方提示。")

@@ -542,6 +542,39 @@ def quick_search(state):
             assert result == (0 if fail_at is None else 3), out.getvalue()
             assert "secret-" not in out.getvalue() and "https://" not in out.getvalue()
             assert not list(state.iterdir())
+        # Exercise both address families with real loopback sockets and the
+        # installed compatibility client. No call may load the running job's jar.
+        seen = []
+        def compatibility_get(url, **kwargs):
+            index = len(seen)
+            seen.append(url)
+            server, host, family = routes[index // 3]
+            step = index % 3
+            assert kwargs["curl_options"][worker.CurlOpt.IPRESOLVE] == family
+            assert not kwargs["allow_redirects"]
+            if not step:
+                assert "impersonate" not in kwargs
+                assert url == ("https://api.ipify.org/" if index == 0 else "https://api6.ipify.org/")
+                server.reply = (200, "8.8.8.8" if index == 0 else "2001:4860:4860::8888")
+            else:
+                assert kwargs.get("impersonate")
+                assert url == (original if step == 1 else target)
+                server.reply = (302, redirect) if step == 1 else (
+                    200, '<noscript><meta http-equiv="refresh" content="0;URL=/httpservice/retry/enablejs?secret-js"></noscript>')
+            kwargs["curl_options"][worker.CurlOpt.PROXY] = b""
+            reply = real_get(f"http://{host}:{server.server_port}{query if step else '/'}", **kwargs)
+            assert "Cookie" not in server.received and "Referer" not in server.received
+            return reply
+
+        with (patch.object(worker.cffi_requests, "get", compatibility_get),
+              patch.object(gip_cookies, "load", side_effect=AssertionError),
+              patch.object(gip_cookies, "save", side_effect=AssertionError), redirect_stdout(StringIO()) as out):
+            result = worker.check_search("US", compat=True)
+        text = out.getvalue()
+        assert result == 4 and len(seen) == 6 and text.count("enablejs") == 2, text
+        assert text.count("香港站 /url 已跟随") == 2 and "取得搜索结果结构 0 条" in text, text
+        assert not list(state.iterdir()) and all(x not in text for x in ("secret-", "8.8.8.8", "2001:4860", "https://"))
+        print("Verified IPv4/IPv6 fresh compatibility profiles, no cookies, HTTP 200 enablejs without results.")
     print("Verified dual-stack check-search, local language and country, no persisted data, early 429 and consent stop.")
 
 

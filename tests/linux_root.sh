@@ -257,8 +257,9 @@ echo "Verified one-command root update from 3e1c217 with active dual job, identi
 dual_health_release=5c339a46b5b4e4f8337039b33057fa19ba4dc00f
 dual_recovery_release=d81be021973732b97c7d85cc764648ac43d61fd3
 dual_progress_release=f91cc38953b41302d26a971591c55562b75a5280
+search_page_release=aa0b3d0dcc23cfebb5c970910effd05a25fadf99
 has_progress_fixture() {
-    [[ $1 == "$dual_recovery_release" || $1 == "$dual_progress_release" ]]
+    [[ $1 == "$dual_recovery_release" || $1 == "$dual_progress_release" || $1 == "$search_page_release" ]]
 }
 has_health_fixture() {
     [[ $1 == "$dual_health_release" ]] || has_progress_fixture "$1"
@@ -527,7 +528,7 @@ def check_boundaries(fixed):
 
 step = gip_compat.follow_target("search", src, src, headers)
 if sys.argv[3] == "before":
-    progress = sys.argv[4].startswith(("d81be02", "f91cc38"))
+    progress = sys.argv[4].startswith(("d81be02", "f91cc38", "aa0b3d0"))
     if progress or sys.argv[4].startswith("5c339a4"):
         import gip_diagnostics, gip_history
         check_boundaries(True)
@@ -592,7 +593,7 @@ for release in bb2f986c00b926b43e4bad86736c531729d90e78 \
                4d2eb9e9c7de50dac154ab08984cb4e39d54e352 \
                22b30825e70368e36ca484274faa5ba3fdf089db \
                4aa2798067c6fc9861bc447300ba7121055e8a67 \
-               "$dual_health_release" "$dual_recovery_release" "$dual_progress_release"; do
+               "$dual_health_release" "$dual_recovery_release" "$dual_progress_release" "$search_page_release"; do
     install_cli_release "$release"
     start_waiting_job
     gip compat on
@@ -601,7 +602,7 @@ for release in bb2f986c00b926b43e4bad86736c531729d90e78 \
     if has_progress_fixture "$release"; then
         worker cat "$state/probe_history.jsonl" > /root/expected-probe_history.jsonl
     fi
-    if [[ $release == "$dual_progress_release" ]]; then
+    if [[ $release == "$dual_progress_release" || $release == "$search_page_release" ]]; then
         gip status > /root/previous-progress
         grep -E '^IPv[46]  连续达标 ' /root/previous-progress > /root/expected-progress
         test "$(wc -l < /root/expected-progress)" -eq 2
@@ -636,7 +637,7 @@ for release in bb2f986c00b926b43e4bad86736c531729d90e78 \
             grep -F 'IPv6  连续达标 0 小时 00 分  剩余 72 小时 00 分  进度 0%' "$view"
             grep -F 'Google 跳转未取得国家' "$view"
         done
-        if [[ $release == "$dual_progress_release" ]]; then
+        if [[ $release == "$dual_progress_release" || $release == "$search_page_release" ]]; then
             grep -E '^IPv[46]  连续达标 ' /root/gip-progress-status > /root/current-progress
             cmp /root/expected-progress /root/current-progress
             grep -F '上游判据回放' /root/gip-diagnostic

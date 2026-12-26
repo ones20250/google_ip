@@ -291,6 +291,9 @@ def event(kind, url, status, headers, blocked):
     return result
 
 
+_BLOCK_LABELS = {"consent": "同意页", "captcha": "验证码", "denied": "访问限制"}
+
+
 def describe(event):
     status = event.get("http")
     if type(status) is not int or not 100 <= status <= 599:
@@ -302,6 +305,9 @@ def describe(event):
             label += " [香港站 /url]"
     if event.get("result") == "blocked":
         label += " 受限停止"
+        reason = _category(event, "block_reason", _BLOCK_LABELS)
+        if reason:
+            label += "（" + _BLOCK_LABELS[reason] + "）"
     return label
 
 

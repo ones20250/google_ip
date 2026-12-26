@@ -114,6 +114,7 @@ echo "Verified light default, manual add-on, HTTP-only identity and explicit bro
   if test -d "$runtime/native"; then export LD_LIBRARY_PATH="$runtime/native"; fi
   "$runtime/venv/bin/python" -I -B -m unittest discover -s tests -p 'test_identity.py' -v
   "$runtime/venv/bin/python" -I -B -m unittest discover -s tests -p 'test_browser_check.py' -v
+  "$runtime/venv/bin/python" -I -B -m unittest discover -s tests -p 'test_rendered_search.py' -v
 )
 test ! -e "$runtime/state/probe_history.jsonl"
 

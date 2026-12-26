@@ -20,18 +20,23 @@ def fixture_worker():
     import cycle_engine as worker
     sys.modules["reanchor"] = worker  # identity_state imports this name when publishing.
 
-    if sys.argv[1:] == ["check-search", "US"]:
+    if sys.argv[1:] in (["check-search", "US"], ["check-search", "US", "--compat"]):
+        compat = "--compat" in sys.argv
         def search_reply(transport, url, headers, jar):
             import resource
             assert 0 < resource.getrlimit(resource.RLIMIT_AS)[0] <= 384 * 1024 * 1024
+            if url in ("https://api.ipify.org/", "https://api6.ipify.org/"):
+                assert compat and not transport.session
+                return 200, {}, "8.8.8.8" if transport.ip_version == "4" else "2001:4860:4860::8888"
             assert not transport.trust_env and jar is None
+            assert bool(transport.session) == compat
             path = "/search?q=weather&hl=en&gl=US"
             if url == "https://www.google.com" + path:
                 inner = "https://www.google.com.hk/search?q=weather&hl=en-US&gl=HK"
                 wrapper = "https://www.google.com.hk/url?" + urlencode(dict(q=inner, hl="zh-CN"))
                 return 302, {"location": wrapper}, ""
             assert url == "https://www.google.com.hk" + path
-            return 200, {}, "ok"
+            return 200, {}, '<main><h3><a href="https://example.org/">fixture</a></h3></main>'
         with (patch.object(worker.Transport, "_request", search_reply),
               patch.object(worker.cffi_requests, "get", side_effect=AssertionError("unexpected curl request")),
               patch("socket.socket", side_effect=AssertionError("unexpected socket"))):
@@ -166,6 +171,9 @@ def exercise(home, original):
         before = snapshot()
         checked = gip("check-search", "US")
         assert checked.count("香港站 /url 已跟随") == 2 and snapshot() == before
+        compat = gip("check-search", "US", "--compat")
+        assert compat.count("本次兼容预设") == 2 and compat.count("搜索终页 有结果结构") == 2
+        assert snapshot() == before
         print("Verified installed check-search between dual slots, unchanged schedule, history and runtime state.")
         history = runtime / "state/probe_history.jsonl"
         first_rows = [json.loads(line) for line in history.read_text().splitlines()]

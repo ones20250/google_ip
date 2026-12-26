@@ -13,6 +13,9 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
     import gip_history as history
     import gip_diagnostics as diag
     import reanchor
+    import reanchor_upstream
+    import browser_check
+    import gip_cookies
     import vps
     import vps_memory
 
@@ -169,7 +172,8 @@ class Diagnosis(unittest.TestCase):
 
     def test_cli_rejects_extra_args(self):
         for args in (["diagnose","--browser"],["check-google"],["check-google","--ipv4","--ipv6"],
-                     ["check-search"], ["check-search","USA"], ["check-search","US","--browser"],
+                     ["check-search"], ["check-search","USA"], ["check-search","US","--browser","--compat"],
+                     ["check-search","US","--compat","--compat"], ["check-search","US","--allow-location"],
                      ["check-search","/?"]):
             with self.assertRaises(SystemExit):
                 vps.main(args)
@@ -263,6 +267,70 @@ class SearchCheck(unittest.TestCase):
             setting.chmod(0o600)
             self.assertEqual(self.check([])[:2], (4, []))
             self.assertEqual(setting.read_text(), contents)
+
+    def test_compat_uses_an_isolated_profile_per_verified_family(self):
+        seen = []
+
+        def get(client, url, headers, jar):
+            self.assertIsNone(jar)
+            self.assertFalse(client.trust_env)
+            self.assertIsInstance(client.session, reanchor.gip_compat.Profile)
+            self.assertEqual(headers["User-Agent"], client.session.ua)
+            seen.append(client.ip_version)
+            return replies.pop(0)
+
+        def run(ips):
+            seen.clear()
+            with (patch.object(reanchor, "public_ip", side_effect=ips),
+                  patch.object(reanchor.Transport, "_request", get),
+                  patch.object(gip_cookies, "load", side_effect=AssertionError),
+                  patch.object(gip_cookies, "save", side_effect=AssertionError),
+                  redirect_stdout(StringIO()) as output):
+                rc = reanchor.check_search("US", compat=True)
+            self.assertNotIn("private", output.getvalue())
+            self.assertEqual(list(self.state.iterdir()), [])
+            return rc, output.getvalue()
+
+        ips = ["8.8.8.8", "2001:4860:4860::8888"]
+        js = (200, {}, '<noscript><meta http-equiv="refresh" content="0;url=/httpservice/retry/enablejs?private"></noscript>')
+        result = (200, {}, '<main><a href="https://example.org/"><h3>private</h3></a></main>')
+        replies = [js, result]
+        rc, text = run(ips)
+        self.assertEqual((rc, seen), (4, ["4", "6"]))
+        self.assertIn("enablejs", text)
+        self.assertIn("取得搜索结果结构 1 条", text)
+        replies = [result, result]
+        self.assertEqual(run(ips)[0], 0)
+        replies = [result]
+        self.assertEqual(run(["unknown", ips[1]])[0], 4)
+        self.assertEqual(seen, ["6"])
+        for status, body, label in ((200, '<form id="captcha-form">private</form>', "验证码"),
+                                    (200, '<form action="https://consent.google.com/">private</form>', "同意页"),
+                                    (429, "private", "访问限制")):
+            replies = [(status, {}, body)]
+            rc, text = run(ips)
+            self.assertEqual((rc, seen), (3, ["4"]))
+            self.assertIn("受限停止（" + label + "）", text)
+
+    def test_render_has_its_own_headroom_no_http_retry_or_region_write(self):
+        result = dict(status="ok", page=dict(kind="results", source="ip", country="US"))
+        with (patch.object(browser_check, "verify_search", return_value=result) as render,
+              patch.object(reanchor, "public_ip", side_effect=AssertionError),
+              patch.object(reanchor.Transport, "_request", side_effect=AssertionError),
+              redirect_stdout(StringIO()) as output):
+            for room in (None, vps_memory.BROWSER_START_MIB - 1):
+                with patch.object(vps_memory, "available_mib", return_value=room):
+                    self.assertEqual(reanchor.check_search("US", browser=True), 4)
+            render.assert_not_called()
+            with patch.object(vps_memory, "available_mib", return_value=vps_memory.BROWSER_START_MIB):
+                self.assertEqual(reanchor.check_search("US", browser=True), 0)
+                render.assert_called_once_with("https://www.google.com/search?q=weather&hl=en&gl=US")
+                for status, rc in (("blocked", 3), ("consent", 3), ("unexpected_page", 4), ("error", 4)):
+                    render.return_value = {"status": status, "error": "private"}
+                    self.assertEqual(reanchor.check_search("US", browser=True), rc)
+            self.assertIn("系统默认出口", output.getvalue())
+            self.assertNotIn("private", output.getvalue())
+            self.assertEqual(list(self.state.iterdir()), [])
 
 
 class GoogleCheck(unittest.TestCase):

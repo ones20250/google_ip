@@ -76,7 +76,7 @@ class ObservationsTest(unittest.TestCase):
     def test_no_observation_can_change_request_or_region_result(self):
         for family in "46":
             transport = reanchor.Transport(ip_version=family)
-            for body, kind in (("", "empty"), ("<p>Enable JavaScript</p>", "interstitial"),
+            for body, kind in (("", "empty"), ("<p>Enable JavaScript</p>", "enablejs"),
                                ("<main>No results found for test</main>", "no_results")):
                 with patch.object(transport, "_request", return_value=(200, {}, body)) as req:
                     event, _ = reanchor._action_response(transport, "search", TARGET, {})

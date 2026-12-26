@@ -564,6 +564,8 @@ def _show_requests(row):
                 print(f"  {gip_http.KINDS[key]}跟随后 2xx", _rate(c["verified"], c["checked"]))
     elif "outcomes" in summary:
         print("最终统计不完整，仅显示首跳数据。")
+    if "search" in kinds and results.get("search"):
+        gip_observations.print_search_rates(summary, kinds["search"]["attempted"], results["search"]["final_succeeded"])
     events = summary.get("events")
     if not isinstance(events, list):
         print("旧记录未保存逐次状态码及跳转目标")

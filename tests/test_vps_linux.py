@@ -103,6 +103,40 @@ class VpsLinuxTest(unittest.TestCase):
                 self.assertEqual(plan.read_text(), text)
         self.assertIn("待恢复", self.cli(*args, success=False))
 
+    def test_browser_render_skips_busy_slot_and_cleans_up_after_memory_drop(self):
+        import fcntl
+        from datetime import datetime, timezone
+        self.browser_fixture()
+        (self.project / "reanchor.py").write_text(
+            "import os,sys,time\nfrom pathlib import Path\n"
+            "assert sys.argv[1:] == ['check-search','US','--browser']\n"
+            "scratch=Path(os.environ['TMPDIR'])\n"
+            "assert scratch == Path.home() and scratch.name.startswith('search-')\n"
+            "(scratch/'temporary').write_text('temporary')\n"
+            "print('browser fixture',flush=True)\n"
+            "if Path(__file__).with_name('slow').exists(): time.sleep(30)\n")
+        (self.project / "vps_memory.py").write_text(
+            "def search_room(*,browser=False): return browser\n")
+        args = ("check-search", "US", "--browser")
+        plan = self.data / "schedule.txt"
+        with (self.data / "active.lock").open("a+b") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            stream.write(b"1")
+            stream.flush()
+            (self.data / "until").write_text("持续运行")
+            label = "IPv4 / IPv6 双栈轮流运行（仅轻量 HTTP）。"
+            plan.write_text(label + "IPv4 本轮执行中")
+            self.assertIn("未搜索", self.cli(*args, success=False))
+            stamp = datetime.fromtimestamp(time.time() + 120, timezone.utc).isoformat(timespec="seconds")
+            text = label + f"下次启动 IPv6 {stamp}，本次额外等待 16 秒"
+            plan.write_text(text)
+            self.assertIn("browser fixture", self.cli(*args))
+            (self.project / "slow").touch()
+            self.assertIn("browser fixture", self.cli(*args, success=False))
+            self.assertEqual(plan.read_text(), text)
+            self.assertFalse(list((self.data / "tmp").iterdir()))
+            self.assertFalse(list((self.data / "state").iterdir()))
+
     def test_direct_search_check_serializes_stop_without_leaving_a_marker_file(self):
         import select
         (self.project / "reanchor.py").write_text(

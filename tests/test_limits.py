@@ -69,6 +69,26 @@ class LimitTest(unittest.TestCase):
                     browser.assert_not_called()
                     self.assertNotIn("private details", str(self.log.call_args_list))
 
+    def test_search_stops_on_explicit_refusal_but_not_noscript_refresh(self):
+        self.args.no_probe = True
+        with patch.object(worker, "pick_kind", return_value="search"):
+            for html, reason in (("<title>Access denied</title>", "denied"),
+                                 ("<p>Before you continue to Google</p>", "consent")):
+                self.transport.get.reset_mock()
+                self.transport.get.side_effect = [(200, {}, html, {}), (200, {}, "unexpected", {})]
+                with self.assertRaises(SystemExit) as stopped:
+                    worker.run_session(self.region, self.args, self.log, "192.0.2.1")
+                self.assertEqual(stopped.exception.code, 3)
+                self.transport.get.assert_called_once()
+                self.assertEqual(self.args.request_summary["events"][0]["block_reason"], reason)
+            self.transport.get.reset_mock()
+            js = '<noscript><meta http-equiv="refresh" content="0;url=/httpservice/retry/enablejs"></noscript>'
+            self.transport.get.side_effect = [(200, {}, js, {})] * 2
+            worker.run_session(self.region, self.args, self.log, "192.0.2.1")
+            self.assertEqual(self.transport.get.call_count, 2)
+            self.assertEqual(self.args.request_summary["final_succeeded"], 2)
+            self.assertTrue(all(event["page"]["kind"] == "enablejs" for event in self.args.request_summary["events"]))
+
     def test_consent_references_are_not_interstitials(self):
         for text in (
             """<script>let sample = '<form action="https://consent.google.com/save">';</script>""",

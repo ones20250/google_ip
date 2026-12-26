@@ -9,6 +9,8 @@ import evidence_check
 
 KIND_LABELS = {
     "results": "有结果结构", "no_results": "明确无结果", "empty": "空白页",
+    "enablejs": "要求启用 JavaScript（enablejs）", "refresh": "其他 HTML 刷新",
+    "captcha": "验证码页", "consent": "同意页", "denied": "拒绝访问或异常流量提示",
     "interstitial": "中间页或异常页", "unknown": "页面未确认",
 }
 SOURCE_LABELS = {"ip": "IP 来源", "other": "设备或活动来源", "conflict": "来源冲突", "unknown": "来源未知"}
@@ -23,7 +25,7 @@ def valid(item):
     kind, source, country = item["kind"], item["source"], item["country"]
     if kind not in KINDS or source not in SOURCES or not isinstance(country, str):
         return False
-    if kind in ("empty", "interstitial") and source != "unknown":
+    if kind not in ("results", "no_results", "unknown") and source != "unknown":
         return False
     return country == "" or (source == "ip" and country in evidence_check._LABELS)
 
@@ -36,10 +38,18 @@ _NO_RESULTS = re.compile(
     r"\bdid not match any documents\b|\bno results (?:were )?found(?: for\b|[.!]|$)"
     r"|找不到[^\n]{0,100}(?:相關|相关|符合)的?(?:結果|结果|網頁|网页)"
     r"|没有找到[^\n]{0,100}(?:结果|网页)|沒有找到[^\n]{0,100}(?:結果|網頁)", re.I)
+# Match the refresh destination itself, never a query value, script or arbitrary link.
+_ENABLEJS = re.compile(
+    r"""[0-9]+(?:\.[0-9]+)?\s*;\s*(?i:url)\s*=\s*(['"]?)"""
+    r"""(?:(?i:https://(?:www\.)?google\.com(?:\.hk)?))?/(?:httpservice/retry/)?enablejs(?:[?#][^\s'"<>]*)?\1""")
 _GATE = re.compile(
-    r"\b(?:enable|turn on) javascript\b|trouble accessing google search|unusual traffic from|^access denied\b"
-    r"|before you continue to google|your client has issued|that['’]s an error"
-    r"|(?:启用|啟用|开启|開啟)\s*javascript|不寻常的流量", re.I)
+    r"(?P<enablejs>(?:^|\bplease |\bmust |\bneed to |[.!:,] )(?:enable|turn on) javascript\b"
+    r"|(?:^|请|請|需|須)(?:启用|啟用|开启|開啟)\s*javascript)"
+    r"|(?P<consent>before you continue to google|在(?:继续访问|繼續使用)\s*google)"
+    r"|(?P<denied>unusual traffic from|^access denied\b|不寻常的流量|不尋常的流量)"
+    r"|(?P<interstitial>trouble accessing google search|your client has issued|that['’]s an error)", re.I)
+_CONSENT = re.compile(r"(?:https?:)?//consent\.google\.com(?:[/?#]|$)", re.I)
+_QUERY_TITLE = re.compile(r"[-–—] Google (?:Search|搜索|搜尋)$", re.I)
 
 
 class _Frame(NamedTuple):
@@ -50,6 +60,8 @@ class _Frame(NamedTuple):
     heading: bool = False
     link: bool = False
     footer: list | None = None
+    inert: bool = False
+    noscript: bool = False
 
 
 class _Search(HTMLParser):
@@ -60,7 +72,10 @@ class _Search(HTMLParser):
         self.stack = [_Frame()]
         self.selectors = selectors if selectors is not None else set()
         self.static_style = self.late_style = False
-        self.result = self.challenge = self.fallback = self.script = False
+        self.result = self.challenge = self.script = False
+        self.consent = False
+        self.refresh = self.fallback = None
+        self.prompts = []
         self.tags = 0
         self.body = []
         self.footers = []
@@ -77,23 +92,37 @@ class _Search(HTMLParser):
         if tag == "style":
             self.static_style = ((not parent.hidden or parent.tag == "head")
                                  and "media" not in fields and "disabled" not in fields)
-        if tag == "meta" and (fields.get("http-equiv") or "").lower() == "refresh":
-            self.fallback = True
         if tag == "br":
             self.handle_data("\n")
-        if tag in _VOID:
+        if tag in _VOID and tag != "meta":
             return
         if tag == "script":
             self.script = True
-        hidden = (parent.hidden or tag in ("head", "title", "script", "style", "template", "noscript", "textarea")
-                  or "hidden" in fields or (fields.get("aria-hidden") or "").lower() == "true"
-                  or _HIDDEN.search(fields.get("style") or "") is not None
-                  or "#" + name in self.selectors or any("." + value in self.selectors for value in classes))
-        if name == "captcha-form" or "g-recaptcha" in classes:
-            self.challenge = True
+        inert = (parent.inert or tag in ("script", "style", "template", "textarea")
+                 or "hidden" in fields or (fields.get("aria-hidden") or "").lower() == "true"
+                 or _HIDDEN.search(fields.get("style") or "") is not None
+                 or "#" + name in self.selectors or any("." + value in self.selectors for value in classes))
+        noscript = parent.noscript or tag == "noscript"
+        if tag == "meta":
+            if (not inert and not parent.snippet and
+                    (fields.get("http-equiv") or "").strip().lower() == "refresh"):
+                value = fields.get("content") or ""
+                kind = "enablejs" if len(value) <= 4096 and _ENABLEJS.fullmatch(value.strip()) else "refresh"
+                if noscript:
+                    self.fallback = kind
+                else:
+                    self.refresh = kind
+            return
+        hidden = parent.hidden or noscript or inert or tag in ("head", "title")
+        if not hidden and not parent.snippet:
+            if (name == "captcha-form" or "g-recaptcha" in classes
+                    or (tag == "iframe" and "/recaptcha/" in (fields.get("src") or ""))):
+                self.challenge = True
+            if tag in ("form", "iframe") and _CONSENT.match(fields.get("action" if tag == "form" else "src") or ""):
+                self.consent = True
         content = parent.content or tag == "main" or role == "main" or name in (
             "main", "search", "rso", "ires", "res", "topstuff")
-        snippet = parent.snippet or tag in ("article", "aside", "blockquote") or name in (
+        snippet = parent.snippet or tag in ("a", "article", "aside", "blockquote") or name in (
             "search", "rso", "ires", "res")
         heading = parent.heading or tag == "h3" or role == "heading"
         link = parent.link or (tag == "a" and (fields.get("href") or "").startswith(
@@ -105,7 +134,7 @@ class _Search(HTMLParser):
                 raise ValueError("too many footers")
             footer = []
             self.footers.append(footer)
-        self.stack.append(_Frame(tag, hidden, content, snippet, heading, link, footer))
+        self.stack.append(_Frame(tag, hidden, content, snippet, heading, link, footer, inert, noscript))
 
     def handle_endtag(self, tag):
         if len(self.stack) > 1 and self.stack[-1].tag == tag:
@@ -118,13 +147,19 @@ class _Search(HTMLParser):
         if frame.hidden:
             if frame.tag == "style" and self.static_style:
                 extra = evidence_check.hidden_selectors(data) - self.selectors
-                if extra and (self.footers or self.body):
+                if extra and (self.footers or self.body or self.challenge or self.consent
+                              or self.refresh or self.fallback):
                     self.late_style = True
                 self.selectors.update(extra)
                 if len(self.selectors) > 256:
                     raise ValueError("stylesheet limit")
-            if frame.tag in ("noscript", "title") and _GATE.search(data[:1024]):
-                self.fallback = True
+            if not frame.inert and not frame.snippet and (frame.noscript or frame.tag == "title"):
+                text = " ".join(data[:1024].split())
+                if frame.tag == "title" and _QUERY_TITLE.search(text):
+                    return
+                gate = _GATE.search(text)
+                if gate and not self.fallback:
+                    self.fallback = gate.lastgroup
             return
         if frame.footer is not None:
             self.footer_size += len(data) + 1
@@ -137,16 +172,30 @@ class _Search(HTMLParser):
             if self.body_size < 8192:
                 part = data[:8192 - self.body_size]
                 self.body.append(part)
+                if not (frame.snippet or frame.link or frame.heading):
+                    self.prompts.append(part)
                 self.body_size += len(part) + 1
 
     def observation(self):
         body = " ".join(" ".join(self.body).split())
-        if self.challenge or (not self.result and (self.fallback or _GATE.search(body))):
-            return _item("interstitial")
+        if self.challenge:
+            return _item("captcha")
+        if self.consent:
+            return _item("consent")
+        if self.refresh:
+            return _item(self.refresh)
+        # A normal result can carry a noscript fallback for browsers without JS.
         if self.result:
             kind = "results"
         elif _NO_RESULTS.search(body):
             kind = "no_results"
+        elif gate := _GATE.search(" ".join(" ".join(self.prompts).split())):
+            # Google sometimes pairs an enablejs refresh with generic help text.
+            if gate.lastgroup == "interstitial" and self.fallback == "enablejs":
+                return _item("enablejs")
+            return _item(gate.lastgroup)
+        elif self.fallback:
+            return _item(self.fallback)
         elif not (body or self.script or self.footer_size):
             return _item("empty")
         else:
@@ -168,6 +217,20 @@ class _Search(HTMLParser):
 
 def _item(kind, source="unknown", country=""):
     return {"kind": kind, "source": source, "country": country}
+
+
+def rendered(result: bool, body: str, footers: list[str]):
+    """Observe a visible DOM snapshot without interpreting rendered text as markup."""
+    if (type(result) is not bool or not isinstance(body, str) or not isinstance(footers, list)
+            or len(footers) > 12 or any(not isinstance(s, str) for s in footers)
+            or sum(map(len, footers)) > _MAX_FOOTER):
+        return _item("unknown")
+    page = _Search()
+    page.result = result
+    page.handle_data(body[:8192])
+    page.footers = [[text] for text in footers if text.strip()]
+    page.footer_size = sum(len(parts[0]) for parts in page.footers)
+    return page.observation()
 
 
 def classify(text):

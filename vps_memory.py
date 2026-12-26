@@ -4,6 +4,8 @@ import sys
 
 MIB = 1024 * 1024
 RESERVE_MIB = 192
+# A manual render must leave room for the scheduler and other services.
+BROWSER_START_MIB = 512
 MAX_WORKER_BYTES = 384 * MIB
 
 
@@ -63,11 +65,12 @@ def limit_worker():
         resource.setrlimit(resource.RLIMIT_AS, (target, hard))
 
 
-def search_room():
-    """Use the dual worker's threshold without writing a background health record."""
+def search_room(*, browser=False):
+    """Check headroom without writing a background health record."""
+    minimum = BROWSER_START_MIB if browser else RESERVE_MIB
     room = available_mib()
-    if room is None or room < RESERVE_MIB:
-        detail = "无法确认可用内存" if room is None else f"可用内存低于 {RESERVE_MIB} MiB"
+    if room is None or room < minimum:
+        detail = "无法确认可用内存" if room is None else f"可用内存低于 {minimum} MiB"
         print(f"{detail}，已取消剩余的独立检查，后台计划不变。", flush=True)
         return False
     return True

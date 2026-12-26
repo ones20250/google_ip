@@ -532,17 +532,23 @@ class _ConsentPage(HTMLParser):
                 self.found = True
 
 
-def is_blocked(status, url, text, headers=None):
+def _block_reason(status, url, text, headers=None):
+    """Keep the refusal test and its redacted explanation on the same code path."""
     def restricted(target):
         try:
             parts = urllib.parse.urlsplit(target)
         except ValueError:
-            return False
-        return (parts.path.startswith("/sorry") or (parts.hostname or "").rstrip(".") in _CONSENT_HOSTS
-                or (gip_http.is_hk_wrapper(parts) and gip_http.restricted_wrapper(parts.query)))
+            return None
+        if (parts.hostname or "").rstrip(".") in _CONSENT_HOSTS:
+            return "consent"
+        if parts.path.startswith("/sorry") or (gip_http.is_hk_wrapper(parts)
+                                               and gip_http.restricted_wrapper(parts.query)):
+            return "denied"
 
-    if status in _REFUSALS or restricted(url):
-        return True
+    if status in _REFUSALS:
+        return "denied"
+    if reason := restricted(url):
+        return reason
     if 300 <= status < 400 and headers:
         for key, value in headers.items():
             if key.lower() == "location":
@@ -550,18 +556,24 @@ def is_blocked(status, url, text, headers=None):
                     target = urllib.parse.urljoin(url, value)
                 except (ValueError, TypeError):
                     continue
-                if restricted(target):
-                    return True
+                if reason := restricted(target):
+                    return reason
     folded = text.lower()
     if "consent." in folded and ("<form" in folded or "<iframe" in folded):
         page = _ConsentPage()
         page.feed(text)
         page.close()
         if page.found:
-            return True
-    return ("unusual traffic from your computer network" in folded
-            or "检测到您的计算机网络发出了不寻常的流量" in text
-            or evidence_check.has_captcha(text))
+            return "consent"
+    if "unusual traffic from your computer network" in folded or "检测到您的计算机网络发出了不寻常的流量" in text:
+        return "denied"
+    if evidence_check.has_captcha(text):
+        return "captcha"
+    return None
+
+
+def is_blocked(status, url, text, headers=None):
+    return _block_reason(status, url, text, headers) is not None
 
 
 def read_signal(transport, url, parser):
@@ -944,8 +956,10 @@ def _action_response(transport, kind, url, headers, *, cookies=True):
     try:
         code, received, text, _ = _checked_get(
             transport, url, headers=headers, cookies=cookies, allow_redirects=False)
-        blocked = is_blocked(code, transport.final_url, text, received)
-        event = gip_http.event(kind, url, code, received, blocked)
+        reason = _block_reason(code, transport.final_url, text, received)
+        event = gip_http.event(kind, url, code, received, reason is not None)
+        if reason and kind == "search":
+            event["block_reason"] = reason
     except Exception as error:
         # Never persist the exception message, which can contain the whole URL.
         return {"kind": kind, "http": 0, "result": "error", "error": type(error).__name__}, {}
@@ -955,7 +969,12 @@ def _action_response(transport, kind, url, headers, *, cookies=True):
             if urllib.parse.urlsplit(url).path == "/search":
                 page = gip_search_page.classify(text)
                 if gip_search_page.valid(page):
-                    event["page"] = page
+                    if page["kind"] in ("captcha", "consent", "denied"):
+                        # A refusal can be served as an HTTP 200 interstitial.
+                        # Only the same explicit refusal classes stop the session.
+                        event.update(result="blocked", block_reason=page["kind"])
+                    else:
+                        event["page"] = page
         except Exception:
             # An optional observation must never turn a completed action into
             # an error or log a page fragment from a parser exception.
@@ -1020,11 +1039,35 @@ def _follow_action(t, kind, url, headers, event, received, *, cookies=True):
     return current
 
 
-def check_search(country):
-    """One independent, bounded check per family, without a managed session or history."""
+def _render_search(url):
+    from browser_check import verify_search
+    from vps_memory import search_room
+
+    if not search_room(browser=True):
+        return 4
+    print("独立 Chromium 仅核验系统默认出口，搜索一次 weather。无定位授权，不加入双栈统计。", flush=True)
+    result = verify_search(url)
+    status = result.get("status")
+    labels = {"blocked": "访问受限或验证码", "consent": "同意页", "unexpected_page": "未到达搜索页",
+              "http_error": "HTTP 响应异常", "timeout": "超时", "unavailable": "浏览器不可用"}
+    page = result.get("page")
+    if status != "ok" or not gip_search_page.valid(page):
+        print("Chromium 核验未完成", labels.get(status, "未取得可靠页面"))
+        return 3 if status in ("blocked", "consent") else 4
+    gip_observations.print_page_item(page)
+    if page["kind"] in ("captcha", "consent", "denied"):
+        return 3
+    return 0 if page["kind"] == "results" else 4
+
+
+def check_search(country, *, compat=False, browser=False):
+    """Run a bounded independent check, never read a worker session or write history."""
     from vps_memory import search_room
     from vps_resume import proxy_settings
 
+    if compat and browser:
+        print("兼容 HTTP 和 Chromium 请分开核验。")
+        return 4
     if not re.fullmatch("[a-zA-Z]{2}", country):
         print("请指定两位国家代码。")
         return 4
@@ -1046,13 +1089,25 @@ def check_search(country):
     headers = {"Accept-Language": accept_language(region)}
     if os.environ.get("GIP_ROOT_MENU") == "1":
         print("root 专属账号直连，不继承登录终端代理。若其他终端提示忙，可按 Ctrl+C 取消核验并退出菜单。")
-    print("独立双栈检查，标准 HTTP，每条线路搜索一次 weather，可能跟随至香港站。"
+    if browser:
+        return _render_search(url)
+    mode = "兼容 HTTP（通过 ipify 核对出口，按后台规则独立选择预设）" if compat else "标准 HTTP"
+    print(f"独立双栈检查，{mode}，每条线路搜索一次 weather，可能跟随至香港站。"
           "不读取后台身份、Cookie 或坐标，不计入后台统计。", flush=True)
     complete = True
+    results = 0
     for family in ("4", "6"):
         if not search_room():
             return 4
-        client = Transport(ip_version=family, trust_env=False, timeout=5, body_limit=PAGE_BYTES)
+        client = Transport(ip_version=family, trust_env=False, timeout=4 if compat else 5, body_limit=PAGE_BYTES)
+        if compat:
+            ip = public_ip(None, family, timeout=3)
+            if ip == "unknown":
+                print(f"IPv{family} 出口未核实，已跳过该线路。")
+                complete = False
+                continue
+            client.session = gip_compat.Profile(ip)
+            print(f"IPv{family} 本次兼容预设 {client.session.name}", flush=True)
         event, received = _action_response(client, "search", url, headers, cookies=False)
         _follow_action(client, "search", url, headers, event, received, cookies=False)
         print(f"IPv{family}", gip_http.describe_action(event), flush=True)
@@ -1070,8 +1125,14 @@ def check_search(country):
             print("  搜索最终 2xx，本次未遇到香港站 /url。")
         if ok:
             gip_observations.print_page(last)
-    print("本次只核对 HTTP 响应。后台实绩和地区读数请看 gip diagnose。")
-    return 0 if complete else 4
+            kind = last.get("page", {}).get("kind")
+            if kind == "results":
+                results += 1
+            elif kind == "enablejs":
+                print("  HTTP 客户端不执行 JavaScript，本次未取得结果结构。")
+    print(f"两条线路中取得搜索结果结构 {results} 条。后台实绩和地区读数请看 gip diagnose。")
+    # Preserve the original HTTP-only command's exit-code contract.
+    return 0 if complete and (not compat or results == 2) else 4
 
 
 def run_session(region, args, log, ip):
@@ -1155,6 +1216,8 @@ def run_session(region, args, log, ip):
         if session and last["result"] == "ok":
             session.origins[kind] = _origin(current)
         detail = f"动作[{i}/{total}] {kind:<8} {gip_http.describe_action(event)}"
+        if kind == "search" and gip_search_page.valid(last.get("page")):
+            detail += "，搜索终页 " + gip_search_page.KIND_LABELS[last["page"]["kind"]]
         if last["result"] == "blocked":
             args.session_status = "blocked"
             args.failure_reason = f"访问受限，常规请求 {summary['final_succeeded']}/{i} 成功，计划 {total}"
@@ -1211,6 +1274,9 @@ def main():
     add_ip_version(google)
     search = sub.add_parser("check-search", allow_abbrev=False, help="独立核验双栈搜索跳转")
     search.add_argument("country", help="内容地区的两位代码")
+    search_mode = search.add_mutually_exclusive_group()
+    search_mode.add_argument("--compat", action="store_true", help="双栈兼容预设，不加载后台会话")
+    search_mode.add_argument("--browser", action="store_true", help="Chromium 单次核验系统默认出口")
     for name in ("probe", "run"):
         p = sub.add_parser(name, allow_abbrev=False)
         p.add_argument("--auto-location", action="store_true", help="按出口 IP 估算经纬度（默认）")
@@ -1238,6 +1304,9 @@ def main():
     if args.cmd == "check-google":
         sys.exit(check_google(args.ip_version))
     if args.cmd == "check-search":
+        if args.browser:
+            # Chromium reserves virtual address space beyond the HTTP-only limit.
+            sys.exit(check_search(args.country, browser=True))
         # Limit the short-lived CLI worker only, never the manager or a caller
         # that imports the checking function into another running process.
         from vps_memory import limit_worker
@@ -1246,7 +1315,7 @@ def main():
         except (OSError, ValueError):
             print("无法设置独立检查的内存上限，未搜索。")
             sys.exit(4)
-        sys.exit(check_search(args.country))
+        sys.exit(check_search(args.country, compat=True) if args.compat else check_search(args.country))
     if args.cmd == "exits":
         show_exits(args.bind)
         return

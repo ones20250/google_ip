@@ -374,15 +374,22 @@ def follow_target(kind, initial, current, headers):
     return "https://" + dst.hostname + dst.path + ("?" + query if query else ""), False
 
 
-class Session:
+class Profile:
+    """Select the same upstream HTTP defaults without opening any persistent session."""
+    def __init__(self, ip):
+        import reanchor_upstream as upstream
+        profile = upstream.pick_persona(upstream.persona_pool_for_ip(ip))
+        _, self.name, self.preset, self.ua, self.platform = profile
+
+
+class Session(Profile):
     """Reuse only the original preset and location helpers, never its cookie files or transport."""
     def __init__(self, state, token, ip, region, args):
         import reanchor_upstream as upstream
         import gip_cookies
 
         self.state, self.token = state, token
-        profile = upstream.pick_persona(upstream.persona_pool_for_ip(ip))
-        _, self.name, self.preset, self.ua, self.platform = profile
+        super().__init__(ip)
         share = bool(getattr(args, "share_coordinates", False))
         parts = [token, args.exit_id, args.ip_version, args.route, region["code"], region["gl"],
                  region["hl"], region.get("location_source"), region.get("expected_country"), share, self.name]

@@ -67,6 +67,8 @@ gip diagnose                            一键脱敏诊断，仅输出本地汇�
 gip compat [on|off]                     上游兼容默认开启，关闭时清理兼容 Cookie 并记住设置
 gip check-google --ipv4 或 --ipv6        单独核验 Google 首页和香港站落地（联网，后台停止时）
 gip check-search US                     独立双栈搜索跳转检查（联网，空闲或轮次之间）
+gip check-search US --compat            双栈兼容预设核验搜索终页，不加载后台 Cookie
+gip check-search US --browser           手动 Chromium 核验系统默认出口，需先安装
 gip keywords [US]                       查看最近或指定国家的词库状态（离线）
 gip quality                             分线路查看请求完成率和地区核对结果（离线）
 gip probe --expect-country US           按出口定位，与固定期望美国对照
@@ -1052,6 +1054,34 @@ def _check_search_window(active, idle):
             raise SystemExit("后台没有足够的空闲时间，未搜索。请在一轮结束后核验，无需停止后台。")
 
 
+def _render_worker(args, active, idle):
+    """Keep all one-shot browser data private, including on timeout or memory pressure."""
+    from vps_memory import search_room
+
+    # The HTTP worker's address-space limit cannot be applied to Chromium.
+    # Watch available memory throughout the render and reclaim this child tree only.
+    with tempfile.TemporaryDirectory(prefix="search-", dir=HOME / "tmp") as scratch, child_guard():
+        env = dict(os.environ, HOME=scratch, TMPDIR=scratch)
+        for key in ("XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+            env[key] = scratch
+        _check_search_window(active, idle)
+        deadline = time.monotonic() + 35
+        with subprocess.Popen(command(["check-search", *args]), env=env, pass_fds=(active,)) as proc:
+            try:
+                while True:
+                    try:
+                        return proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        if time.monotonic() >= deadline:
+                            print("浏览器核验超时，后台计划不变。")
+                            return 4
+                        if not search_room():
+                            return 4
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+
 def _live_dual(active):
     # Only use the public schedule label from this active marker. Do not
     # inspect private resume arguments or infer a running job from old data.
@@ -1212,7 +1242,7 @@ def dispatch(action, args, control, original=False):
             return manual_resume(args, active, control)
         if action != "install" and browser and not BROWSER_READY.is_file():
             print("独立 Chromium 未就绪。请先选菜单 8 或运行 gip install --browser。", file=sys.stderr)
-            raise SystemExit(4 if action == "identity" else 1)
+            raise SystemExit(4 if action in ("identity", "check-search") else 1)
         if action == "install" and "--gip" in args:
             vps_launcher.install(BASE, HOME)
         runtime_environment(browser=browser and action != "install")
@@ -1230,9 +1260,11 @@ def dispatch(action, args, control, original=False):
         if action == "check-search":
             from vps_memory import search_room
             _check_search_window(active, idle)
-            if not search_room():
+            if not search_room(browser=browser):
                 raise SystemExit(4)
         check_env()
+        if action == "check-search" and browser:
+            raise SystemExit(_render_worker(args, active, idle))
         if action == "start":
             return launch(args, active, control, original)
         with child_guard():
@@ -1300,8 +1332,9 @@ def main(argv):
         if args not in (["--ipv4"], ["--ipv6"]):
             raise SystemExit("用法：gip check-google --ipv4 或 gip check-google --ipv6")
     elif action == "check-search":
-        if len(args) != 1 or not (len(args[0]) == 2 and args[0].isascii() and args[0].isalpha()):
-            raise SystemExit("用法：gip check-search US")
+        if (not args or args[1:] not in ([], ["--compat"], ["--browser"])
+                or not (len(args[0]) == 2 and args[0].isascii() and args[0].isalpha())):
+            raise SystemExit("用法：gip check-search US [--compat | --browser]")
     elif action == "keywords":
         if len(args) > 1 or (args and not (len(args[0]) == 2 and args[0].isascii() and args[0].isalpha())):
             raise SystemExit("用法：gip keywords [US]")

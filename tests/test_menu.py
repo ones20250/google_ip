@@ -148,6 +148,10 @@ class MenuTest(unittest.TestCase):
     def test_dual_search_check_is_explicit_and_takes_no_private_arguments(self):
         self.assertEqual(self.interact("24", "0", "24", "us", "0"), [command("check-search", "US")])
         self.assertIn("各搜索一次 weather", self.output)
+        self.assertEqual(self.interact("25", "us", "26", "0"), [command("check-search", "US", "--compat")])
+        self.assertIn("独立 Chromium 未安装", self.output)
+        self.assertEqual(self.interact("26", "US", "0", ready=True), [command("check-search", "US", "--browser")])
+        self.assertIn("默认出口搜索一次", self.output)
 
     def test_browser_identity_needs_explicit_choice_and_installed_browser(self):
         self.assertEqual(self.interact("13", "10", "0"), [command("identity")])
