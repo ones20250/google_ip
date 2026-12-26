@@ -5,6 +5,7 @@ from datetime import datetime, timezone, timedelta
 import gip_history as history
 import gip_compat
 import gip_windows
+import gip_observations
 import identity_state
 
 
@@ -213,8 +214,11 @@ def _unmet(row):
         source = signal.get("source") if isinstance(signal, dict) else None
         if source == "blocked":
             problems.append(label + " 访问受限")
+        elif key == "yt_music" and gip_observations.music_scope(row) == "ambiguous":
+            problems.append(label + " 不可用提示范围不明")
         elif source == "unsupported":
-            problems.append(label + " 地区不可用")
+            old = key == "yt_music" and not gip_observations.music_scope(row)
+            problems.append(label + " 地区不可用" + ("（旧版提示，范围未核实）" if old else ""))
         elif source == "redirect":
             problems.append(label + " 跳转未取得国家")
         elif history._country(row.get(field)) == "-":
@@ -259,7 +263,7 @@ def _progress_line(family, streak, row, now, missing):
     percent = min(100 if ready else 99, elapsed * 100 // span)
     print(f"IPv{family}  连续达标 {minutes // 60} 小时 {minutes % 60:02d} 分"
           f"  剩余 {remaining // 60} 小时 {remaining % 60:02d} 分  进度 {percent}%")
-    print("  " + ("" if ready else "未达标原因  ") + reason)
+    print("  " + ("" if ready else "未达标原因  ") + reason + "  ｜ " + gip_observations.comparison(row))
 
 
 def _observations(state, selected):

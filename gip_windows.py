@@ -3,6 +3,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 import gip_http
+import gip_observations
 
 
 def _samples(state, now):
@@ -150,12 +151,14 @@ def search_detail(counts):
 
 
 class _Window:
-    def __init__(self):
+    def __init__(self, *, versions=None):
         self.first = self.last = None
         self.hk_first = self.hk_last = None
         self.google_first = self.google_last = None
         self.rounds = Counter()
         self.requests = {"search": Counter(), "news": Counter()}
+        self.trends = gip_observations.Trends()
+        self.versions = versions
 
     def add(self, row, stamp, target, redacted=False):
         import gip_history as history
@@ -163,13 +166,17 @@ class _Window:
         self.last = max(self.last or stamp, stamp)
         summary = row.get("requests")
         search_known = search_hk = False
+        attempts = confirmed = 0
         for kind, counts in history._valid_counts(summary).items():
             if kind not in self.requests or (redacted and counts["attempted"] > 1_000_000):
                 continue
             totals = self.requests[kind]
+            prior_ok = totals["final_succeeded"]
             previous, known = totals["hk"], totals["known_target"]
             add_requests(summary, kind, counts, totals)
             if kind == "search" and counts["attempted"]:
+                attempts = counts["attempted"]
+                confirmed = totals["final_succeeded"] - prior_ok
                 search_known = totals["known_target"] - known == counts["attempted"]
             if kind == "search" and totals["hk"] > previous:
                 search_hk = True
@@ -178,13 +185,20 @@ class _Window:
         totals = self.rounds
         totals["all"] += 1
         verdict = row.get("verdict")
-        if verdict == "NO_PROBE" or row.get("session") == "failed":
+        failed = verdict == "NO_PROBE" or row.get("session") == "failed"
+        matched = not failed and history.consistent(row, target)
+        observation = history.google_observation(row) if not failed else None
+        pages = gip_observations.pages(summary, attempts, confirmed) if confirmed else []
+        self.trends.add(row, stamp, target, observation, pages)
+        if self.versions:
+            self.versions.add(row, attempts, confirmed, pages, matched)
+        if failed:
             totals["failed"] += 1
             return
         totals["samples"] += 1
         if row.get("session") == "redirect_only":
             totals["redirect_only"] += 1
-        if history.consistent(row, target):
+        if matched:
             totals["matched"] += 1
         elif verdict in ("PARTIAL", "CONFLICT", "BLOCKED"):
             totals[verdict] += 1
@@ -197,7 +211,8 @@ class _Window:
         music = signals.get("yt_music") if isinstance(signals, dict) else None
         if isinstance(music, dict) and history._country(row.get("yt_music")) == "-":
             source = music.get("source")
-            if source in ("unsupported", "unknown", "error", "http_error", "blocked", "redirect"):
+            if (source in ("unsupported", "unknown", "error", "http_error", "blocked", "redirect")
+                    and not gip_observations.music_scope(row)):
                 totals["music_" + source] += 1
         google = signals.get("google", {}) if isinstance(signals, dict) else {}
         if not isinstance(google, dict):
@@ -209,7 +224,6 @@ class _Window:
             if home["http"] in gip_http.REDIRECTS and gip_http.is_hk(home["redirect"]):
                 totals["home_hk"] += 1
                 totals["both_hk"] += int(search_known and search_hk)
-        observation = history.google_observation(row)
         if observation is None:
             return
         country, source = observation
@@ -240,7 +254,7 @@ class _Window:
         homepage = _ratio(r["home_hk"], r["home_known"])
         paired = _ratio(r["both_hk"], r["both_known"])
         if redacted or hours == 168:
-            # Counts only. Do not interpolate any exit IDs, country codes, timestamps or labels from disk.
+            # Keep the compact week summary. Only local reports add countries and times below.
             search, news = self.requests["search"], self.requests["news"]
             criterion = "三路符合" if target else "三路一致"
             print(title, f"{r['all']} 轮{suffix}", criterion, _ratio(r["matched"], r["samples"]),
@@ -254,6 +268,7 @@ class _Window:
             details = search_detail(search)
             if details:
                 print("  搜索明细", details)
+            self._observations(target, redacted)
             return
         print(title, f"{r['all']} 轮  首末跨度 {_span(self.first, self.last)}{suffix}")
         label = f"三路符合 {target}" if target else "未设期望，三路一致"
@@ -298,6 +313,13 @@ class _Window:
                 if counts["checked"]:
                     detail += "  校验成功 " + _ratio(counts["verified"], counts["checked"])
             print(label, detail)
+        self._observations(target, redacted)
+
+    def _observations(self, target, redacted):
+        self.trends.display(self.rounds, self.requests["search"]["final_succeeded"],
+                            target, redacted, self.versions is not None)
+        if self.versions:
+            self.versions.display(redacted, target)
 
 
 def show(state, *, now=None, redacted=False):
@@ -310,7 +332,9 @@ def show(state, *, now=None, redacted=False):
     if not latest:
         return
     cutoffs = {h: now - timedelta(hours=h) for h in (24, 72, 168)}
-    windows = {(f, h): _Window() for f in ("4", "6") for h in cutoffs}
+    numbers = {}  # The same revision gets the same anonymous ID on both routes.
+    windows = {(f, h): _Window(versions=gip_observations.Versions(numbers) if h == 168 else None)
+               for f in ("4", "6") for h in cutoffs}
     earliest = {}
     for family, key, row, stamp in _samples(state, now):
         if family not in latest or key != latest[family][1]:
@@ -330,6 +354,7 @@ def show(state, *, now=None, redacted=False):
         print("页面国家字段未注明 IP 来源。旧记录缺少来源时仍保留三路历史结果，Google 独立判断列为未知。")
         print("同轮比对只计首页与全部搜索都有明细的轮次，任一搜索跳香港且首页也跳香港时计入分子。")
     print("2xx 按动作计数，跟随不增加分母，成功不能证明地区。302 和跳香港比例只统计有首跳明细的请求，— 表示缺少读数。")
+    print("上游判据回放只比较同一组三路读数。搜索终页可能带地区参数，仅供参考，两者均不计入保养。")
     for (family, hours), window in windows.items():
         target = latest[family][1][-1] if family in latest else None
         window.display(family, hours, target, earliest.get(family, now) > cutoffs[hours], redacted)

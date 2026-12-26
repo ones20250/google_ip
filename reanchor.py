@@ -50,6 +50,8 @@ import evidence_check
 import ip_location
 import gip_history as history
 import gip_http
+import gip_observations
+import gip_search_page
 import gip_keywords
 import gip_compat
 STATE_DIR = Path(os.environ.get("REANCHOR_HOME", Path.home() / ".ip-reanchor"))
@@ -492,7 +494,7 @@ def confirm_exit(args, *, initial_dual=False):
 PROBES = (
     ("google", "https://www.google.com/", evidence_check.google_signal),
     ("yt_premium", "https://www.youtube.com/premium", evidence_check.youtube_signal),
-    ("yt_music", "https://music.youtube.com/", evidence_check.youtube_signal),
+    ("yt_music", "https://music.youtube.com/", evidence_check.youtube_music_signal),
 )
 
 
@@ -739,6 +741,8 @@ def run_probe(region, args, ip, log, *, blocked=False):
            "signals": signals, "browser": browser}
     if hasattr(args, "request_summary"):
         rec["requests"] = args.request_summary
+    if rec["route"] == "dual":
+        gip_observations.tag_revision(rec, BASE_DIR)
     stop = blocked or browser_failed or unavailable
     if stop:
         args.failure_reason = ("访问受限" if blocked else "浏览器检查失败" if browser_failed else "所有探针请求失败")
@@ -941,10 +945,22 @@ def _action_response(transport, kind, url, headers, *, cookies=True):
         code, received, text, _ = _checked_get(
             transport, url, headers=headers, cookies=cookies, allow_redirects=False)
         blocked = is_blocked(code, transport.final_url, text, received)
-        return gip_http.event(kind, url, code, received, blocked), received
+        event = gip_http.event(kind, url, code, received, blocked)
     except Exception as error:
         # Never persist the exception message, which can contain the whole URL.
         return {"kind": kind, "http": 0, "result": "error", "error": type(error).__name__}, {}
+    if kind == "search" and event["result"] == "ok":
+        try:
+            # The independent root landing used for some redirects is not a search.
+            if urllib.parse.urlsplit(url).path == "/search":
+                page = gip_search_page.classify(text)
+                if gip_search_page.valid(page):
+                    event["page"] = page
+        except Exception:
+            # An optional observation must never turn a completed action into
+            # an error or log a page fragment from a parser exception.
+            pass
+    return event, received
 
 
 def _search_step(initial, current, received, event):
@@ -1052,6 +1068,8 @@ def check_search(country):
             print("  香港站 /url 已跟随，搜索最终 2xx。")
         else:
             print("  搜索最终 2xx，本次未遇到香港站 /url。")
+        if ok:
+            gip_observations.print_page(last)
     print("本次只核对 HTTP 响应。后台实绩和地区读数请看 gip diagnose。")
     return 0 if complete else 4
 
@@ -1389,12 +1407,14 @@ def execute(args, ap, regions):
                 if dual:
                     # No region sample was taken. Never inject this into the maintenance streak.
                     try:
-                        history.append_failure(STATE_DIR, {
+                        failure = {
                             "ts": datetime.now(timezone.utc).isoformat(), "route": "dual",
                             "exit_id": args.exit_id, "ip_version": args.ip_version,
                             "region": region["code"], "expected_country": expected_country(region),
                             "location_source": region.get("location_source", "city"),
-                            "requests": stats, "session": "failed", "verdict": "NO_PROBE"})
+                            "requests": stats, "session": "failed", "verdict": "NO_PROBE"}
+                        gip_observations.tag_revision(failure, BASE_DIR)
+                        history.append_failure(STATE_DIR, failure)
                     except OSError:
                         log("WARN", "未能保存失败轮次的请求统计。")
             log("ERROR", args.failure_reason + "，已停止。")

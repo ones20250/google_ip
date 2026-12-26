@@ -8,6 +8,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import gip_http
+import gip_observations
 import gip_windows
 
 HISTORY = "probe_history.jsonl"
@@ -483,6 +484,15 @@ def _show_signals(row):
         if not isinstance(info, dict):
             continue
         source = info.get("source")
+        if key == "yt_music":
+            scope = gip_observations.music_scope(row)
+            if scope:
+                print(title, gip_observations.MUSIC[scope])
+                if scope in ("service", "ambiguous"):
+                    continue
+            elif source == "unsupported":
+                print(title, "旧版页面提示地区不可用，范围未核实")
+                continue
         if not isinstance(source, str) or source not in labels:
             continue
         http = info.get("http")
@@ -565,6 +575,9 @@ def _show_requests(row):
             details[gip_http.KINDS[kind], gip_http.describe_action(event)] += 1
     for (kind, label), count in details.items():
         print(f"  {kind} {label} × {count}")
+    if "search" in kinds and results.get("search"):
+        for page in gip_observations.pages(summary, kinds["search"]["attempted"], results["search"]["final_succeeded"]):
+            gip_observations.print_page_item(page)
     if tried > sum(details.values()):
         print("仅显示已保存的明细，成功率按全部尝试计算")
 
@@ -608,6 +621,7 @@ def quality(state, *, idle=False):
               "/".join(codes))
         print("IP 库估计", _country(row.get("ip_country")), " 页面判定", _text(row.get("verdict")),
               " 页面固定期望", _target_result(row))
+        print(gip_observations.comparison(row))
         observation = google_observation(row)
         if observation:
             value, source = observation

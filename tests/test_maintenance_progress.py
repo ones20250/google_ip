@@ -76,6 +76,8 @@ class ProgressTest(unittest.TestCase):
         self.routes["4"].update(phase="部分完成", verdict="PARTIAL", partials=119)
         output = self.progress()
         self.assertIn("Google 跳转未取得国家、YouTube Music 地区不可用", output)
+        self.assertIn("旧版提示，范围未核实", output)
+        self.assertIn("上游判据回放 OK（同一组读数）  增强版 PARTIAL", output)
         self.assertIn("YouTube Premium 与期望不符", output)
         self.assertEqual(output.count("剩余 72 小时 00 分  进度 0%"), 2)
         for secret in ("SECRET", "PRIVATE", "a" * 16, "US", "GB", "119", "2026"):

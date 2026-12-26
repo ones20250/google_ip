@@ -256,8 +256,12 @@ echo "Verified one-command root update from 3e1c217 with active dual job, identi
 # substitute the one main lookup. All Git fetches and revision checks stay real.
 dual_health_release=5c339a46b5b4e4f8337039b33057fa19ba4dc00f
 dual_recovery_release=d81be021973732b97c7d85cc764648ac43d61fd3
+dual_progress_release=f91cc38953b41302d26a971591c55562b75a5280
+has_progress_fixture() {
+    [[ $1 == "$dual_recovery_release" || $1 == "$dual_progress_release" ]]
+}
 has_health_fixture() {
-    [[ $1 == "$dual_health_release" || $1 == "$dual_recovery_release" ]]
+    [[ $1 == "$dual_health_release" ]] || has_progress_fixture "$1"
 }
 install_cli_release() {
     installed=$1
@@ -523,7 +527,8 @@ def check_boundaries(fixed):
 
 step = gip_compat.follow_target("search", src, src, headers)
 if sys.argv[3] == "before":
-    if sys.argv[4].startswith(("5c339a4", "d81be02")):
+    progress = sys.argv[4].startswith(("d81be02", "f91cc38"))
+    if progress or sys.argv[4].startswith("5c339a4"):
         import gip_diagnostics, gip_history
         check_boundaries(True)
         # Keep the pre-update schema and both segments from the installed
@@ -531,7 +536,7 @@ if sys.argv[3] == "before":
         for family in ("6", "4"):
             gip_history.health(state, "开始", family=family)
             verdict = "PARTIAL"
-            if sys.argv[4].startswith("d81be02"):
+            if progress:
                 # Partial action completion can still produce a valid region sample.
                 from datetime import datetime, timezone, timedelta
                 now = datetime.now(timezone.utc)
@@ -567,7 +572,7 @@ if sys.argv[3] == "before":
     else:
         assert step is None
     region = reanchor.load_regions()["US-Los_Angeles"]
-    if sys.argv[4].startswith("d81be02"):
+    if progress:
         region.update(code="AUTO-US", location_source="ip", expected_country="US")
     for family, profile in (("6", 3), ("4", 0)):
         os.environ.update(REANCHOR_MANAGED="1", GIP_DUAL_FAMILY=family)
@@ -587,14 +592,19 @@ for release in bb2f986c00b926b43e4bad86736c531729d90e78 \
                4d2eb9e9c7de50dac154ab08984cb4e39d54e352 \
                22b30825e70368e36ca484274faa5ba3fdf089db \
                4aa2798067c6fc9861bc447300ba7121055e8a67 \
-               "$dual_health_release" "$dual_recovery_release"; do
+               "$dual_health_release" "$dual_recovery_release" "$dual_progress_release"; do
     install_cli_release "$release"
     start_waiting_job
     gip compat on
     seed_compat_preference
     redirect_fixture before
-    if [[ $release == "$dual_recovery_release" ]]; then
+    if has_progress_fixture "$release"; then
         worker cat "$state/probe_history.jsonl" > /root/expected-probe_history.jsonl
+    fi
+    if [[ $release == "$dual_progress_release" ]]; then
+        gip status > /root/previous-progress
+        grep -E '^IPv[46]  连续达标 ' /root/previous-progress > /root/expected-progress
+        test "$(wc -l < /root/expected-progress)" -eq 2
     fi
     preserved=("${identity_files[@]}" compat.json anonymous-preferences.json)
     if has_health_fixture "$release"; then
@@ -615,7 +625,7 @@ for release in bb2f986c00b926b43e4bad86736c531729d90e78 \
         grep -E '^IPv6 .*连续部分完成 176( |$)' /root/gip-diagnostic
         echo "Verified ${release:0:7} retained both partial streaks and both dual turn history segments."
     fi
-    if [[ $release == "$dual_recovery_release" ]]; then
+    if has_progress_fixture "$release"; then
         gip status > /root/gip-progress-status
         grep -F '下次启动 IPv6' /root/gip-progress-status
         grep -F '连续部分完成 18' /root/gip-progress-status
@@ -626,9 +636,30 @@ for release in bb2f986c00b926b43e4bad86736c531729d90e78 \
             grep -F 'IPv6  连续达标 0 小时 00 分  剩余 72 小时 00 分  进度 0%' "$view"
             grep -F 'Google 跳转未取得国家' "$view"
         done
-        # Reading the new progress view must not modify the restored state.
+        if [[ $release == "$dual_progress_release" ]]; then
+            grep -E '^IPv[46]  连续达标 ' /root/gip-progress-status > /root/current-progress
+            cmp /root/expected-progress /root/current-progress
+            grep -F '上游判据回放' /root/gip-diagnostic
+            grep -F '按版本' /root/gip-diagnostic
+            grep -F '版本未知' /root/gip-diagnostic
+            grep -F '本机版本尚无本线路记录' /root/gip-diagnostic
+            worker python3 -I -B - "$src" "$REV" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import gip_observations
+row = {}
+gip_observations.tag_revision(row, Path(sys.argv[1]))
+assert row == {"revision": sys.argv[2]}
+PY
+            if grep -Eq "AUTO-US|4444444444444444|6666666666666666|gip-fixture-only|${REV:0:12}|${release:0:12}" /root/gip-diagnostic; then
+                echo "Private fields leaked from old history into diagnostics"
+                exit 1
+            fi
+        fi
+        # Reading new diagnostics must not modify the restored state.
         for file in "${preserved[@]}"; do worker cmp "$state/$file" - < "/root/before-$file"; done
-        echo "Verified d81be02 live upgrade, maintenance progress in status and diagnose, unchanged state."
+        echo "Verified ${release:0:7} live upgrade, maintenance progress in status and diagnose, unchanged state."
     fi
     check_waiting_job
     gip uninstall

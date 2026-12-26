@@ -334,6 +334,107 @@ def youtube_signal(html: str) -> dict:
     return _resolve(_fields(page, ("INNERTUBE_CONTEXT_GL", "contentRegion")))
 
 
+_MUSIC_NAME = r"(?<![a-z0-9])YouTube\s*(?:Music(?![a-z0-9])|音[乐樂])"
+_MUSIC_ITEM = (r"(?:\b(?:songs?|tracks?|videos?|albums?|playlists?|podcasts?|episodes?|content)\b"
+               r"|歌曲|首歌|曲目|[专專][辑輯]|视频|影片|播放列表|播放清單|播客|[内內]容)")
+_MUSIC_NOTICE = re.compile(
+    _UNSUPPORTED.pattern
+    + r"|\b(?:not|isn['’]t) (?:(?:yet|currently) )?(?:available|supported) in your "
+      r"(?:current )?(?:country|area|region|location)\b"
+      r"|所在的?(?:[国國]家(?:[/或]地[区區])?|地[区區])(?:目前|[暂暫][时時]?|尚)?"
+      r"(?:不可用|未推出|未提供|未[开開]放)", re.I)
+_BEFORE_NOTICE = r"(?:\s+(?:is|are))?(?:\s+(?:currently|still))?\s*(?:目前|[暂暫][时時])?(?:在|於)?\s*[您你]?$"
+_SERVICE_NOTICE = re.compile(_MUSIC_NAME + _BEFORE_NOTICE, re.I)
+_ITEM_NOTICE = re.compile(_MUSIC_ITEM + _BEFORE_NOTICE, re.I)
+_ITEM_AFTER = re.compile(r"\s*(?:播放)?(?:[这這该該此])?" + _MUSIC_ITEM, re.I)
+
+
+def hidden_selectors(css_text: str) -> set[str]:
+    """Handle simple class/id rules only. Conflicting declarations cannot prove invisibility."""
+    if len(css_text) > 65536 or "@" in css_text or "/*" in css_text:
+        return set()
+    selectors = {}
+    for rule in css_text.split("}"):
+        names, _, body = rule.partition("{")
+        declarations = re.findall(r"(?:^|;)\s*(display|visibility)\s*:\s*([^;]+)", body.lower())
+        if not declarations:
+            continue
+        hidden = all(value.replace("!important", "").strip() == ("none" if key == "display" else "hidden")
+                     for key, value in declarations)
+        for name in names.split(","):
+            name = name.strip()
+            if re.fullmatch(r"[.#][\w-]{1,100}", name):
+                selectors[name] = selectors.get(name, True) and hidden
+                if len(selectors) > 256:
+                    return set()
+    return {name for name, hidden in selectors.items() if hidden}
+
+
+class _MusicPage(_Page):
+    """Recognize only unconditional, simple inline stylesheet rules. Never fetch CSS."""
+
+    def __init__(self, html, hidden=None):
+        self.hidden = hidden
+        self.styles = []
+        self.style_size = 0
+        self._static_style = False
+        super().__init__(html)
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "style":
+            self._static_style = not any(key in ("media", "disabled") for key, _ in attrs)
+        if self.hidden:
+            properties = dict(attrs)
+            classes = (properties.get("class") or "").split()
+            if ("#" + (properties.get("id") or "") in self.hidden
+                    or any("." + name in self.hidden for name in classes)):
+                if not re.search(r"(?:display|visibility)\s*:", properties.get("style") or "", re.I):
+                    attrs = [*attrs, ("hidden", None)]
+        super().handle_starttag(tag, attrs)
+        if tag in ("aside", "article", "main", "nav", "section", "header", "footer", "li") and not self._hidden:
+            # A page title preceding an unrelated notice is not its subject.
+            self.text.append("|")
+
+    def handle_data(self, data):
+        if self.hidden is None and self._static_style and self._stack and self._stack[-1][:2] == ("style", False):
+            self.style_size += len(data)
+            if self.style_size <= 65536:
+                self.styles.append(data)
+        super().handle_data(data)
+
+
+def _music_scope(page):
+    text = " ".join(" ".join(page.text).split())
+    scope = None
+    for match in _MUSIC_NOTICE.finditer(text):
+        before = text[max(0, match.start() - 100):match.start()]
+        after = text[match.end():match.end() + 40] if match[0].startswith("所在") else ""
+        if _ITEM_NOTICE.search(before) or _ITEM_AFTER.match(after):
+            scope = scope or "content"
+        elif _SERVICE_NOTICE.search(before) or re.match(_MUSIC_NAME, after.lstrip(), re.I):
+            return "service"
+        else:
+            scope = "ambiguous"
+    return scope
+
+
+def youtube_music_signal(html: str) -> dict:
+    """Distinguish a service warning from unavailable content. Retain no page text."""
+    page = _MusicPage(html)
+    scope = _music_scope(page)
+    selectors = hidden_selectors("\n".join(page.styles)) if scope and page.style_size <= 65536 else set()
+    if selectors:
+        # Styles can follow the warning. Re-evaluate only affected pages.
+        page = _MusicPage(html, selectors)
+        scope = _music_scope(page) or "hidden"
+    if scope in ("service", "ambiguous"):
+        return {"country": "", "source": "unsupported" if scope == "service" else "unknown", "scope": scope}
+    result = _resolve(_fields(page, ("INNERTUBE_CONTEXT_GL", "contentRegion")))
+    if scope:
+        result["scope"] = scope
+    return result
+
+
 def verdict(target: str | None, google: str, premium: str, music: str) -> str:
     readings = [code for code in (google, premium, music) if code]
     if not readings:

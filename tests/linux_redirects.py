@@ -316,9 +316,14 @@ def exercise(server, state, family):
         inner = "https://www.google.com.hk/search?q=secret-keyword"
         wrapper = wrapped(inner)
         log_start = output.tell()
-        row = run(["search"], [wrapper, (*hk, 200, "ok")], profile=first, reuse=True)
+        html = ('<div id="rso"><a href="https://example.org/"><h3>secret-result</h3></a></div>'
+                '<footer>United States - From your IP address</footer>')
+        row = run(["search"], [wrapper, (*hk, 200, html)], profile=first, reuse=True)
         event = wrapper_counts(row, followed=True, completed=True)
         assert event["followup"]["http"] == 200
+        assert "page" not in event and event["followup"]["page"] == dict(kind="results", source="ip", country="US")
+        assert row["signals"]["yt_music"].get("scope") == "ambiguous"
+        assert row["verdict"] == "PARTIAL" and not history.consistent(row, "US")
         summary = row["requests"]
         assert (summary["attempted"], summary["succeeded"], summary["final_succeeded"]) == (1, 0, 1)
         assert (row["jump"], row["yt_premium"], row["yt_music"]) == ("", "US", "")
@@ -328,6 +333,18 @@ def exercise(server, state, family):
         tagged = (*decorated[:3], decorated[3] + "&sa=U&usg=secret-outer")
         row = run(["search"], [tagged, (*hk, 200, "ok")], profile=first, reuse=True)
         wrapper_counts(row, followed=True, completed=True)
+        # Read a real response over the same loopback socket without extra
+        # requests. Item restrictions do not veto an independent country field.
+        old_music = probes[3]
+        try:
+            config = '<script>{"INNERTUBE_CONTEXT_GL":"US"}</script>'
+            for subject, scope, expected in (("This song", "content", "US"), ("YouTube Music", "service", "")):
+                probes[3] = (*old_music[:3], config + f"<main>{subject} is not available in your country.</main>")
+                row = run(["search"], [same_site], profile=first, reuse=True)
+                assert row["signals"]["yt_music"]["scope"] == scope
+                assert row["yt_music"] == expected and row["verdict"] == "PARTIAL"
+        finally:
+            probes[3] = old_music
         # The wrapper cannot supply a missing language/country. If the inner
         # search supplies them, the destination must receive our original values.
         for echoed, outer, expected, reason in (
@@ -427,6 +444,8 @@ def exercise(server, state, family):
         for reason in ("extra", "outer_hl", "outer_both", "both_layers"):
             assert gip_http.ADJUST_LABELS[reason] in diagnostic.getvalue()
         assert "香港站 /url" in diagnostic.getvalue()
+        for label in ("搜索终页", "上游判据回放", "单项内容受限", "整站提示不可用", "提示范围不明"):
+            assert label in diagnostic.getvalue()
         assert "命中 14 次  实际跟随 9 次" in diagnostic.getvalue()
         assert "最终 2xx 占命中 5/14" in diagnostic.getvalue()
         for reason in ("navigation", "wrapper_host", "query_changed", "duplicate", "limit", "loop", "locale", "standard"):
@@ -534,6 +553,7 @@ def loopback(family, state):
     print(f"Verified IPv{family} six profiles, isolated cookies, HK search follow-up, PARTIAL probes and 429 stop.")
     print(f"Verified IPv{family} sanitized HK search requests, redirect stop reasons and offline redaction.")
     print(f"Verified IPv{family} HK /url search, wrapper counters, isolation, rejection and 429/consent stop.")
+    print(f"Verified IPv{family} final search page, independent probes, Music scope and redaction over loopback.")
     print(f"Verified IPv{family} five second-hop locale redirects with probes and immediate masked refusal stop.")
 
 

@@ -299,6 +299,92 @@ class SignalTest(unittest.TestCase):
         self.assertEqual(check.youtube_signal(config + hidden)["country"], "US")
 
 
+class MusicScopeTest(unittest.TestCase):
+    config = '<script>ytcfg.set({"INNERTUBE_CONTEXT_GL":"US"});</script>'
+
+    def test_service_unavailable_overrides_default(self):
+        for warning in ("YouTube Music is not available in your country.",
+                        "YouTube Music isn’t available in your current location yet.",
+                        "YouTube Music isn't supported in your country.",
+                        "YouTube Music is not yet available in your region.",
+                        "YouTube <b>Music</b> is not supported in your region.",
+                        "YouTube Music 在您所在的国家/地区尚无法使用",
+                        "YouTube Music在您所在的国家/地区尚无法使用",
+                        "您所在的国家或地区暂时不可用 YouTube Music",
+                        "您所在的國家或地區暫不支援 YouTube Music"):
+            with self.subTest(warning=warning):
+                page = self.config + f"<main>{warning}</main>"
+                self.assertEqual(check.youtube_music_signal(page),
+                                 dict(country="", source="unsupported", scope="service"))
+
+    def test_single_title_does_not_describe_service_or_supply_a_country(self):
+        for warning in ("This song is not available in your country.",
+                        "That track isn’t available in your region.",
+                        "This video is unavailable in your area.",
+                        "此歌曲在您所在的国家/地区尚无法使用",
+                        "您所在的國家或地區暫不支援播放這首歌"):
+            with self.subTest(warning=warning):
+                page = f"<h1>YouTube Music</h1><aside>{warning}</aside>"
+                self.assertEqual(check.youtube_music_signal(page),
+                                 dict(country="", source="unknown", scope="content"))
+                self.assertEqual(check.youtube_music_signal(self.config + page),
+                                 dict(country="US", source="INNERTUBE_CONTEXT_GL", scope="content"))
+                conflict = self.config + '<script>{"contentRegion":"DE"}</script>'
+                self.assertEqual(check.youtube_music_signal(conflict + page)["source"], "conflict")
+
+    def test_ambiguous_warning_is_not_a_country_or_a_service_outage(self):
+        page = self.config + "<p>Not available in your country</p>"
+        self.assertEqual(check.youtube_music_signal(page),
+                         dict(country="", source="unknown", scope="ambiguous"))
+        page_title = self.config + "<h1>YouTube Music</h1><aside>Not available in your country</aside>"
+        self.assertEqual(check.youtube_music_signal(page_title)["scope"], "ambiguous")
+        content = "<aside>This song is unavailable in your current location</aside>"
+        service = "<main>YouTube Music is not available in your country</main>"
+        self.assertEqual(check.youtube_music_signal(content + page)["scope"], "ambiguous")
+        self.assertEqual(check.youtube_music_signal(page + content + service)["scope"], "service")
+
+    def test_hidden_class_and_id_do_not_override_visible_evidence(self):
+        warning = "<span>YouTube Music is not available in your country.</span>"
+        for rule, attrs in ((".private,.other {display: none !important}", 'class="main private"'),
+                            ("#msg {visibility: hidden;}", 'id="msg"')):
+            with self.subTest(rule=rule):
+                page = self.config + f"<div {attrs}>{warning}</div><style>{rule}</style>"
+                self.assertEqual(check.youtube_music_signal(page),
+                                 dict(country="US", source="INNERTUBE_CONTEXT_GL", scope="hidden"))
+                self.assertEqual(check.youtube_music_signal(page + warning)["scope"], "service")
+        page = self.config + "<style>.private{display:none}</style>"
+        self.assertEqual(check.youtube_music_signal(page + f'<div class="private-item">{warning}</div>')["scope"],
+                         "service")
+        for attrs in ('hidden', 'aria-hidden="true"', 'style="display:none"'):
+            value = check.youtube_music_signal(self.config + f"<div {attrs}>{warning}</div>")
+            self.assertEqual(value, dict(country="US", source="INNERTUBE_CONTEXT_GL"))
+
+    def test_conditional_or_disabled_styles_cannot_certify_a_country(self):
+        message = '<main class="notice">YouTube Music is not available in your location.</main>'
+        for style in ('<style media="print">.notice{display:none}</style>',
+                      '<style disabled>.notice{display:none}</style>',
+                      '<style>@media print {.notice{display:none}}</style>',
+                      '<style>.notice{display:none}</style><style>.notice{display:block}</style>',
+                      '<template><style>.notice{display:none}</style></template>',
+                      '<script>var text="<style>.notice{display:none}</style>"</script>'):
+            self.assertEqual(check.youtube_music_signal(self.config + style + message)["country"], "")
+        override = self.config + "<style>.notice{display:none}</style>"
+        visible = message.replace("<main", '<main style="display:block"')
+        self.assertEqual(check.youtube_music_signal(override + visible)["country"], "")
+
+    def test_static_selector_limits(self):
+        self.assertEqual(check.hidden_selectors(".a,#b{display:none !important}"), {".a", "#b"})
+        self.assertEqual(check.hidden_selectors(".a{display:none;display:grid}"), set())
+        self.assertEqual(check.hidden_selectors(".a{display:none}" + " " * 65536), set())
+        many = ",".join(f".a{i}" for i in range(257))
+        self.assertEqual(check.hidden_selectors(many + "{display:none}"), set())
+
+    def test_configuration_and_scripts_keep_existing_behavior(self):
+        for page in ('{"INNERTUBE_CONTEXT_GL":"US"}', self.config, "",
+                     self.config + '<script>{"error":"YouTube Music is not available in your region"}</script>'):
+            self.assertEqual(check.youtube_music_signal(page), check.youtube_signal(page))
+
+
 class VerdictTest(unittest.TestCase):
     def test_requires_complete_agreement(self):
         for readings, expected in (

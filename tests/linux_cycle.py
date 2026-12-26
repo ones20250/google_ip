@@ -42,6 +42,7 @@ def fixture_worker():
     assert os.environ["REANCHOR_MANAGED"] == "1" and worker.HAVE_CFFI
     # These are return values only. No address is ever used as a connection target.
     address = "8.8.8.8" if family == "4" else "2001:4860:4860::8888"
+    search_calls = []
 
     def reply(transport, url, headers, jar):
         assert transport.ip_version == family
@@ -54,6 +55,13 @@ def fixture_worker():
         elif host == "trends.google.com":
             assert family == "4"  # The second worker must use the same country's cache.
             body = "<rss><channel><item><title>cycle fixture</title></item></channel></rss>"
+        elif host == "www.google.com" and urlsplit(url).path == "/search":
+            search_calls.append(family)
+            # The IPv6 search footer deliberately differs from the three independent probes.
+            place = "United States" if family == "4" else "Hong Kong"
+            body = ('<div id="search"><div id="rso"><a href="https://example.org/">'
+                    '<h3>private-cycle-title</h3></a></div></div>'
+                    f'<footer>{place} - From your IP address</footer>')
         elif url == "https://www.google.com/":
             body = '{"userLocationCountryCode":"US"}'
         elif host in ("www.youtube.com", "music.youtube.com"):
@@ -64,10 +72,12 @@ def fixture_worker():
 
     sys.argv.extend(["--actions", "1"])
     with (patch.object(worker.Transport, "_request", reply),
+          patch.object(worker.gip_compat.Session, "kind", return_value="search"),
           patch.object(worker.cffi_requests, "get", side_effect=AssertionError("unexpected curl request")),
           patch("urllib.request.build_opener", side_effect=AssertionError("unexpected urllib request")),
           patch("socket.socket", side_effect=AssertionError("unexpected socket"))):
         worker.main()
+    assert search_calls == [family], "diagnostics must not repeat a search"
     assert "playwright" not in sys.modules
     marker = project / ("cycle-" + family)
     marker.write_text(json.dumps([os.getpid(), os.getppid(), started]), encoding="ascii")
@@ -122,6 +132,9 @@ def exercise(home, original):
         status, diagnostics = gip("status"), gip("diagnose")
         assert snapshot() == before, "reading progress changed the plan or state"
         assert "后台运行中" in status and "浏览器未安装" in status and "后台 运行中" in diagnostics
+        assert "上游判据回放" in diagnostics and "搜索终页" in diagnostics
+        # The disposable copy has no .git directory and cannot claim a release.
+        assert "按版本" in diagnostics and "版本未知" in diagnostics
         assert not (runtime / "browsers").exists()
         for output in (status, diagnostics):
             _, heading, progress = output.partition("双栈保养模式进度")
@@ -134,7 +147,8 @@ def exercise(home, original):
                 assert expected in progress, progress
             if len(rows) == 1:
                 assert "IPv6  连续达标 —" in progress and "本次计划尚无地区样本" in progress
-            for value in ("8.8.8.8", "2001:4860:4860::8888", "cycle fixture"):
+            for value in ("8.8.8.8", "2001:4860:4860::8888", "cycle fixture", "private-cycle-title",
+                          "example.org", "From your IP address", "United States", "Hong Kong"):
                 assert value not in output
             for row in rows:
                 assert row["exit_id"] not in output and row["region"] not in output
@@ -166,6 +180,15 @@ def exercise(home, original):
         assert [(r["route"], r["ip_version"]) for r in rows] == [("dual", "4"), ("dual", "6")]
         assert all(r["verdict"] == "OK" and r["session"] == "done" for r in rows)
         assert all(r["requests"].get("compat") is True for r in rows)
+        for row, expected in zip(rows, ("US", "HK")):
+            assert not row.get("revision")
+            event, = row["requests"]["events"]
+            assert event["kind"] == "search" and event["http"] == 200
+            assert event["page"] == dict(kind="results", source="ip", country=expected)
+            assert row["jump"] == "US", "search evidence replaced an independent reading"
+        for value in ("private-cycle-title", "example.org", "From your IP address", "United States", "Hong Kong"):
+            assert value not in history.read_text()
+        print("Verified sanitized search evidence for both families with independent region verdicts.")
         assert (runtime / "state/compat.json").stat().st_mode & 0o777 == 0o600
         print("Verified default compatibility active on both scheduled workers without a separate enable command.")
         assert [r["requests"]["source"] for r in rows] == ["trends+seed", "cache"]
